@@ -1165,7 +1165,26 @@ export class ConversationService implements LifeThreadInbox {
     if (body.intent === 'execute' && !canExecute) throw new Conflict('Model and dispatcher are not configured');
     // Someone else's Bot: checked again on every write, so closing it makes this chat read-only at once.
     const borrowed = await this.borrowedFor(snapshot, scope);
-    if (borrowed && body.intent === 'execute') await this.openBots!.assertRunAllowed(borrowed, scope);
+    if (!borrowed || body.intent !== 'execute') return this.postChecked(id, body, key, keyHash, requestHash, snapshot, scope, actor, source, borrowed);
+    // The month's Run is taken before anything starts, so concurrent requests can never go past the owner's limit.
+    const reservation = await this.openBots!.reserveRun(borrowed, scope, `${id}:${randomUUID()}`);
+    let planned: string | undefined;
+    try {
+      const result = await this.postChecked(id, body, key, keyHash, requestHash, snapshot, scope, actor, source, borrowed, runId => { planned = runId; });
+      // The owner's usage view counts this Run; nothing about its content leaves this scope.
+      const runId = result.runId ?? planned;
+      if (runId) await this.openBots!.attachRun(scope, reservation, runId); else await this.openBots!.releaseRun(scope, reservation);
+      return result;
+    } catch (error) {
+      // A Run the chat already recorded may still start, so it keeps the slot; otherwise the slot goes back.
+      await (planned ? this.openBots!.attachRun(scope, reservation, planned) : this.openBots!.releaseRun(scope, reservation))
+        .catch(problem => console.error('AEEIS open Bot reservation was not settled', reservation, problem instanceof Error ? problem.message : problem));
+      throw error;
+    }
+  }
+
+  private async postChecked(id: string, body: z.infer<typeof messageSchema>, key: string, keyHash: string, requestHash: string, snapshot: Conversation, scope: Ownership, actor?: Principal, source?: ConversationMessageSource,
+    borrowed?: BorrowedBot, onPlanned?: (runId: string) => void) {
     // Resolve identity on the server. Profile text is context, never execution authority.
     const person = snapshot.agentId;
     // Built-in starter Bots use the entry chain with a fixed server profile; external admitted agents still cannot.
@@ -1241,10 +1260,9 @@ export class ConversationService implements LifeThreadInbox {
       current.messages.push(message);
       if (route.status === 'routed' && route.focusEffect === 'switch' && route.taskIds.length === 1) this.setFocus(current, route.taskIds[0]!);
     });
-    const result = await this.finish(id, updated.messages.find(message => message.keyHash === keyHash)!.id, scope, actor);
-    // The owner's usage view counts this Run; nothing about its content leaves this scope.
-    if (borrowed && result.runId) await this.openBots!.recordRun(borrowed, scope, result.runId);
-    return result;
+    const posted = updated.messages.find(message => message.keyHash === keyHash)!;
+    if (posted.execution?.runId) onPlanned?.(posted.execution.runId);
+    return this.finish(id, posted.id, scope, actor);
   }
 
   /** The person's life thread, created on first use by a channel or a routine. */

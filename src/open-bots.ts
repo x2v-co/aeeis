@@ -126,6 +126,15 @@ export interface OpenBotUsageStore {
   /** Sets the tokens of a Run once it settles. Never lowers them. */
   settle(tenantId: string, id: string, tokens: number): Promise<void>;
   runsThisMonth(tenantId: string, botId: string, requester: string, month: string): Promise<number>;
+  /**
+   * Counts this person's Runs on the Bot this month and writes `row` (a 'run' row under a reservation id) in one
+   * atomic step, only when fewer than `limit` are there. Concurrent reservations never go past the limit.
+   */
+  reserve(row: OpenBotUsageRow, limit: number): Promise<boolean>;
+  /** Moves a reservation onto the Run it became. A Run that already has its row keeps it, and the reservation goes. */
+  attach(tenantId: string, reservationId: string, runId: string): Promise<void>;
+  /** Gives the slot back when no Run started. */
+  release(tenantId: string, reservationId: string): Promise<void>;
   /** The owner's view: per person, in this month. Filtered by the Bot's owner as well as the Bot. */
   summary(tenantId: string, botId: string, botOwner: string, month: string): Promise<OpenBotUsageLine[]>;
 }
@@ -152,6 +161,28 @@ export class InMemoryOpenBotUsageStore implements OpenBotUsageStore {
     if (row && Number.isSafeInteger(tokens) && tokens > row.tokens) row.tokens = tokens;
   }
   async runsThisMonth(tenantId: string, botId: string, requester: string, month: string): Promise<number> {
+    return this.countRuns(tenantId, botId, requester, month);
+  }
+  // No await between counting and writing, so one process cannot interleave two reservations.
+  async reserve(row: OpenBotUsageRow, limit: number): Promise<boolean> { return this.reserveNow(row, limit); }
+  protected reserveNow(row: OpenBotUsageRow, limit: number): boolean {
+    const parsed = usageRowSchema.parse(row);
+    if (parsed.kind !== 'run') throw new Error('Only a Run reserves a slot');
+    if (this.rows.some(item => item.tenantId === parsed.tenantId && item.id === parsed.id)) return true;
+    if (this.countRuns(parsed.tenantId, parsed.botId, parsed.requester, parsed.month) >= limit) return false;
+    this.rows.push(parsed);
+    return true;
+  }
+  async attach(tenantId: string, reservationId: string, runId: string): Promise<void> {
+    const index = this.rows.findIndex(item => item.tenantId === tenantId && item.id === reservationId);
+    if (index < 0) return;
+    if (this.rows.some(item => item.tenantId === tenantId && item.id === runId)) this.rows.splice(index, 1);
+    else this.rows[index] = { ...this.rows[index]!, id: runId };
+  }
+  async release(tenantId: string, reservationId: string): Promise<void> {
+    this.rows = this.rows.filter(item => !(item.tenantId === tenantId && item.id === reservationId));
+  }
+  protected countRuns(tenantId: string, botId: string, requester: string, month: string): number {
     return this.rows.filter(row => row.tenantId === tenantId && row.botId === botId && row.requester === requester && row.month === month && row.kind === 'run').length;
   }
   async summary(tenantId: string, botId: string, botOwner: string, month: string): Promise<OpenBotUsageLine[]> {
@@ -167,6 +198,9 @@ export class JsonOpenBotUsageStore extends InMemoryOpenBotUsageStore {
   async init(): Promise<void> { await this.serial(() => this.load()); }
   override async record(row: OpenBotUsageRow): Promise<void> { await this.serial(async () => { await this.load(); const before = this.rows.length; await super.record(row); if (this.rows.length !== before) await this.save(); }); }
   override async settle(tenantId: string, id: string, tokens: number): Promise<void> { await this.serial(async () => { await this.load(); const before = JSON.stringify(this.rows); await super.settle(tenantId, id, tokens); if (JSON.stringify(this.rows) !== before) await this.save(); }); }
+  override async reserve(row: OpenBotUsageRow, limit: number): Promise<boolean> { return this.serial(async () => { await this.load(); const before = this.rows.length; const reserved = this.reserveNow(row, limit); if (this.rows.length !== before) await this.save(); return reserved; }); }
+  override async attach(tenantId: string, reservationId: string, runId: string): Promise<void> { await this.serial(async () => { await this.load(); const before = JSON.stringify(this.rows); await super.attach(tenantId, reservationId, runId); if (JSON.stringify(this.rows) !== before) await this.save(); }); }
+  override async release(tenantId: string, reservationId: string): Promise<void> { await this.serial(async () => { await this.load(); const before = this.rows.length; await super.release(tenantId, reservationId); if (this.rows.length !== before) await this.save(); }); }
   override async runsThisMonth(...args: Parameters<InMemoryOpenBotUsageStore['runsThisMonth']>): Promise<number> { await this.init(); return super.runsThisMonth(...args); }
   override async summary(...args: Parameters<InMemoryOpenBotUsageStore['summary']>): Promise<OpenBotUsageLine[]> { await this.init(); return super.summary(...args); }
   async close(): Promise<void> { await this.queue; }
@@ -209,6 +243,41 @@ export class PostgresOpenBotUsageStore implements OpenBotUsageStore {
     const result = await this.pool.query<{ count: string }>("SELECT count(*) FROM aeeis_open_bot_usage WHERE tenant_id=$1 AND bot_id=$2 AND requester=$3 AND month=$4 AND kind='run'", [tenantId, botId, requester, month]);
     return Number(result.rows[0]?.count ?? 0);
   }
+  async reserve(row: OpenBotUsageRow, limit: number): Promise<boolean> {
+    const value = usageRowSchema.parse(row);
+    if (value.kind !== 'run') throw new Error('Only a Run reserves a slot');
+    return this.transaction(async client => {
+      // One lock per person, Bot and month: concurrent reservations count one after another, across processes.
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`open-bot-usage:${value.tenantId}:${value.botId}:${value.requester}:${value.month}`]);
+      if ((await client.query('SELECT 1 FROM aeeis_open_bot_usage WHERE tenant_id=$1 AND id=$2', [value.tenantId, value.id])).rows.length) return true;
+      const used = await client.query<{ count: string }>("SELECT count(*) FROM aeeis_open_bot_usage WHERE tenant_id=$1 AND bot_id=$2 AND requester=$3 AND month=$4 AND kind='run'", [value.tenantId, value.botId, value.requester, value.month]);
+      if (Number(used.rows[0]?.count ?? 0) >= limit) return false;
+      await client.query('INSERT INTO aeeis_open_bot_usage(tenant_id, id, bot_id, bot_owner, requester, kind, month, at, tokens) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+        [value.tenantId, value.id, value.botId, value.botOwner, value.requester, value.kind, value.month, value.at, value.tokens]);
+      return true;
+    });
+  }
+  async attach(tenantId: string, reservationId: string, runId: string): Promise<void> {
+    await this.transaction(async client => {
+      await client.query('INSERT INTO aeeis_open_bot_usage(tenant_id, id, bot_id, bot_owner, requester, kind, month, at, tokens) SELECT tenant_id, $3, bot_id, bot_owner, requester, kind, month, at, tokens FROM aeeis_open_bot_usage WHERE tenant_id=$1 AND id=$2 ON CONFLICT (tenant_id, id) DO NOTHING', [tenantId, reservationId, runId]);
+      await client.query('DELETE FROM aeeis_open_bot_usage WHERE tenant_id=$1 AND id=$2', [tenantId, reservationId]);
+    });
+  }
+  async release(tenantId: string, reservationId: string): Promise<void> {
+    await this.pool.query('DELETE FROM aeeis_open_bot_usage WHERE tenant_id=$1 AND id=$2', [tenantId, reservationId]);
+  }
+  private async transaction<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await work(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally { client.release(); }
+  }
   async summary(tenantId: string, botId: string, botOwner: string, month: string): Promise<OpenBotUsageLine[]> {
     const result = await this.pool.query<{ requester: string; last_at: Date; runs: string; tokens: string }>(
       "SELECT requester, max(at) AS last_at, count(*) FILTER (WHERE kind='run') AS runs, coalesce(sum(tokens),0) AS tokens FROM aeeis_open_bot_usage WHERE tenant_id=$1 AND bot_id=$2 AND bot_owner=$3 AND month=$4 GROUP BY requester ORDER BY max(at) DESC",
@@ -245,18 +314,21 @@ export class OpenBots {
   async ownerName(owner: string, tenantId: string): Promise<string> {
     return (await this.personName(owner, tenantId).catch(() => undefined))?.trim() || owner;
   }
-  /** Refuses a new Run once this person used up the month the owner gave them. */
-  async assertRunAllowed(borrowed: BorrowedBot, who: Ownership): Promise<void> {
-    const used = await this.usage.runsThisMonth(who.tenantId, borrowed.bot.id, who.owner, usageMonth(this.now()));
-    if (used >= borrowed.open.monthlyRunLimit) {
+  /**
+   * Takes one of this person's Runs for the month before the Run starts, or refuses once they used up what the
+   * owner gave them. Returns the reservation id: `attachRun` once the Run exists, `releaseRun` if none started.
+   */
+  async reserveRun(borrowed: BorrowedBot, who: Ownership, key: string): Promise<string> {
+    const at = this.now(), id = `reserve:${key}`;
+    const reserved = await this.usage.reserve({ tenantId: who.tenantId, id, botId: borrowed.bot.id, botOwner: borrowed.bot.owner, requester: who.owner, kind: 'run', month: usageMonth(at), at, tokens: 0 }, borrowed.open.monthlyRunLimit);
+    if (!reserved) {
       const owner = await this.ownerName(borrowed.bot.owner, borrowed.bot.tenantId);
       throw new OpenBotRefusal(`这个月已经用满${owner}给你的 ${borrowed.open.monthlyRunLimit} 个 Run。${borrowed.bot.name}还能照常回话，下个月再开新的 Run。`);
     }
+    return id;
   }
-  async recordRun(borrowed: BorrowedBot, who: Ownership, runId: string): Promise<void> {
-    const at = this.now();
-    await this.usage.record({ tenantId: who.tenantId, id: runId, botId: borrowed.bot.id, botOwner: borrowed.bot.owner, requester: who.owner, kind: 'run', month: usageMonth(at), at, tokens: 0 });
-  }
+  async attachRun(who: Ownership, reservationId: string, runId: string): Promise<void> { await this.usage.attach(who.tenantId, reservationId, runId); }
+  async releaseRun(who: Ownership, reservationId: string): Promise<void> { await this.usage.release(who.tenantId, reservationId); }
   async recordReply(borrowed: BorrowedBot, who: Ownership, key: string, tokens: number): Promise<void> {
     const at = this.now();
     await this.usage.record({ tenantId: who.tenantId, id: `reply:${key}`, botId: borrowed.bot.id, botOwner: borrowed.bot.owner, requester: who.owner, kind: 'reply', month: usageMonth(at), at, tokens: Number.isSafeInteger(tokens) && tokens > 0 ? tokens : 0 });

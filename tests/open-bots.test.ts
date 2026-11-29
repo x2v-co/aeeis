@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { InMemoryTaskBoardStore } from '../src/adapters/task-board-store.js';
 import { InMemoryBotDialogueStore } from '../src/bot-dialogues.js';
 import { InMemoryConversationStore } from '../src/adapters/conversation-store.js';
@@ -14,7 +17,7 @@ import { InMemoryRoutineStore } from '../src/routines.js';
 import { InMemoryTenantMemberStore, TenantMembers } from '../src/tenant-members.js';
 import { ConversationService } from '../src/application/conversation-service.js';
 import { ThreadService } from '../src/application/thread-service.js';
-import { InMemoryOpenBotUsageStore, OpenBots, openAccess, openToolChoices, readOnlyTool, requesterRunOptions } from '../src/open-bots.js';
+import { InMemoryOpenBotUsageStore, JsonOpenBotUsageStore, OpenBots, openAccess, openToolChoices, readOnlyTool, requesterRunOptions } from '../src/open-bots.js';
 import type { ToolGateway } from '../src/integrations.js';
 
 const OWNER_BACKGROUND = '主人私下写的背景：只给 alice 看 OWNER-BG';
@@ -269,6 +272,58 @@ describe('someone else\'s chat with an opened Bot (§4, §5)', () => {
     // Raising the limit lets the next Run through.
     await f.open('alice', { tools: ['web-search'], monthlyRunLimit: 2 });
     expect((await f.say('bob', binding, { text: '第二件', newTask: { title: '第二件' }, intent: 'execute', runOptions: {} })).statusCode).toBe(202);
+  });
+
+  it('never goes past the limit when one person starts several Runs at once', async () => {
+    const f = await fixture();
+    await f.open('alice', { tools: ['web-search'], monthlyRunLimit: 3 });
+    const binding = await f.chat('bob');
+    const current = (await f.call('bob', 'GET', `/conversations/${binding.conversationId}`)).json();
+    const responses = await Promise.all(Array.from({ length: 8 }, (_, i) => f.call('bob', 'POST', `/rooms/${binding.roomId}/dialogue/messages`,
+      { expectedRevision: current.revision, text: `同时的第${i}件`, newTask: { title: `第${i}件` }, intent: 'execute', runOptions: {} }, `bob-burst-${i}`)));
+    await f.app.aeeisBots?.drain();
+    expect(responses.filter(item => item.statusCode === 202)).toHaveLength(3);
+    const refused = responses.filter(item => item.statusCode === 409);
+    expect(refused).toHaveLength(5);
+    for (const item of refused) expect(item.json().error).toBe('这个月已经用满alice给你的 3 个 Run。阿研还能照常回话，下个月再开新的 Run。');
+    expect(await f.runs.list(bob)).toHaveLength(3);
+    const usage = (await f.call('alice', 'GET', `/bots/${f.bot.id}/open/usage`)).json();
+    expect(usage.items).toEqual([expect.objectContaining({ requester: 'bob', runs: 3 })]);
+    // Retrying an accepted request replays it and takes no second slot.
+    const replay = await f.call('bob', 'POST', `/rooms/${binding.roomId}/dialogue/messages`,
+      { expectedRevision: current.revision, text: '同时的第0件', newTask: { title: '第0件' }, intent: 'execute', runOptions: {} }, 'bob-burst-0');
+    expect([202, 409]).toContain(replay.statusCode);
+    expect(await f.usage.runsThisMonth('team-a', f.bot.id, 'bob', new Date().toISOString().slice(0, 7))).toBe(3);
+    // The routes also serialize one person's writes; the limit holds without that gate as well (a caller that has none).
+    await f.open('alice', { tools: ['web-search'], monthlyRunLimit: 5 });
+    const ungated = new ConversationService(f.aggregates, f.runs, new ThreadService(f.runs, f.engine), undefined, undefined, undefined, f.bots);
+    ungated.openBots = new OpenBots(f.bots, f.usage);
+    const settled = await Promise.allSettled(Array.from({ length: 6 }, (_, i) => ungated.post(binding.conversationId,
+      { expectedRevision: current.revision, text: `没有闸门的第${i}件`, newTask: { title: `闸外${i}` }, intent: 'execute', runOptions: {} }, bob, `bob-ungated-${i}`, true)));
+    await f.app.aeeisBots?.drain();
+    expect(settled.filter(item => item.status === 'fulfilled')).toHaveLength(2);
+    for (const item of settled) if (item.status === 'rejected') expect(String(item.reason)).toContain('5 个 Run');
+    expect(await f.runs.list(bob)).toHaveLength(5);
+    expect(await f.usage.runsThisMonth('team-a', f.bot.id, 'bob', new Date().toISOString().slice(0, 7))).toBe(5);
+  });
+
+  it('gives the slot back when no Run starts, and keeps one slot per Run', async () => {
+    for (const store of [new InMemoryOpenBotUsageStore(), new JsonOpenBotUsageStore(join(await mkdtemp(join(tmpdir(), 'aeeis-open-usage-')), 'usage.json'))]) {
+      const row = (id: string) => ({ tenantId: 'team-a', id, botId: 'bot_1', botOwner: 'alice', requester: 'bob', kind: 'run' as const, month: '2026-11', at: '2026-11-29T00:00:00.000Z', tokens: 0 });
+      const results = await Promise.all(Array.from({ length: 6 }, (_, i) => store.reserve(row(`reserve:${i}`), 2)));
+      expect(results.filter(Boolean)).toHaveLength(2);
+      const kept = results.flatMap((ok, i) => ok ? [`reserve:${i}`] : []);
+      await store.release('team-a', kept[0]!);
+      expect(await store.runsThisMonth('team-a', 'bot_1', 'bob', '2026-11')).toBe(1);
+      expect(await store.reserve(row('reserve:again'), 2)).toBe(true);
+      await store.attach('team-a', kept[1]!, 'run_1');
+      // A second request that became the same Run drops its reservation.
+      await store.attach('team-a', 'reserve:again', 'run_1');
+      expect(await store.runsThisMonth('team-a', 'bot_1', 'bob', '2026-11')).toBe(1);
+      await store.settle('team-a', 'run_1', 40);
+      expect(await store.summary('team-a', 'bot_1', 'alice', '2026-11')).toEqual([{ requester: 'bob', lastAt: '2026-11-29T00:00:00.000Z', runs: 1, tokens: 40 }]);
+      await store.close?.();
+    }
   });
 
   it('becomes read-only when the owner closes it again, keeps the history, and reopens', async () => {
