@@ -212,17 +212,23 @@ export class BotDialogueService {
     return this.ensure(members[0]!.principalId, scope, actor);
   }
   async deliver(roomId: string, eventId: string, botId: string, kind: 'intake' | 'entry' | 'handoff', scope: Ownership, actor?: Principal) {
-    // A group line goes to a Bot in the clicker's own scope, so only the Bot's owner can hand it over. Every Bot in a
-    // room speaks for the room owner (AEEIS as its front door), and until the owner opens one to others it takes no work from them.
+    // A group line goes to a Bot in the clicker's own scope. Every Bot in a room speaks for the room owner (AEEIS as its
+    // front door). Someone else can hand a line over only to a Bot its owner opened to them (§11.8): the task then lives
+    // in their own chat with that Bot, under their key and budget, and the group board shows a placeholder without content.
     const room = await this.domain.getRoomForPrincipal(roomId, scope.owner, scope.tenantId);
     const roomOwner = room.owner ?? 'owner';
     if (roomOwner !== scope.owner) {
-      const name = botId === 'aeeis' ? 'AEEIS' : (await this.bots?.get(botId).catch(() => undefined))?.name ?? '这位 Bot';
-      const owner = (await this.personName?.(roomOwner, scope.tenantId).catch(() => undefined))?.trim() || roomOwner;
-      throw new Conflict(`${owner}没有把${name}开放给你，可以请${owner}来交给${name}。`);
+      const borrowed = kind === 'handoff' && room.chat === 'group' && botId !== 'aeeis' ? await this.openBots?.access(botId, scope) : undefined;
+      if (!borrowed) {
+        const name = botId === 'aeeis' ? 'AEEIS' : (await this.bots?.get(botId).catch(() => undefined))?.name ?? '这位 Bot';
+        const owner = (await this.personName?.(roomOwner, scope.tenantId).catch(() => undefined))?.trim() || roomOwner;
+        throw new Conflict(`${owner}没有把${name}开放给你，可以请${owner}来交给${name}。`);
+      }
+      // Writing the task is the requester's own action in the room.
+      await this.domain.assertRoomEventWriter(roomId, scope.owner, scope.tenantId);
     }
     const event = await this.events.get(eventId, scope.owner, scope.tenantId);
-    if (event.roomId !== roomId || event.owner !== scope.owner || event.type !== 'message' || event.operation !== 'publish') throw new NotFound('Unknown channel message');
+    if (event.roomId !== roomId || event.owner !== roomOwner || event.type !== 'message' || event.operation !== 'publish') throw new NotFound('Unknown channel message');
     // AEEIS is the entry of every group channel without being a listed member: it answers
     // unaddressed messages there, so it may also record them in its own conversation.
     const entry = botId === 'aeeis' && room.chat === 'group';

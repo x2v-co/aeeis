@@ -41,6 +41,12 @@ describe.skipIf(!databaseUrl)('PostgreSQL task board controls',() => {
       f.task.runId = `run_${randomUUID()}`; f.task.runRevision = 0; f.task.status = 'queued';
       expect((await f.get()).cards[0]?.column).toBe('ready');
       expect((await pool.query('SELECT accepted_run_id FROM aeeis_task_board_controls')).rows[0].accepted_run_id).toBeNull();
+      // §11.8: relations by room, whoever's scope they are in, never across tenants.
+      await second.link({ tenantId: scope.tenantId,owner: 'bob',roomId: f.room.id,conversationId: 'conv_bob',taskId: 'task_bob',sourceId: 'event_bob' });
+      await second.link({ tenantId: 'team-b',owner: 'dan',roomId: f.room.id,conversationId: 'conv_dan',taskId: 'task_dan',sourceId: 'event_dan' });
+      expect([...new Set((await second.inRoom(f.room.id,scope.tenantId)).map(row => row.owner))].sort()).toEqual([scope.owner,'bob'].sort());
+      expect((await second.inRoom(f.room.id,'team-b')).map(row => row.owner)).toEqual(['dan']);
+      expect((await pool.query("SELECT to_regclass('aeeis_room_tasks_room_idx') AS name")).rows[0].name).toBe('aeeis_room_tasks_room_idx');
       // Rollback only removes rebuildable tables. Audits remain readable; a
       // compatible init and bounded Room scan restore relations and controls.
       await pool.query('BEGIN; DROP TABLE aeeis_task_board_controls; DROP TABLE aeeis_room_tasks; COMMIT;');

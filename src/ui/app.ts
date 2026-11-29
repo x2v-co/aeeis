@@ -2484,6 +2484,8 @@ interface ChannelBoardView {
   citations: Array<{ eventId: string; sequence?: number; conversationId: string; taskId: string; agentId?: string; actorId: string; actorType: string; at?: string; content: string; automatic?: boolean }>;
   actions: Array<{ eventId: string; sequence?: number; kind: string; conversationId: string; taskId: string; agentId?: string; at?: string }>;
   wip: Array<{ agentId: string; count: number }>;
+  /** §11.8: tasks other people handed to a Bot opened to them. Only who, which Bot and the status; the card is in their own chat. */
+  placeholders?: Array<{ requesterId: string; requesterName: string; botId: string; botName: string; status: string; column: string; mine?: boolean }>;
 }
 function channelLog(): SessionEventSummary[] {
   if (!laterChannelEvents.length && !liveChannelEvents.length) return groupEvents;
@@ -2750,10 +2752,13 @@ function renderChannelBoard(): void {
     return [{ view, task, owner, ownerId, decision }];
   });
   const placed = cards.map(card => ({ ...card, column: boardCardFor(card.view.id, card.task.id)?.column ?? boardColumn(card.task.status, card.decision, taskRunId(card.task)) }));
+  const elsewhere = boardState()?.placeholders ?? [];
   const failed = placed.filter(card => card.column === 'failed');
+  const failedElsewhere = elsewhere.filter(item => item.column === 'failed');
   failures.replaceChildren();
-  failures.append(document.createTextNode(failed.length ? `有 ${failed.length} 件失败或读不到` : '没有失败或读不到的事'));
+  failures.append(document.createTextNode(failed.length + failedElsewhere.length ? `有 ${failed.length + failedElsewhere.length} 件失败或读不到` : '没有失败或读不到的事'));
   for (const card of failed) failures.append(boardCard(card.view, card.task, card.owner, 'channel-failure-card', card.decision));
+  for (const item of failedElsewhere) failures.append(boardPlaceholder(item));
   const doing = placed.filter(card => card.column === 'doing');
   const loads = new Map<string, { name: string; count: number }>();
   for (const card of doing) {
@@ -2773,15 +2778,17 @@ function renderChannelBoard(): void {
     const section = element('section', '', 'channel-board-column');
     section.dataset.column = column.id;
     const items = placed.filter(card => card.column === column.id);
+    const others = elsewhere.filter(item => item.column === column.id);
     const head = element('h3', '', 'channel-board-column-head');
-    head.append(element('span', column.title, 'channel-board-column-title'), ' ', element('span', String(items.length), 'channel-board-count'));
+    head.append(element('span', column.title, 'channel-board-column-title'), ' ', element('span', String(items.length + others.length), 'channel-board-count'));
     const list = element('div', '', 'channel-board-list');
-    if (!items.length) list.append(element('p', '这一列还空着', 'channel-board-empty'));
+    if (!items.length && !others.length) list.append(element('p', '这一列还空着', 'channel-board-empty'));
     for (const card of items) list.append(boardCard(card.view, card.task, card.owner, 'channel-board-card', card.decision));
+    for (const item of others) list.append(boardPlaceholder(item));
     section.append(head, list);
     columns.append(section);
   }
-  if (!cards.length) columns.append(element('p', '这个频道还没有记下的事。'));
+  if (!cards.length && !elsewhere.length) columns.append(element('p', '这个频道还没有记下的事。'));
   columns.scrollLeft = scrolled;
 }
 const BOARD_MOVE_PENDING = 'aeeis.board.pending';
@@ -2815,6 +2822,17 @@ function boardTargets(card: ChannelBoardCardView): BoardColumn[] {
   if (!['discussion', 'preparing', 'queued', 'planning', 'running', 'reviewing'].includes(card.status)) return [];
   const live = card.runId && card.status !== 'queued';
   return BOARD_COLUMNS.map(column => column.id).filter(column => column !== card.column && column !== 'review' && column !== 'done' && !(live && (column === 'capture' || column === 'ready')));
+}
+/** §11.8: someone else's group task, kept in their own chat. Who handed it to which Bot and the status; no title, nothing to open. */
+function boardPlaceholder(item: NonNullable<ChannelBoardView['placeholders']>[number]): HTMLElement {
+  const card = element('div', '', 'board-card board-placeholder');
+  const inner = element('div', '', 'channel-board-card');
+  const who = item.mine ? '你' : item.requesterName;
+  const meta = element('span', '', 'board-card-meta');
+  meta.append(element('span', `${who}交给了${item.botName}`, 'board-card-owner'), element('span', item.status === 'discussion' ? '仅讨论，未执行' : item.status === 'preparing' ? '正在准备执行' : item.status === 'unreadable' ? '读不到' : runStatusLabel(item.status)));
+  inner.append(meta, element('span', item.mine ? `内容在你和${item.botName}的对话里。` : `内容在${who}和${item.botName}的对话里，只有${who}能看到。`, 'board-placeholder-note'));
+  card.append(inner);
+  return card;
 }
 function boardTag(text: string, tone = ''): HTMLElement {
   return element('span', text, tone ? `board-tag board-tag-${tone}` : 'board-tag');
@@ -5094,6 +5112,9 @@ function renderGroupTranscript(): void {
 function sentHandoffChoices(event: SessionEventSummary): RosterBot[] {
   const heard = new Set((event.audienceSnapshot?.participants ?? []).map(item => item.principalId));
   const present = new Set(groupMembers.filter(member => member.role === 'agent' && member.status === 'active').map(member => member.principalId));
+  const room = roomSummaries.find(item => item.id === event.roomId);
+  // Someone else's group: only Bots their owners opened to you, and never AEEIS (it is the room owner's front door).
+  if (!ownRoom(room)) return openBotRecords.filter(bot => heard.has(bot.id) && present.has(bot.id));
   const owned = new Set(ownedBotRecords.map(bot => bot.id));
   return rosterBots().filter(bot => bot.id === 'aeeis' || owned.has(bot.id) && heard.has(bot.id) && present.has(bot.id));
 }
@@ -5107,7 +5128,8 @@ function sentHandoffDefault(event: SessionEventSummary, shown: SessionEventSumma
 function sentHandoffAllowed(event: SessionEventSummary): boolean {
   if (!botDialogueRouting || !conversationEnabled || event.type !== 'message' || (event.operation ?? 'publish') !== 'publish' || event.actorType === 'system') return false;
   const room = roomSummaries.find(item => item.id === event.roomId);
-  return Boolean(room && room.status === 'active' && roomChat(room) !== 'direct' && ownRoom(room));
+  if (!room || room.status !== 'active' || roomChat(room) === 'direct') return false;
+  return ownRoom(room) || (room.memberRole === 'editor' && sentHandoffChoices(event).length > 0);
 }
 function appendSentHandoff(item: HTMLElement, event: SessionEventSummary, shown: SessionEventSummary[]): void {
   if (!sentHandoffAllowed(event)) return;
@@ -5143,10 +5165,25 @@ function appendSentHandoff(item: HTMLElement, event: SessionEventSummary, shown:
     const bot = choices.find(candidate => candidate.id === select.value);
     if (!bot) return;
     confirm.disabled = true; select.disabled = true;
-    void handOverSentLine(event, bot).catch(error => message(errorMessage(error))).finally(() => { confirm.disabled = false; select.disabled = false; });
+    const own = ownRoom(roomSummaries.find(item => item.id === event.roomId));
+    void (own ? handOverSentLine(event, bot) : handOverToOpenBot(event, bot)).catch(error => message(errorMessage(error))).finally(() => { confirm.disabled = false; select.disabled = false; });
   });
-  row.append(element('small', '只列发这句话时就在群里的 Bot。记成它的一条讨论，不会开工。'), select, confirm, cancel);
+  const own = ownRoom(roomSummaries.find(item => item.id === event.roomId));
+  row.append(element('small', own ? '只列发这句话时就在群里的 Bot。记成它的一条讨论，不会开工。' : '只列开放给你、发这句话时就在群里的 Bot。记在你和它的对话里，别人看不到内容；群任务板上只显示谁交给了谁。'), select, confirm, cancel);
   item.append(row);
+}
+/**
+ * §11.8: hands a line in someone else's group to a Bot opened to you. The task is written in your own chat with that
+ * Bot; nothing goes back into the group, whose board shows only a placeholder.
+ */
+async function handOverToOpenBot(event: SessionEventSummary, bot: RosterBot): Promise<void> {
+  const roomId = event.roomId;
+  await api<ConversationPost>(`/rooms/${encodeURIComponent(roomId)}/session-events/${encodeURIComponent(event.id)}/deliver`, { botId: bot.id, kind: 'handoff' });
+  sentHandoffEventId = '';
+  sentHandoffNote = { eventId: event.id, text: `已交给${bot.name}，记在你和${bot.name}的对话里，未执行。群任务板上只显示你交给了${bot.name}。` };
+  channelTranscriptKey = '';
+  await loadGroup(roomId);
+  if (channelBoardOpen) { await loadChannelBoardState(roomId); renderChannelBoard(); }
 }
 /** Hands a line already in the group to a Bot. The server records it once per Bot, so pressing again returns the same task. */
 async function handOverSentLine(event: SessionEventSummary, bot: RosterBot): Promise<void> {

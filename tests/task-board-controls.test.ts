@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID,randomBytes } from 'node:crypto';
 import { configureContentEncryption,contentEncryption,ContentCipher,InMemoryContentKeyStore } from '../src/content-encryption.js';
-import { InMemoryTaskBoardStore,FileTaskBoardStore,taskBoardMigration } from '../src/adapters/task-board-store.js';
+import { InMemoryTaskBoardStore,FileTaskBoardStore,taskBoardMigration,roomTasksByRoomMigration } from '../src/adapters/task-board-store.js';
 import { InMemorySessionEventRepository,JsonSessionEventRepository } from '../src/session-events.js';
 import { ChannelBoardService } from '../src/channel-board.js';
 import { boardColumn,emptyDecision,type BoardColumn } from '../src/channel-task-action.js';
@@ -18,6 +18,7 @@ const columns: BoardColumn[] = ['capture','ready','doing','blocked','review','do
 describe('task board controls', () => {
   it('keeps migration and embedded SQL identical and installs exactly 39 RLS policies',async () => {
     expect(await readFile('src/adapters/migrations/008-task-board-controls.sql','utf8')).toBe(taskBoardMigration);
+    expect(await readFile('src/adapters/migrations/010-room-tasks-by-room.sql','utf8')).toBe(roomTasksByRoomMigration);
     expect(TENANT_POLICIES).toHaveLength(45);
     expect(TENANT_POLICIES.map(item => item.table)).toEqual(expect.arrayContaining(['aeeis_room_tasks','aeeis_task_board_controls']));
   });

@@ -243,6 +243,16 @@ export function buildApp(options: Options) {
       const binding = await dialogues?.binding(roomId, { owner: actorId, tenantId });
       if (!binding || binding.phase !== 'ready' || binding.roomId !== roomId) return undefined;
       return conversations!.get(binding.conversationId, { owner: actorId, tenantId });
+    }, {
+      // §11.8: a group task kept in the requester's own chat with a Bot opened to them. Only the Bot and the status leave their scope.
+      status: async (conversationId, taskId, requester, tenantId) => {
+        if (!conversations) return undefined;
+        const view = await conversations.get(conversationId, { owner: requester, tenantId });
+        if (!view.botOwner || !view.agentId) return undefined;
+        const task = view.tasks.find(item => item.id === taskId);
+        return task ? { botId: view.agentId, status: task.status } : undefined;
+      },
+      personName: (principalId, tenantId) => personName(principalId, tenantId),
     })
     : undefined;
   /** Display name of a group participant: AEEIS, one of the owner's Bots, or a registered Agent. */
@@ -2355,7 +2365,13 @@ export function buildApp(options: Options) {
       try {
         const event = await options.sessionEvents.get(source.externalEventId,scope.owner,scope.tenantId);
         const room = await options.domain.getRoomForPrincipal(event.roomId,scope.owner,scope.tenantId);
-        if ((room.owner ?? 'owner') !== scope.owner || event.owner !== scope.owner) continue;
+        const roomOwner = room.owner ?? 'owner';
+        // §11.8: someone else's group line handed to a Bot opened to them. The relation is in their scope; the group board shows a placeholder.
+        if (current.botOwner && room.chat === 'group' && roomOwner !== scope.owner && event.owner === roomOwner) {
+          for (const taskId of taskIds) await channelBoard.controls.link({ ...scope,roomId: room.id,conversationId: id,taskId,sourceId: event.id });
+          continue;
+        }
+        if (roomOwner !== scope.owner || event.owner !== scope.owner) continue;
         for (const taskId of taskIds) await channelBoard.controls.link({ ...scope,roomId: room.id,conversationId: id,taskId,sourceId: event.id });
       } catch (error) { if (!(error instanceof AeeisNotFound)) throw error; }
     }
@@ -2383,7 +2399,9 @@ export function buildApp(options: Options) {
   app.post<{ Params: { id: string } }>('/api/rooms/:id/dialogue/artifacts', async request => dialogueService().saveArtifact(request.params.id, request.body, request.headers['idempotency-key'], conversationScope(request), principalOf(request)));
   app.post<{ Params: { id: string; eventId: string } }>('/api/rooms/:id/session-events/:eventId/deliver', async request => {
     const body = z.object({ botId: z.string().min(1).max(100), kind: z.enum(['intake', 'entry', 'handoff']) }).strict().parse(request.body);
-    return dialogueService().deliver(request.params.id, request.params.eventId, body.botId, body.kind, conversationScope(request), principalOf(request));
+    const result = await dialogueService().deliver(request.params.id, request.params.eventId, body.botId, body.kind, conversationScope(request), principalOf(request));
+    await registerTaskRelations(result.conversation.id, conversationScope(request));
+    return result;
   });
   app.post<{ Params: { id: string } }>('/api/rooms/:id/dialogue/messages', async (request, reply) => {
     const scope = conversationScope(request);

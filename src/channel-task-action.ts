@@ -134,6 +134,14 @@ export interface ChannelBoard {
   citations: BoardCitation[];
   actions: BoardActionMark[];
   wip: Array<{ agentId: string; count: number }>;
+  /** Tasks other people handed to a Bot opened to them (§11.8). The card lives in their own chat; the board only knows who, which Bot and the status. */
+  placeholders?: BoardPlaceholder[];
+}
+/** A group task kept in someone else's scope. It carries no title, text or ids of their conversation. */
+export interface BoardPlaceholder {
+  requesterId: string; requesterName: string; botId: string; botName: string; status: string; column: BoardColumn;
+  /** The reader is the person who handed it over: the card is in their chat with this Bot. */
+  mine?: true;
 }
 
 export const WIP_LIMIT = 3;

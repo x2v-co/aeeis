@@ -5,7 +5,7 @@ import { AeeisConflict, AeeisNotFound, type AeeisService } from './application/a
 import type { SessionEvent, SessionEventService } from './session-events.js';
 import {
   WIP_LIMIT, actionNeedsAgent, channelTaskActionKindSchema, actionNeedsReason, emptyDecision, applyTaskAction, eventTaskAction, projectChannelBoard, taskActionLine, writableTaskActionKinds,
-  type BoardConversationView, type BoardDecision, type BoardEvent, type ChannelBoard, type ChannelTaskAction, eventCitation,
+  type BoardConversationView, type BoardDecision, type BoardEvent, type BoardPlaceholder, type ChannelBoard, type ChannelTaskAction, eventCitation, boardColumn,
 } from './channel-task-action.js';
 
 const id = z.string().trim().regex(/^[a-z][a-z0-9_.-]{1,127}$/);
@@ -27,6 +27,12 @@ type ServerTaskActionInput = z.infer<typeof serverTaskActionInputSchema>;
  * reader cannot open it; the board then shows its tasks as unreadable. */
 export type BoardConversationReader = (conversationId: string, actorId: string, tenantId: string) => Promise<BoardConversationView | undefined>;
 export type BoardNameReader = (agentId: string, tenantId: string) => Promise<string | undefined>;
+/** A group task someone other than the room owner keeps in their own chat with a Bot opened to them (§11.8).
+ * Reads that person's scope on the server and returns only which Bot holds it and its status, nothing else. */
+export interface BoardElsewhere {
+  status(conversationId: string, taskId: string, requester: string, tenantId: string): Promise<{ botId: string; status: string } | undefined>;
+  personName(principalId: string, tenantId: string): Promise<string | undefined>;
+}
 export interface BoardHolding {
   roomId: string; roomTitle: string; conversationId: string; taskId: string; holderId: string; fromId: string; title?: string; status: string; putDown?: true;
   /** The channel's block note: the task waits for a person even though no Run asks. */
@@ -43,7 +49,23 @@ export class ChannelBoardService {
     private readonly nameOf: BoardNameReader = async () => undefined,
     readonly controls: TaskBoardStore = new InMemoryTaskBoardStore(),
     private readonly directConversation: (roomId: string, actorId: string, tenantId: string) => Promise<BoardConversationView | undefined> = async () => undefined,
+    private readonly elsewhere?: BoardElsewhere,
   ) {}
+
+  /** Content-free cards for tasks other people keep in their own scope. The room owner's board never reads their conversation. */
+  private async placeholders(roomId: string, roomOwner: string, actorId: string, tenantId: string): Promise<BoardPlaceholder[]> {
+    if (!this.elsewhere) return [];
+    const rows = (await this.controls.inRoom(roomId, tenantId)).filter(row => row.owner !== roomOwner && row.tenantId === tenantId && row.roomId === roomId);
+    const items: BoardPlaceholder[] = [];
+    for (const row of rows) {
+      const found = await this.elsewhere.status(row.conversationId, row.taskId, row.owner, tenantId).catch(() => undefined);
+      if (!found) continue;
+      const requesterName = (await this.elsewhere.personName(row.owner, tenantId).catch(() => undefined))?.trim() || row.owner;
+      items.push({ requesterId: row.owner, requesterName, botId: found.botId, botName: await this.nameFor(found.botId, tenantId), status: found.status, column: boardColumn(found.status),
+        ...(row.owner === actorId ? { mine: true as const } : {}) });
+    }
+    return items;
+  }
 
   /** Display name of a participant; the id itself when there is none. */
   async nameFor(agentId: string, tenantId: string): Promise<string> {
@@ -82,7 +104,8 @@ export class ChannelBoardService {
     if (fresh.length !== history.length) board = await this.snapshot(roomId, actorId, tenantId, fresh);
     const latestAudits = new Map(fresh.filter(event => event.taskAction?.schemaVersion === 'channel-task-action/2' || event.taskAction?.schemaVersion === 'channel-task-action/1' && event.taskAction.boardVersion !== undefined).map(event => [JSON.stringify([event.taskAction!.conversationId,event.taskAction!.taskId]),event]));
     await this.controls.repair?.([...latestAudits.values()]);
-    return board;
+    const placeholders = await this.placeholders(roomId, owner, actorId, tenantId);
+    return placeholders.length ? { ...board, placeholders } : board;
   }
 
   private async snapshot(roomId: string, actorId: string, tenantId: string, history: readonly SessionEvent[]): Promise<ChannelBoard> {
