@@ -283,9 +283,16 @@ describe('share storage and redaction helpers', () => {
     expect(JSON.stringify(shared)).not.toContain('[REDACTED]');
     expect(shared.events[0]!.data).toEqual({ toolId: 'web-search', authorization: 'authorized' });
     expect(shared.toolReceipts[0]!.authorization).toMatchObject({ decision: 'authorized' });
+    // The same pair quoted inside text (a prompt or an observation) is not a credential either.
+    const quoted = { ...run, calls: [{ prompt: 'observations: [{"tool":"web-search","authorization":"authorized"}] and authorization: isolated' }] };
+    const quotedView = redactRunData(quoted, { credentialSource: quoted, capFields: false });
+    expect(JSON.stringify(quotedView)).not.toContain('[REDACTED]');
+    expect(quotedView.calls[0]!.prompt).toBe(quoted.calls[0]!.prompt);
     // Any other authorization string is still a credential.
-    const leaky = { events: [{ data: { authorization: 'opaque-auth-value' } }], note: 'copied opaque-auth-value' };
-    expect(JSON.stringify(redactRunData(leaky, { credentialSource: leaky }))).not.toContain('opaque-auth-value');
+    const leaky = { events: [{ data: { authorization: 'opaque-auth-value' } }], note: 'copied opaque-auth-value', text: 'authorization: other-auth-value' };
+    const leakyView = JSON.stringify(redactRunData(leaky, { credentialSource: leaky }));
+    expect(leakyView).not.toContain('opaque-auth-value');
+    expect(leakyView).not.toContain('other-auth-value');
   });
   it('never scrubs one- or two-character values across a Run, but still removes the field', () => {
     const result = redactRunData({ apiKey: '1', token: 'ab', note: '12月1日 最低-1℃，ab 测试' }, { capFields: false });

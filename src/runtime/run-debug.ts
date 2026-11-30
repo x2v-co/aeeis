@@ -51,6 +51,12 @@ const isRawProviderKey = (key: string): boolean => rawProviderKey.test(key.repla
 // honor escapes so a credential copied into another field can be scrubbed.
 const credentialAssignment = /(?<![\w.-])((["']?[\w.-]{1,160}(?:[ _-](?:key|id|secret))?["']?)\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;{}\[\]"'\n]+)/gi;
 const assignmentKey = (key: string): string => key.replace(/^["']|["']$/g, '');
+/** `authorization: authorized` written in text (a prompt or observation quoting a tool event) is the same admission
+ * decision, not a credential. The raw value may still carry its quotes. */
+const admissionAssignment = (key: string, raw: string): boolean => {
+  const value = raw.replace(/^["']|["']$/g, '');
+  return assignmentKey(key).toLowerCase() === 'authorization' && ADMISSION_DECISIONS.has(value);
+};
 function quotedEnd(text: string, start: number): number | undefined {
   for (let i = start + 1; i < text.length; i++) {
     if (text[i] === '\\') i++;
@@ -181,7 +187,7 @@ export function redactRunData<T>(value: T, options: { capFields?: boolean; crede
     if (typeof item === 'string') {
       if (sensitive && item.length) secrets.add(item);
       for (const match of item.matchAll(credentialAssignment)) {
-        if (!isSensitiveAssignment(assignmentKey(match[2]!))) continue;
+        if (!isSensitiveAssignment(assignmentKey(match[2]!)) || admissionAssignment(match[2]!, match[3]!)) continue;
         const raw = match[3]!;
         if (raw.startsWith('"')) {
           try { const decoded = JSON.parse(raw) as string; if (decoded.length) secrets.add(decoded); } catch { /* incomplete string */ }
@@ -221,7 +227,7 @@ export function redactRunData<T>(value: T, options: { capFields?: boolean; crede
       .replace(/(\/(?:api\/)?share\/)[A-Za-z0-9_-]{43}/g, '$1[REDACTED]')
       .replace(/([?&](?:sig|signature|x-amz-[\w-]+|key|apikey|api_key|code|auth|token|access_token|refresh_token|id_token)=)[^&#\s"'<>]+/gi, '$1[REDACTED]')
       .replace(/\btk_[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
-      .replace(credentialAssignment, (match, prefix: string, key: string) => isSensitiveAssignment(assignmentKey(key)) ? `${prefix}[REDACTED]` : match);
+      .replace(credentialAssignment, (match, prefix: string, key: string, value: string) => isSensitiveAssignment(assignmentKey(key)) && !admissionAssignment(key, value) ? `${prefix}[REDACTED]` : match);
     return capField(redactEnvBlocks(result));
   };
   const visit = (item: unknown, depth = 0): unknown => {
