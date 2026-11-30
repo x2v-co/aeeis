@@ -5098,4 +5098,35 @@ describe('handing a sent group line to a Bot', () => {
     expect(events.filter(event => event.type === 'system')).toEqual([]);
     expect(el('error').textContent).toBe('');
   });
+
+  it('names the room owner in someone else\'s group; only the reader\'s own lines are 你', async () => {
+    // bob is an editor in alice's room. The room's member list never includes its owner.
+    const room = { id: 'room_alice', title: 'alice 的群', description: '群聊', chat: 'group', status: 'active', memberRole: 'editor', canEdit: true, canWrite: true, createdAt: date, updatedAt: date };
+    const member = (principalId: string, role = 'agent') => ({ id: `member_${principalId}`, roomId: room.id, principalId, role, status: 'active', invitedBy: 'alice', createdAt: date, updatedAt: date });
+    const heard = { digest: 'b'.repeat(64), participants: [{ principalId: 'alice', role: 'owner' }, { principalId: 'bob', role: 'editor' }, { principalId: 'bot_alice001', role: 'agent' }] };
+    const line = (id: string, actorId: string, content: string) => ({ id, roomId: room.id, goalId: 'goal_group', owner: 'alice', operation: 'publish', type: 'message', actorType: 'principal', actorId, content, evidenceRefs: [], audienceSnapshot: heard, idempotencyKey: id, createdAt: date });
+    const events = [line('evt_alice', 'alice', '大家看看发布清单'), line('evt_bob', 'bob', '我来看第二点')];
+    const view = { ...fixture(), agentId: 'aeeis' };
+    const h = harness(view as any, { owned: true, handler: url => {
+      if (url === '/api/status') return response({ modelConfigured: true, runner: 'fixture', mode: 'principal-scoped', principal: 'bob', tenantId: 'team-a', conversationRouting: true, botDialogueRouting: true, botTeamConfigured: true });
+      if (url === '/api/bots/aeeis/dialogue') return response({ roomId: 'room_aeeis', conversationId: view.id, revision: view.revision, bindingVersion: 2 });
+      if (url === '/api/rooms') return response([room]);
+      if (url === `/api/rooms/${room.id}/members`) return response([member('bob', 'editor'), member('bot_alice001')]);
+      if (url === '/api/members') return response({ canName: false, members: [
+        { principalId: 'alice', name: '艾丽丝', source: 'listed', isSelf: false },
+        { principalId: 'bob', name: '鲍勃', source: 'listed', isSelf: true },
+      ] });
+      if (url.startsWith(`/api/rooms/${room.id}/session-events`)) return response({ items: events });
+      return undefined;
+    } });
+    start(h.fetch);
+    await ready();
+    await vi.waitFor(() => expect([...doc().querySelectorAll<HTMLButtonElement>('#chats .group-row')].some(button => button.textContent?.includes('alice 的群'))).toBe(true));
+    [...doc().querySelectorAll<HTMLButtonElement>('#chats .group-row')].find(button => button.textContent?.includes('alice 的群'))!.click();
+    const author = (text: string) => [...el('group-transcript').querySelectorAll('article, li, div')]
+      .find(item => item.querySelector('strong') && item.textContent?.includes(text) && !item.querySelector('article, li'))?.querySelector('strong')?.textContent;
+    await vi.waitFor(() => expect(author('大家看看发布清单')).toBe('艾丽丝'));
+    expect(author('我来看第二点')).toBe('你');
+    expect(el('error').textContent).toBe('');
+  });
 });
