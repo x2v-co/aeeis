@@ -1059,6 +1059,8 @@ void loadActionPolicy();
  * the same for everyone in the tenant. People on the configured list are managed by configuration, not here. */
 interface MemberView { principalId: string; name: string; displayName?: string; googleName?: string; email?: string; source: 'listed' | 'domain' | 'invite' | 'self'; status?: 'invited' | 'active' | 'suspended' | 'removed'; admin?: boolean; configured?: boolean; lastSignInAt?: string; isSelf: boolean }
 interface InviteView { inviteId: string; email: string; displayName?: string; invitedAt: string; expiresAt: string; state: 'pending' | 'expired'; configured: boolean }
+/** Whether the invite mail went out. Missing when this AEEIS sends no mail. */
+type InviteMailResult = { sent: true } | { sent: false; error: string };
 interface PersonView extends MemberView { sharedGroups: Array<{ id: string; title: string }> }
 const MEMBER_SOURCE: Record<MemberView['source'], string> = { listed: '登录名单', domain: '域名登录', invite: '邀请加入', self: '你自己' };
 const MEMBER_STATUS: Record<NonNullable<MemberView['status']>, string> = { invited: '邀请中', active: '已加入', suspended: '已停用', removed: '移出中' };
@@ -1206,10 +1208,15 @@ async function setMemberAdmin(member: MemberView, admin: boolean): Promise<void>
 async function inviteMember(email: string, displayName: string): Promise<boolean> {
   const note = $('member-note');
   try {
-    const invite = await api<InviteView>('/members/invites', { email, ...(displayName ? { displayName } : {}) });
+    const { mail, ...invite } = await api<InviteView & { mail?: InviteMailResult }>('/members/invites', { email, ...(displayName ? { displayName } : {}) });
     inviteViews = [invite, ...inviteViews.filter(item => item.email !== invite.email)];
     renderMembers();
-    if (note) note.textContent = `已邀请 ${invite.email}，${new Date(invite.expiresAt).toLocaleDateString()} 前有效。把这句话发给对方：「${inviteSentence()}」`;
+    const until = new Date(invite.expiresAt).toLocaleDateString();
+    if (note) note.textContent = mail?.sent
+      ? `已邀请 ${invite.email}，${until} 前有效，邀请邮件已发出。`
+      : mail
+        ? `已邀请 ${invite.email}，${until} 前有效，但邀请邮件没发出去（${mail.error}）。把这句话发给对方：「${inviteSentence()}」`
+        : `已邀请 ${invite.email}，${until} 前有效。把这句话发给对方：「${inviteSentence()}」`;
     return true;
   } catch (error) { if (note) note.textContent = errorMessage(error); return false; }
 }
