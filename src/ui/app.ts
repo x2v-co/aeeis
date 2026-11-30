@@ -5155,6 +5155,8 @@ function appendSentHandoff(item: HTMLElement, event: SessionEventSummary, shown:
     select.append(option);
   }
   select.value = sentHandoffDefault(event, shown, choices);
+  // In someone else's group AEEIS is not offered, so the fallback default is the first Bot that is.
+  if (!choices.some(bot => bot.id === select.value) && choices[0]) select.value = choices[0].id;
   const confirm = element('button', '交给', 'quiet-button') as HTMLButtonElement;
   confirm.type = 'button';
   confirm.dataset.handOverConfirm = event.id;
