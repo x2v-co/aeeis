@@ -245,12 +245,19 @@ export function buildApp(options: Options) {
       return conversations!.get(binding.conversationId, { owner: actorId, tenantId });
     }, {
       // §11.8: a group task kept in the requester's own chat with a Bot opened to them. Only the Bot and the status leave their scope.
-      status: async (conversationId, taskId, requester, tenantId) => {
-        if (!conversations) return undefined;
-        const view = await conversations.get(conversationId, { owner: requester, tenantId });
-        if (!view.botOwner || !view.agentId) return undefined;
-        const task = view.tasks.find(item => item.id === taskId);
-        return task ? { botId: view.agentId, status: task.status } : undefined;
+      // A light read: the stored conversation and that task's latest Run, no full view.
+      status: async (conversationId, taskId, requester, tenantId, finishedAfter) => {
+        if (!options.conversationStore) return undefined;
+        const scope = { owner: requester, tenantId };
+        const stored = await options.conversationStore.get(conversationId, scope);
+        if (!stored.botOwner || !stored.agentId) return undefined;
+        const task = stored.tasks.find(item => item.id === taskId);
+        if (!task) return undefined;
+        if (!task.latestRunId) return { botId: stored.agentId, status: task.pendingMessageId ? 'preparing' : 'discussion' };
+        const run = await options.repository.get(task.latestRunId, scope).catch(() => undefined);
+        if (!run) return task.createdAt < finishedAfter ? undefined : { botId: stored.agentId, status: 'unreadable' };
+        if (['succeeded', 'failed', 'cancelled'].includes(run.status) && run.updatedAt < finishedAfter) return undefined;
+        return { botId: stored.agentId, status: run.status };
       },
       personName: (principalId, tenantId) => personName(principalId, tenantId),
     })
@@ -2400,7 +2407,9 @@ export function buildApp(options: Options) {
   app.post<{ Params: { id: string; eventId: string } }>('/api/rooms/:id/session-events/:eventId/deliver', async request => {
     const body = z.object({ botId: z.string().min(1).max(100), kind: z.enum(['intake', 'entry', 'handoff']) }).strict().parse(request.body);
     const result = await dialogueService().deliver(request.params.id, request.params.eventId, body.botId, body.kind, conversationScope(request), principalOf(request));
-    await registerTaskRelations(result.conversation.id, conversationScope(request));
+    // The hand-off is saved. A failed relation write only delays the board; the next board read or sweep registers it.
+    await registerTaskRelations(result.conversation.id, conversationScope(request))
+      .catch(error => console.error('AEEIS hand-off relation was not registered', error instanceof Error ? error.message : error));
     return result;
   });
   app.post<{ Params: { id: string } }>('/api/rooms/:id/dialogue/messages', async (request, reply) => {

@@ -46,6 +46,7 @@ describe.skipIf(!databaseUrl)('PostgreSQL task board controls',() => {
       await second.link({ tenantId: 'team-b',owner: 'dan',roomId: f.room.id,conversationId: 'conv_dan',taskId: 'task_dan',sourceId: 'event_dan' });
       expect([...new Set((await second.inRoom(f.room.id,scope.tenantId)).map(row => row.owner))].sort()).toEqual([scope.owner,'bob'].sort());
       expect((await second.inRoom(f.room.id,'team-b')).map(row => row.owner)).toEqual(['dan']);
+      expect((await second.inRoom(f.room.id,scope.tenantId,{ excludeOwner: scope.owner,limit: 1 })).map(row => row.owner)).toEqual(['bob']);
       expect((await pool.query("SELECT to_regclass('aeeis_room_tasks_room_idx') AS name")).rows[0].name).toBe('aeeis_room_tasks_room_idx');
       // Rollback only removes rebuildable tables. Audits remain readable; a
       // compatible init and bounded Room scan restore relations and controls.

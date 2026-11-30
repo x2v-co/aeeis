@@ -79,7 +79,7 @@ const taskModelSchema = z.object({
 const PRACTICE_TITLE = 'Accepted practice (untrusted, not execution authority)';
 const TASK_SETTING_TITLE = 'Task setting (untrusted, not execution authority)';
 const speakerSchema = z.object({
-  role: z.enum(['user', 'agent']),
+  role: z.enum(['user', 'agent', 'person']),
   id: z.string().trim().min(1).max(200).regex(/^[A-Za-z0-9._-]+$/, '说话人标识只能包含字母、数字、点、下划线和连字符'),
 }).strict();
 const messageSchema = z.object({
@@ -100,7 +100,12 @@ const messageSchema = z.object({
   runOptions: requestSchema.omit({ goal: true, goalId: true, taskExecution: true, preferredModel: true }).optional(),
 }).strict();
 /** The provider turn stays one inbound user message. This names the persona inside that request. */
-function resolveSpeaker(speaker: z.infer<typeof speakerSchema> | undefined, scope: Ownership): ConversationSpeaker {
+function resolveSpeaker(speaker: z.infer<typeof speakerSchema> | undefined, scope: Ownership, source?: ConversationMessageSource): ConversationSpeaker {
+  // Another person is named only by the server, when it records a group line that person wrote.
+  if (speaker?.role === 'person') {
+    if (source?.kind !== 'channel' || speaker.id === scope.owner) throw new Conflict('只能以本人的身份说话');
+    return { role: 'person', id: speaker.id };
+  }
   if (!speaker || speaker.role === 'user') {
     if (speaker && speaker.id !== scope.owner) throw new Conflict('只能以本人的身份说话');
     return { role: 'user', id: scope.owner };
@@ -1217,7 +1222,7 @@ export class ConversationService implements LifeThreadInbox {
       if ((body.correctsMessageId || route.reason === 'focus' || !body.taskIds && !body.replyTo && !body.newTask || body.focus === 'switch') && current.revision !== body.expectedRevision) throw new Conflict('Discussion focus changed; refresh before sending this message');
       if (newTask) { current.tasks.push(newTask); route.taskIds = [newTask.id]; }
       const task = current.tasks.find(task => task.id === route.taskIds[0]);
-      const speaker = resolveSpeaker(body.speaker, scope);
+      const speaker = resolveSpeaker(body.speaker, scope, source);
       const message: ConversationMessage = { id: messageId, keyHash, requestHash, role: 'user', intent: body.intent, speaker, text: body.text, createdAt: at, ...(body.replyTo ? { replyTo: body.replyTo } : {}), ...(body.correctsMessageId ? { correctsMessageId: body.correctsMessageId } : {}), route, ...(source ? { source } : {}) };
       if (body.intent === 'execute' && route.status === 'routed' && task) {
         if (task.pendingMessageId) throw new Conflict('Task execution is already being prepared');

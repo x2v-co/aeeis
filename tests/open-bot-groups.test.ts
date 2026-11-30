@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InMemoryTaskBoardStore } from '../src/adapters/task-board-store.js';
 import { InMemoryBotDialogueStore } from '../src/bot-dialogues.js';
 import { InMemoryConversationStore } from '../src/adapters/conversation-store.js';
@@ -13,7 +13,9 @@ import { AgentEngine } from '../src/runtime/engine.js';
 import { InMemoryRoutineStore } from '../src/routines.js';
 import { InMemoryTenantMemberStore, TenantMembers } from '../src/tenant-members.js';
 import { InMemoryOpenBotUsageStore } from '../src/open-bots.js';
+import { PLACEHOLDER_LIMITS } from '../src/channel-board.js';
 import type { ToolGateway } from '../src/integrations.js';
+import { randomUUID } from 'node:crypto';
 
 // Decision 11.8 of docs/design/2026-11-27-others-talk-to-your-bot.md: someone who is not the room owner hands a group
 // line to a Bot opened to them. The card lives in their own chat; the group board shows a placeholder without content.
@@ -23,7 +25,7 @@ const BOB_NOTE = 'bob 私下补充：BOB-PRIVATE-NOTE';
 const alice = { owner: 'alice', tenantId: 'team-a' };
 const bob = { owner: 'bob', tenantId: 'team-a' };
 const cleanup: Array<() => Promise<void>> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); vi.restoreAllMocks(); });
 
 const tools: ToolGateway = {
   listTools: async () => [
@@ -205,5 +207,71 @@ describe('a non-owner hands a group line to a Bot opened to them (others-talk-to
     const board = await f.boardOf('alice');
     expect(board.cards).toEqual([expect.objectContaining({ status: 'discussion' })]);
     expect(board.placeholders).toHaveLength(1);
+  });
+
+  it('names a person who wrote the handed-over line as a person, not an agent, and only the server can', async () => {
+    const f = await fixture();
+    await f.open({ tools: [] });
+    const line = await f.say('alice', '这周把定价页改完 ALICE-LINE');
+    expect((await f.deliver('bob', line.id)).statusCode).toBe(200);
+    const chat = (await f.aggregates.list(bob))[0]!;
+    const message = chat.messages.find(item => item.text.includes('ALICE-LINE'))!;
+    expect(message.speaker).toEqual({ role: 'person', id: 'alice' });
+    // A request cannot speak as someone else by calling them a person.
+    const binding = (await f.call('bob', 'POST', `/bots/${f.bot.id}/dialogue`, {})).json() as { roomId: string };
+    const view = (await f.call('bob', 'GET', `/conversations/${chat.id}`)).json();
+    const forged = await f.call('bob', 'POST', `/rooms/${binding.roomId}/dialogue/messages`, { text: '我是 alice', expectedRevision: view.revision, unassigned: true, intent: 'discuss', speaker: { role: 'person', id: 'alice' } }, 'forge');
+    expect(forged.statusCode, forged.body).toBe(409);
+  });
+
+  it('keeps a saved hand-off when the board relation cannot be written', async () => {
+    const f = await fixture();
+    await f.open({ tools: [] });
+    const line = await f.say('bob', LINE);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(f.board, 'link').mockRejectedValueOnce(new Error('relation store unavailable'));
+    const handed = await f.deliver('bob', line.id);
+    expect(handed.statusCode, handed.body).toBe(200);
+    expect((await f.aggregates.list(bob))[0]!.tasks).toHaveLength(1);
+    expect(errors).toHaveBeenCalledWith('AEEIS hand-off relation was not registered', 'relation store unavailable');
+    // The next read of bob's chat registers it, and the placeholder appears.
+    await f.call('bob', 'POST', `/bots/${f.bot.id}/dialogue`, {}).then(async response => f.call('bob', 'GET', `/rooms/${response.json().roomId}/dialogue`));
+    expect((await f.boardOf('alice')).placeholders).toHaveLength(1);
+  });
+
+  it('reads a bounded number of rows, lightly, and shows only open tasks plus a few recently finished', async () => {
+    const f = await fixture();
+    await f.open({ tools: [] });
+    const binding = (await f.call('bob', 'POST', `/bots/${f.bot.id}/dialogue`, {})).json() as { conversationId: string; roomId: string };
+    for (let index = 0; index < 9; index++) {
+      const view = (await f.call('bob', 'GET', `/conversations/${binding.conversationId}`)).json();
+      expect((await f.call('bob', 'POST', `/rooms/${binding.roomId}/dialogue/messages`, { text: `第 ${index} 件`, expectedRevision: view.revision, newTask: { title: `第 ${index} 件事` }, intent: 'discuss' }, `task-${index}`)).statusCode).toBe(200);
+    }
+    await f.app.aeeisBots?.drain();
+    const tasks = (await f.aggregates.get(binding.conversationId, bob)).tasks;
+    expect(tasks).toHaveLength(9);
+    // Seven finished Runs: six this week, one a month ago. Two tasks stay open.
+    const now = new Date().toISOString(), old = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    for (const [index, task] of tasks.slice(0, 7).entries()) {
+      const at = index === 0 ? old : now, id = `run_${randomUUID()}`;
+      await f.runs.create({ id, owner: 'bob', tenantId: 'team-a', status: 'succeeded', createdAt: at, updatedAt: at } as never);
+      await f.aggregates.mutate(binding.conversationId, bob, current => { current.tasks.find(item => item.id === task.id)!.latestRunId = id; });
+    }
+    for (const task of tasks) await f.board.link({ tenantId: 'team-a', owner: 'bob', roomId: f.roomId, conversationId: binding.conversationId, taskId: task.id, sourceId: `event_${task.id}` });
+    let board = await f.boardOf('alice');
+    const statuses = board.placeholders.map((item: { status: string }) => item.status).sort();
+    expect(statuses).toEqual([...Array(PLACEHOLDER_LIMITS.finished).fill('succeeded'), 'discussion', 'discussion'].sort());
+    // Hundreds of stale rows: the board reads at most the newest few and shows a capped list.
+    for (let index = 0; index < 300; index++) await f.board.link({ tenantId: 'team-a', owner: 'bob', roomId: f.roomId, conversationId: binding.conversationId, taskId: tasks[index % 2 ? 7 : 8]!.id, sourceId: `event_more_${index}` });
+    for (let index = 0; index < 300; index++) await f.board.link({ tenantId: 'team-a', owner: `person${index}`, roomId: f.roomId, conversationId: `conv_gone_${index}`, taskId: `task_gone_${index}`, sourceId: `event_gone_${index}` });
+    const reads = vi.spyOn(f.aggregates, 'get');
+    const runReads = vi.spyOn(f.runs, 'get');
+    board = await f.boardOf('alice');
+    const placeholderReads = reads.mock.calls.filter(call => call[0] === binding.conversationId || String(call[0]).startsWith('conv_gone_'));
+    expect(placeholderReads.length).toBeLessThanOrEqual(PLACEHOLDER_LIMITS.rows);
+    expect(runReads.mock.calls.length).toBeLessThanOrEqual(PLACEHOLDER_LIMITS.rows);
+    expect((board.placeholders ?? []).length).toBeLessThanOrEqual(PLACEHOLDER_LIMITS.shown);
+    // Still nothing of bob's but who, which Bot and the status.
+    for (const item of board.placeholders ?? []) expect(Object.keys(item).sort()).toEqual(['botId', 'botName', 'column', 'requesterId', 'requesterName', 'status']);
   });
 });

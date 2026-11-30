@@ -39,7 +39,7 @@ const schema = z.object({
   }).strict()).max(100),
   messages: z.array(z.object({
     id: identifier, keyHash: hash, requestHash: hash, role: z.enum(['user', 'notification']), intent: z.enum(['discuss', 'execute']).optional(),
-    speaker: z.object({ role: z.enum(['user', 'agent']), id: z.string().trim().min(1).max(200) }).strict().optional(),
+    speaker: z.object({ role: z.enum(['user', 'agent', 'person']), id: z.string().trim().min(1).max(200) }).strict().optional(),
     text: z.string(), createdAt: timestamp, replyTo: identifier.optional(), correctsMessageId: identifier.optional(), dismissedAt: timestamp.optional(),
     route: z.object({
       status: z.enum(['routed', 'clarify', 'general']),

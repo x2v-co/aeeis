@@ -109,7 +109,7 @@ function handoffLine(handoff: TaskHandoffView): string {
   }
 }
 interface ConversationMessageView {
-  id: string; role: 'user' | 'notification'; speaker?: { role: 'user' | 'agent'; id: string }; text: string; createdAt: string; replyTo?: string; notificationRunId?: string;
+  id: string; role: 'user' | 'notification'; speaker?: { role: 'user' | 'agent' | 'person'; id: string }; text: string; createdAt: string; replyTo?: string; notificationRunId?: string;
   correctsMessageId?: string; effectiveTaskIds?: string[]; dismissedAt?: string;
   route: { status: 'routed' | 'clarify' | 'general'; reason: string; taskIds: string[]; candidateTaskIds: string[]; focusEffect: 'keep' | 'switch' };
   execution?: { runId: string; taskId: string; state: string };
@@ -2349,6 +2349,8 @@ function messageAuthor(item: ConversationMessageView): string {
   if (item.role === 'notification') return '任务通知';
   const person = lifePersonId();
   const personLabel = person ? participantLabel(person) : '';
+  // Someone else's group line, handed over to this Bot.
+  if (item.speaker?.role === 'person') return `${participantLabel(item.speaker.id)} · 群里的原话`;
   if (item.speaker?.role === 'agent') {
     const who = participantLabel(item.speaker.id);
     if (person && item.speaker.id !== person) return `${who} · 对${personLabel}`;

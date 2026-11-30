@@ -253,7 +253,7 @@ export class BotDialogueService {
       ? { text: '在群里交给这位 Bot', expectedRevision: operation.state.revision, correctsMessageId: corrects, newTask: { title }, intent: 'discuss', focus: 'keep' }
       : { text: event.content.slice(0, 7000), expectedRevision: operation.state.revision,
         ...(kind === 'intake' ? { unassigned: true } : { newTask: { title } }),
-        intent: 'discuss', focus: 'keep', ...(event.actorId !== scope.owner ? { speaker: { role: 'agent', id: event.actorId } } : {}) };
+        intent: 'discuss', focus: 'keep', ...(event.actorId !== scope.owner ? { speaker: { role: event.actorType === 'agent' ? 'agent' : 'person', id: event.actorId } } : {}) };
     const result = await this.conversations.post(binding.conversationId, body, scope, followupHash(operation.operationKey), false, actor, { kind: 'channel', channel: 'room', externalEventId: event.id, receivedAt: event.createdAt });
     await this.store.withOwner(scope, () => this.store.operation({ ...operation, status: 'completed', targetId: result.message.id }));
     return result;
