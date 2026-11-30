@@ -2329,8 +2329,20 @@ function eventAuthor(event: SessionEventSummary): string {
     return participantLabel(writer.id);
   }
   if (event.actorType === 'agent') return participantLabel(event.actorId);
+  // Only the reader's own lines are 你. The room owner is not a listed member, so for an editor their lines are named.
+  if (sessionPrincipal && event.actorId === sessionPrincipal) return '你';
   if (groupMembers.some(member => member.principalId === event.actorId)) return participantLabel(event.actorId);
+  if (sessionPrincipal) return memberViews.find(member => member.principalId === event.actorId)?.name ?? event.actorId;
   return '你';
+}
+/** Names of the people in this tenant, read once, for group lines written by someone who is not a listed member. */
+let peopleNamesRead = false;
+async function readPeopleNames(roomId: string): Promise<void> {
+  if (peopleNamesRead || memberViews.length) return;
+  peopleNamesRead = true;
+  try { memberViews = (await api<{ members: MemberView[] }>('/members')).members ?? []; }
+  catch { peopleNamesRead = false; return; }
+  if (openGroupId === roomId && channelLoadedRoomId === roomId && memberViews.length) renderGroupTranscript();
 }
 function lifePersonId(): string {
   const view = rosterView();
@@ -4790,6 +4802,8 @@ function renderChannelSurfaces(): void {
 async function refreshLoadedChannel(id: string): Promise<void> {
   const epoch = channelReadEpoch;
   const membersPromise = api<RoomMemberSummary[]>(`/rooms/${encodeURIComponent(id)}/members`).catch(() => [] as RoomMemberSummary[]);
+  // In someone else's room the owner's lines need a name; the room's member list does not include the owner.
+  if (sessionPrincipal && !ownRoom(roomSummaries.find(room => room.id === id))) void readPeopleNames(id);
   if (!channelEventsCaughtUp && groupEventCursor) {
     const members = await membersPromise;
     if (openGroupId !== id || channelLoadedRoomId !== id || epoch !== channelReadEpoch) return;
