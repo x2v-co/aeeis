@@ -246,6 +246,35 @@ describe('share storage and redaction helpers', () => {
     for (let i = 0; i < 100; i++) deep = { nested: deep };
     expect(JSON.stringify(redactRunData(deep))).not.toContain('deep-secret');
   });
+  it('does not treat a tool receipt\'s admission record as a credential: the answer keeps its dates, numbers and tool names', () => {
+    // run_016b04cf (2026-11-30): `authorization` on each receipt made `web-search`, `1` and the task ids "secrets",
+    // so the shared weather brief read 「2026年12月[REDACTED]日…最低-[REDACTED]℃」 and the view had 423 masks.
+    const answer = '北京明日天气简报（2026年12月1日 星期二）最高11℃、最低-1℃，用 web-search 和 web-fetch 查到的。';
+    const admission = (toolId: string, taskId: string) => ({ toolId, toolVersion: '1', taskId, capabilityGrant: `grant_${taskId}`, idempotencyKey: `tool:${taskId}:1`, decision: 'authorized', reason: 'admitted', settledAt: '2026-11-30T10:49:43.850Z' });
+    const run = {
+      allowedTools: ['web-search@1', 'web-fetch@1'],
+      artifacts: [{ id: 'artifact_1', content: answer }],
+      toolReceipts: [
+        { schemaVersion: 'receipt/1', operation: 'search', inputRefs: ['search'], authorization: admission('web-search', 'search') },
+        { schemaVersion: 'receipt/1', operation: 'fetch', inputRefs: ['fetch'], authorization: admission('web-fetch', 'fetch') },
+      ],
+    };
+    const shared = redactRunData(run, { credentialSource: run, omitRawProviderText: true, capFields: false });
+    expect(shared.artifacts[0]!.content).toBe(answer);
+    expect(shared.allowedTools).toEqual(['web-search@1', 'web-fetch@1']);
+    expect(shared.toolReceipts[0]).toMatchObject({ schemaVersion: 'receipt/1', operation: 'search', inputRefs: ['search'], authorization: { toolId: 'web-search', decision: 'authorized' } });
+    expect(JSON.stringify(shared)).not.toContain('[REDACTED]');
+    // A real credential beside it is still removed, and its value scrubbed where it was copied.
+    const leaky = { ...run, toolReceipts: [{ ...run.toolReceipts[0], authorization: { ...admission('web-search', 'search'), token: 'tok-leaked-value' } }], note: 'copied tok-leaked-value' };
+    const scrubbed = JSON.stringify(redactRunData(leaky, { credentialSource: leaky }));
+    expect(scrubbed).not.toContain('tok-leaked-value');
+    expect(redactRunData({ authorization: 'Bearer abc.def', note: 'x' }).authorization).toBeUndefined();
+    expect(JSON.stringify(redactRunData({ headers: { authorization: { scheme: 'Bearer', value: 'opaque-header-secret' } }, note: 'opaque-header-secret' }))).not.toContain('opaque-header-secret');
+  });
+  it('never scrubs one- or two-character values across a Run, but still removes the field', () => {
+    const result = redactRunData({ apiKey: '1', token: 'ab', note: '12月1日 最低-1℃，ab 测试' }, { capFields: false });
+    expect(result).toEqual({ note: '12月1日 最低-1℃，ab 测试' });
+  });
   it('keeps prose whose key only starts with a sensitive word, and still scrubs real credential keys', () => {
     const title = '来源：Licenseware《Enterprise AI Tokenomics: Landscape of AI Pricing, Nov 2026》 Secretary: Alice';
     const kept = redactRunData({ text: `${title}\nLandscape again`, sourceValue: { note: title } }, { capFields: false });
