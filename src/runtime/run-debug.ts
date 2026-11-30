@@ -12,8 +12,13 @@ const safeCounter = /^(?:inputTokens|outputTokens|tokens|unreportedTokenCalls|ma
 const isSensitive = (key: string): boolean => sensitiveKey.test(key) && !safeCounter.test(key);
 /** A tool receipt's `authorization` is AEEIS's own admission record (tool, version, task, decision), not a credential.
  * Treating it as one masked `web-search`, the version `1` and every lone `1` in the answer (12月[REDACTED]日). */
-const isAdmissionRecord = (key: string, value: unknown): boolean => key === 'authorization' && Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-  && typeof (value as Record<string, unknown>).toolId === 'string' && typeof (value as Record<string, unknown>).decision === 'string';
+/** The admission decisions AEEIS writes on tool events and receipts. */
+const ADMISSION_DECISIONS = new Set(['authorized', 'isolated', 'pending']);
+const isAdmissionRecord = (key: string, value: unknown): boolean => key === 'authorization' && (
+  // Tool events record just the decision word (`authorization: 'authorized'`); a real Authorization header never is one.
+  (typeof value === 'string' && ADMISSION_DECISIONS.has(value))
+  || (Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+    && typeof (value as Record<string, unknown>).toolId === 'string' && typeof (value as Record<string, unknown>).decision === 'string'));
 const sensitiveField = (key: string, value: unknown): boolean => isSensitive(key) && !isAdmissionRecord(key, value);
 /** One or two characters cannot be a credential; scrubbing them everywhere would mask every lone digit in a Run. */
 const MIN_SCRUBBED_SECRET = 3;
@@ -46,6 +51,12 @@ const isRawProviderKey = (key: string): boolean => rawProviderKey.test(key.repla
 // honor escapes so a credential copied into another field can be scrubbed.
 const credentialAssignment = /(?<![\w.-])((["']?[\w.-]{1,160}(?:[ _-](?:key|id|secret))?["']?)\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;{}\[\]"'\n]+)/gi;
 const assignmentKey = (key: string): string => key.replace(/^["']|["']$/g, '');
+/** `authorization: authorized` written in text (a prompt or observation quoting a tool event) is the same admission
+ * decision, not a credential. The raw value may still carry its quotes. */
+const admissionAssignment = (key: string, raw: string): boolean => {
+  const value = raw.replace(/^["']|["']$/g, '');
+  return assignmentKey(key).toLowerCase() === 'authorization' && ADMISSION_DECISIONS.has(value);
+};
 function quotedEnd(text: string, start: number): number | undefined {
   for (let i = start + 1; i < text.length; i++) {
     if (text[i] === '\\') i++;
@@ -176,7 +187,7 @@ export function redactRunData<T>(value: T, options: { capFields?: boolean; crede
     if (typeof item === 'string') {
       if (sensitive && item.length) secrets.add(item);
       for (const match of item.matchAll(credentialAssignment)) {
-        if (!isSensitiveAssignment(assignmentKey(match[2]!))) continue;
+        if (!isSensitiveAssignment(assignmentKey(match[2]!)) || admissionAssignment(match[2]!, match[3]!)) continue;
         const raw = match[3]!;
         if (raw.startsWith('"')) {
           try { const decoded = JSON.parse(raw) as string; if (decoded.length) secrets.add(decoded); } catch { /* incomplete string */ }
@@ -216,7 +227,7 @@ export function redactRunData<T>(value: T, options: { capFields?: boolean; crede
       .replace(/(\/(?:api\/)?share\/)[A-Za-z0-9_-]{43}/g, '$1[REDACTED]')
       .replace(/([?&](?:sig|signature|x-amz-[\w-]+|key|apikey|api_key|code|auth|token|access_token|refresh_token|id_token)=)[^&#\s"'<>]+/gi, '$1[REDACTED]')
       .replace(/\btk_[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
-      .replace(credentialAssignment, (match, prefix: string, key: string) => isSensitiveAssignment(assignmentKey(key)) ? `${prefix}[REDACTED]` : match);
+      .replace(credentialAssignment, (match, prefix: string, key: string, value: string) => isSensitiveAssignment(assignmentKey(key)) && !admissionAssignment(key, value) ? `${prefix}[REDACTED]` : match);
     return capField(redactEnvBlocks(result));
   };
   const visit = (item: unknown, depth = 0): unknown => {
