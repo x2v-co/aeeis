@@ -10,6 +10,13 @@ const sensitiveKey = /(?:secret|password|passwd|authorization|api[ _-]?key|acces
 // Usage counters carry no credentials and remain useful for debugging budgets.
 const safeCounter = /^(?:inputTokens|outputTokens|tokens|unreportedTokenCalls|maxTokens|maxOutputTokens)$/;
 const isSensitive = (key: string): boolean => sensitiveKey.test(key) && !safeCounter.test(key);
+/** A tool receipt's `authorization` is AEEIS's own admission record (tool, version, task, decision), not a credential.
+ * Treating it as one masked `web-search`, the version `1` and every lone `1` in the answer (12月[REDACTED]日). */
+const isAdmissionRecord = (key: string, value: unknown): boolean => key === 'authorization' && Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+  && typeof (value as Record<string, unknown>).toolId === 'string' && typeof (value as Record<string, unknown>).decision === 'string';
+const sensitiveField = (key: string, value: unknown): boolean => isSensitive(key) && !isAdmissionRecord(key, value);
+/** One or two characters cannot be a credential; scrubbing them everywhere would mask every lone digit in a Run. */
+const MIN_SCRUBBED_SECRET = 3;
 // A key written in prose is a credential unless the sensitive word runs on into an ordinary English
 // word: `accessToken:`, `API_KEY=`, `secretkeyvalue=` and `passwordconfirm=` are, but `Tokenomics:`,
 // `Tokenizer:` or `Secretary:` in a source title are not. Unknown continuations stay redacted, and so does
@@ -185,13 +192,14 @@ export function redactRunData<T>(value: T, options: { capFields?: boolean; crede
       }
     }
     else if (Array.isArray(item)) capArray(item).forEach(child => collect(child, sensitive, depth + 1));
-    else if (item && typeof item === 'object') for (const [key, child] of Object.entries(item)) collect(child, sensitive || isSensitive(key), depth + 1);
+    else if (item && typeof item === 'object') for (const [key, child] of Object.entries(item)) collect(child, sensitive || sensitiveField(key, child), depth + 1);
   };
   collect(options.credentialSource);
   collect(value);
   const scrub = (text: string): string => {
     let result = redactEnvBlocks(text);
     for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
+      if (secret.length < MIN_SCRUBBED_SECRET) continue;
       if (secret.length >= 4) result = result.replaceAll(secret, '[REDACTED]');
       else {
         const escaped = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -221,7 +229,7 @@ export function redactRunData<T>(value: T, options: { capFields?: boolean; crede
       return scrub(options.omitRawProviderText ? redactRawProviderAssignments(redactJsonFragments(item, parsed => { collect(parsed); return visit(parsed, depth + 1); })) : item);
     }
     if (Array.isArray(item)) return capArray(item).map(child => visit(child, depth + 1));
-    if (item && typeof item === 'object') return Object.fromEntries(Object.entries(item).filter(([key]) => !isSensitive(key) && !(options.omitRawProviderText && isRawProviderKey(key))).map(([key, child]) => [scrub(key), visit(child, depth + 1)]));
+    if (item && typeof item === 'object') return Object.fromEntries(Object.entries(item).filter(([key, child]) => !sensitiveField(key, child) && !(options.omitRawProviderText && isRawProviderKey(key))).map(([key, child]) => [scrub(key), visit(child, depth + 1)]));
     return item;
   };
   return visit(value) as T;
