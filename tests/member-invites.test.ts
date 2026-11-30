@@ -29,11 +29,13 @@ let google: FakeGoogle | undefined;
 let app: FastifyInstance | undefined;
 afterEach(async () => { await app?.close(); app = undefined; await google?.close(); google = undefined; });
 
-async function setup(overrides: Partial<GoogleSignInConfig> = {}) {
+async function setup(overrides: Partial<GoogleSignInConfig> = {}, shared: { store?: InMemoryTenantMemberStore; index?: InMemoryMemberIndex } = {}) {
+  await app?.close(); app = undefined; await google?.close();
   google = await fakeGoogle();
   const signIn = new GoogleSignIn(google.config({ users, ...overrides }));
-  const index = new InMemoryMemberIndex();
-  const members = new TenantMembers(new InMemoryTenantMemberStore(), signIn.listedUsers(), undefined, { index, cacheTtlMs: 0 });
+  const index = shared.index ?? new InMemoryMemberIndex();
+  const store = shared.store ?? new InMemoryTenantMemberStore();
+  const members = new TenantMembers(store, signIn.listedUsers(), undefined, { index, cacheTtlMs: 0, domain: signIn.domainPolicy() });
   await members.syncListed();
   const domain = new AeeisService(new InMemoryStore(), [], new InMemoryRoomMembershipRepository(), new MemberDirectory(members));
   app = buildApp({ repository: new InMemoryRunRepository(), googleSignIn: signIn, tenantMembers: members, domain, authMode: 'google-principal-scoped' });
@@ -45,7 +47,7 @@ async function setup(overrides: Partial<GoogleSignInConfig> = {}) {
   };
   const call = (cookie: string, method: 'GET' | 'POST' | 'PUT' | 'DELETE', url: string, payload?: unknown) =>
     a.inject({ method, url: `/api${url}`, headers: { cookie }, ...(payload === undefined ? {} : { payload: payload as Record<string, unknown> }) });
-  return { app: a, google: g, signIn, index, members, domain, session, call };
+  return { app: a, google: g, signIn, index, store, members, domain, session, call };
 }
 
 describe('Invites and Google sign-in (stage 4a)', () => {
@@ -259,6 +261,114 @@ describe('Invites and Google sign-in (stage 4a)', () => {
     // Someone of another tenant, or a Google identity nobody invited, is not a person here.
     expect((await call(owner, 'POST', `/rooms/${room.id}/members`, { principalId: 'google:8002', role: 'editor' })).statusCode).toBe(409);
     expect((await call(owner, 'POST', `/rooms/${room.id}/members`, { principalId: 'google:9999', role: 'editor' })).statusCode).toBe(409);
+  });
+});
+
+/** An index whose next writes fail, as a database outage between two writes would. */
+class FlakyIndex extends InMemoryMemberIndex {
+  failAccount = 0;
+  failAddress = 0;
+  override async updateAccount(...args: Parameters<InMemoryMemberIndex['updateAccount']>) {
+    if (this.failAccount > 0) { this.failAccount -= 1; throw new Error('index unavailable'); }
+    return super.updateAccount(...args);
+  }
+  override async updateAddress(...args: Parameters<InMemoryMemberIndex['updateAddress']>) {
+    if (this.failAddress > 0) { this.failAddress -= 1; throw new Error('index unavailable'); }
+    return super.updateAddress(...args);
+  }
+}
+
+describe('Review fixes (stage 4a)', () => {
+  it('someone taken off the list can be invited back, and signs in again as the same person', async () => {
+    const store = new InMemoryTenantMemberStore(), index = new InMemoryMemberIndex();
+    const first = await setup({}, { store, index });
+    await first.session(BOB);
+    expect(await index.account('1002')).toMatchObject({ via: 'listed', principalId: 'bob' });
+
+    // Bob leaves AEEIS_GOOGLE_USERS and the deployment restarts.
+    const { 'bob@gmail.com': _bob, ...withoutBob } = users;
+    const second = await setup({ users: withoutBob }, { store, index });
+    expect((await second.google.signIn(second.app, BOB)).status).toBe(403);
+    const owner = await second.session(OWNER);
+    const invited = await second.call(owner, 'POST', '/members/invites', { email: 'bob@gmail.com' });
+    expect(invited.statusCode, invited.body).toBe(201);
+    const bob = await second.session(BOB);
+    // Same tenant, same id: Bob's conversations and Bots are still his.
+    expect((await second.call(bob, 'GET', '/status')).json()).toMatchObject({ principal: 'bob', tenantId: 'local', roles: ['owner'] });
+    expect(await index.account('1002')).toMatchObject({ via: 'invite', principalId: 'bob', tenantId: 'local' });
+    expect((await second.call(owner, 'GET', '/members')).json().members.find((m: { principalId: string }) => m.principalId === 'bob')).toMatchObject({ source: 'invite', configured: false });
+    // As an invited member Bob can now be made an administrator from the page.
+    expect((await second.call(owner, 'PUT', '/members/bob/admin', { admin: true })).statusCode).toBe(200);
+    expect((await second.call(bob, 'GET', '/status')).json().roles).toEqual(['owner', 'admin']);
+  });
+
+  it('someone taken off the list whose domain is allowed signs in through the domain as the same person', async () => {
+    const store = new InMemoryTenantMemberStore(), index = new InMemoryMemberIndex();
+    const pat = { sub: '1500', email: 'pat@corp.example', hd: 'corp.example' };
+    const first = await setup({ users: { ...users, 'pat@corp.example': { id: 'pat', tenantId: 'corp', roles: ['owner'] } } }, { store, index });
+    await first.session(pat);
+    const second = await setup({ allowedDomains: ['corp.example'], domainTenantId: 'corp' }, { store, index });
+    const session = await second.session(pat);
+    expect((await second.call(session, 'GET', '/status')).json()).toMatchObject({ principal: 'pat', tenantId: 'corp' });
+    expect(await index.account('1500')).toMatchObject({ via: 'domain', principalId: 'pat' });
+  });
+
+  it('a failed index write is repaired by doing it again, or by the next sign-in', async () => {
+    const index = new FlakyIndex();
+    const { session, call, google: g, app: a } = await setup({}, { index });
+    const carol = await session(CAROL);
+    await call(carol, 'POST', '/members/invites', { email: 'gina@gmail.com' });
+    const gina = await session({ sub: '6001', email: 'gina@gmail.com' });
+
+    index.failAccount = 1;
+    expect((await call(carol, 'PUT', '/members/google:6001/admin', { admin: true })).statusCode).toBe(500);
+    // The record changed, the index did not: Gina is not an administrator yet.
+    expect((await call(gina, 'GET', '/status')).json().roles).toEqual(['owner']);
+    // Doing it again brings the index in step.
+    expect((await call(carol, 'PUT', '/members/google:6001/admin', { admin: true })).statusCode).toBe(200);
+    expect((await call(gina, 'GET', '/status')).json().roles).toEqual(['owner', 'admin']);
+    // So does a sign-in, in the other direction.
+    index.failAccount = 1;
+    expect((await call(carol, 'PUT', '/members/google:6001/admin', { admin: false })).statusCode).toBe(500);
+    expect((await g.signIn(a, { sub: '6001', email: 'gina@gmail.com' })).status).toBe(200);
+    expect(await index.account('6001')).toMatchObject({ roles: [] });
+
+    // A join whose last index write failed: the next sign-in finishes it.
+    await call(carol, 'POST', '/members/invites', { email: 'hank@gmail.com' });
+    index.failAddress = 1;
+    expect((await g.signIn(a, { sub: '6002', email: 'hank@gmail.com' })).status).toBe(503);
+    expect((await g.signIn(a, { sub: '6002', email: 'hank@gmail.com' })).status).toBe(200);
+    expect((await call(carol, 'GET', '/members')).json().invites).toEqual([]);
+    expect(await index.address(addressKey('hank@gmail.com'))).toMatchObject({ status: 'member', principalId: 'google:6002', tenantId: 'team-b' });
+    // A join that failed before the account row: the invite is still open and the next sign-in joins.
+    await call(carol, 'POST', '/members/invites', { email: 'ivy@gmail.com' });
+    index.failAccount = 1;
+    expect((await g.signIn(a, { sub: '6003', email: 'ivy@gmail.com' })).status).toBe(503);
+    expect((await g.signIn(a, { sub: '6003', email: 'ivy@gmail.com' })).status).toBe(200);
+    expect((await call(carol, 'GET', '/members')).json().invites).toEqual([]);
+  });
+
+  it('refuses inviting an address of an allowed Workspace domain into another tenant', async () => {
+    const { session, call, members } = await setup({ allowedDomains: ['corp.example'], domainTenantId: 'corp' });
+    const owner = await session(OWNER);
+    const refused = await call(owner, 'POST', '/members/invites', { email: 'kim@corp.example' });
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json().error).toContain('允许域名登录');
+    // The domain's own tenant may.
+    await expect(members.invite({ id: 'ops', tenantId: 'corp', roles: ['operator'] }, { email: 'kim@corp.example' })).resolves.toMatchObject({ state: 'pending' });
+    // And Kim lands in the domain's tenant.
+    expect((await call(await session({ sub: '7100', email: 'kim@corp.example', hd: 'corp.example' }), 'GET', '/status')).json()).toMatchObject({ tenantId: 'corp' });
+  });
+
+  it('keeps the last administrator across two instances sharing a store', async () => {
+    const store = new InMemoryTenantMemberStore(), index = new InMemoryMemberIndex();
+    const at = new Date().toISOString();
+    for (const id of ['google:1', 'google:2']) await store.update('corp', id, () => ({ tenantId: 'corp', principalId: id, via: 'invite', status: 'active', roles: ['admin'], updatedAt: at }));
+    const one = new TenantMembers(store, [], undefined, { index }), two = new TenantMembers(store, [], undefined, { index });
+    const x = { id: 'google:1', tenantId: 'corp', roles: ['owner' as const, 'admin' as const] }, y = { id: 'google:2', tenantId: 'corp', roles: ['owner' as const, 'admin' as const] };
+    const results = await Promise.allSettled([one.setAdmin(x, 'google:2', false), two.setAdmin(y, 'google:1', false)]);
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    expect((await store.list('corp')).filter(record => record.roles?.includes('admin'))).toHaveLength(1);
   });
 });
 

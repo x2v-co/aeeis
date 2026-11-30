@@ -42,6 +42,8 @@ export const addressRowSchema = z.object({
   inviteId: z.string().regex(/^inv_[a-f0-9-]{36}$/).optional(),
   expiresAt: z.string().optional(),
   principalId: identity.optional(),
+  /** For `member`: what admitted that member. A `listed` member who left the list no longer holds the address. */
+  via: z.enum(['listed', 'domain', 'invite']).optional(),
   updatedAt: z.string(),
 }).strict();
 export type AddressRow = z.infer<typeof addressRowSchema>;

@@ -87,6 +87,23 @@ describe('PostgreSQL members, invites and the sign-in index (stage 4a)', () => {
     expect(await a.account('7777')).toEqual(joined.find(Boolean));
   });
 
+  it.skipIf(!databaseUrl)('keeps the last administrator across two API processes', async () => {
+    const db = await database();
+    const stores = [new PostgresTenantMemberStore(db.url), new PostgresTenantMemberStore(db.url)];
+    const indexes = [new PostgresMemberIndex(db.url), new PostgresMemberIndex(db.url)];
+    cleanup.push(async () => { for (const item of [...stores, ...indexes]) await item.close(); });
+    await Promise.all([...stores, ...indexes].map(item => item.init()));
+    for (let round = 0; round < 5; round += 1) {
+      const tenant = `corp-${round}`, at = new Date().toISOString();
+      for (const id of ['google:1', 'google:2']) await stores[0]!.update(tenant, id, () => ({ tenantId: tenant, principalId: id, via: 'invite', status: 'active', roles: ['admin'], updatedAt: at }));
+      const one = new TenantMembers(stores[0]!, [], undefined, { index: indexes[0]! }), two = new TenantMembers(stores[1]!, [], undefined, { index: indexes[1]! });
+      const x: Principal = { id: 'google:1', tenantId: tenant, roles: ['owner', 'admin'] }, y: Principal = { id: 'google:2', tenantId: tenant, roles: ['owner', 'admin'] };
+      const results = await Promise.allSettled([one.setAdmin(x, 'google:2', false), two.setAdmin(y, 'google:1', false)]);
+      expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+      expect((await stores[1]!.list(tenant)).filter(record => record.roles?.includes('admin'))).toHaveLength(1);
+    }
+  });
+
   it.skipIf(!databaseUrl)('keeps invites in their tenant under row-level security, and reads the index as the system', async () => {
     const db = await database();
     const admin = new pg.Pool({ connectionString: databaseUrl });

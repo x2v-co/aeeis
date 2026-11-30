@@ -185,17 +185,22 @@ export class GoogleSignIn {
       if (listed.sub ? listed.sub !== identity.sub : !googleAuthoritative(identity)) return undefined;
       return { principal: principalSchema.parse({ id: listed.id, tenantId: listed.tenantId, roles: [...listed.roles] }), via: 'listed' };
     }
+    // An account the list admitted before, whose address is no longer on the list. The row is stale: an invite or the
+    // domain may take it over, and keeps the same person (and so their data) when it lands in the same tenant.
+    let formerlyListed: AccountRow | undefined;
     if (this.members) {
       // A member's own record decides, whatever else would admit the account: one Google account, one tenant.
       const account = await this.members.account(identity.sub);
-      if (account) return this.fromAccount(account, identity);
+      if (account?.via === 'listed') formerlyListed = account;
+      else if (account) return this.fromAccount(account, identity);
       if (fresh && googleAuthoritative(identity)) {
         const joined = await this.members.acceptInvite(identity);
         if (joined) return this.fromAccount(joined, identity);
       }
     }
     if (this.domainAllows(identity)) {
-      const principal = principalSchema.safeParse({ id: `google:${identity.sub}`, tenantId: this.config.domainTenantId, roles: [...new Set(this.config.domainRoles)] });
+      const id = formerlyListed && formerlyListed.tenantId === this.config.domainTenantId ? formerlyListed.principalId : `google:${identity.sub}`;
+      const principal = principalSchema.safeParse({ id, tenantId: this.config.domainTenantId, roles: [...new Set(this.config.domainRoles)] });
       return principal.success ? { principal: principal.data, via: 'domain' } : undefined;
     }
     return undefined;
@@ -203,13 +208,16 @@ export class GoogleSignIn {
 
   private fromAccount(account: AccountRow, identity: { sub: string; email: string; hd?: string | undefined }): { principal: Principal; via: SignedIn['via'] } | undefined {
     if (account.status !== 'active') return undefined;
-    // The allow-list admitted this account; off the list, it is out.
-    if (account.via === 'listed') return undefined;
     // A domain member stays in while the domain is allowed and its tenant is unchanged.
     if (account.via === 'domain' && (!this.domainAllows(identity) || account.tenantId !== this.config.domainTenantId)) return undefined;
     const base = account.via === 'domain' ? this.config.domainRoles : ['owner' as const];
     const principal = principalSchema.safeParse({ id: account.principalId, tenantId: account.tenantId, roles: [...new Set([...base, ...account.roles])] });
     return principal.success ? { principal: principal.data, via: account.via } : undefined;
+  }
+
+  /** Who the allowed Workspace domains belong to, for refusing invites from other tenants. */
+  domainPolicy(): { domains: string[]; tenantId: string } | undefined {
+    return this.config.allowedDomains.length && this.config.domainTenantId ? { domains: [...this.config.allowedDomains], tenantId: this.config.domainTenantId } : undefined;
   }
 
   private domainAllows(identity: { email: string; hd?: string | undefined }): boolean {

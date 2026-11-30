@@ -35,6 +35,8 @@ const recordSchema = z.object({
   roles: z.array(tenantRoleSchema).max(1).optional(),
   /** The invite this person joined with. */
   inviteId: inviteIdSchema.optional(),
+  /** The Google account this person signs in with, to keep the sign-in index in step with this record. */
+  sub: z.string().min(1).max(500).optional(),
   firstSignInAt: z.string().optional(),
   lastSignInAt: z.string().optional(),
   updatedAt: z.string(),
@@ -68,7 +70,21 @@ export interface TenantMemberStore {
   listInvites(tenantId: string): Promise<TenantInvite[]>;
   getInvite(tenantId: string, inviteId: string): Promise<TenantInvite | undefined>;
   updateInvite(tenantId: string, inviteId: string, change: (current: TenantInvite | undefined) => TenantInvite): Promise<TenantInvite>;
+  /** Runs `work` while no other holder of the same tenant's lock runs, across every process sharing this store. */
+  lockTenant?<T>(tenantId: string, work: () => Promise<T>): Promise<T>;
   close?(): Promise<void>;
+}
+
+/** Runs work one at a time per key, in this process. */
+class TenantQueue {
+  private readonly tails = new Map<string, Promise<unknown>>();
+  run<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const next = (this.tails.get(key) ?? Promise.resolve()).then(work);
+    const tail = next.catch(() => undefined);
+    this.tails.set(key, tail);
+    void tail.then(() => { if (this.tails.get(key) === tail) this.tails.delete(key); });
+    return next;
+  }
 }
 
 const sameRow = (row: TenantMemberRecord, tenantId: string, principalId: string) => row.tenantId === tenantId && row.principalId === principalId;
@@ -87,6 +103,8 @@ function checkedInvite(next: TenantInvite, tenantId: string, inviteId: string): 
 export class InMemoryTenantMemberStore implements TenantMemberStore {
   protected rows: TenantMemberRecord[] = [];
   protected invites: TenantInvite[] = [];
+  private readonly locks = new TenantQueue();
+  lockTenant<T>(tenantId: string, work: () => Promise<T>): Promise<T> { return this.locks.run(tenantId, work); }
   async list(tenantId: string): Promise<TenantMemberRecord[]> { return structuredClone(this.rows.filter(row => row.tenantId === tenantId)); }
   async get(tenantId: string, principalId: string): Promise<TenantMemberRecord | undefined> { const row = this.rows.find(item => sameRow(item, tenantId, principalId)); return row ? structuredClone(row) : undefined; }
   async update(tenantId: string, principalId: string, change: (current: TenantMemberRecord | undefined) => TenantMemberRecord): Promise<TenantMemberRecord> {
@@ -108,7 +126,10 @@ export class JsonTenantMemberStore implements TenantMemberStore {
   private invites: TenantInvite[] = [];
   private loaded = false;
   private queue: Promise<unknown> = Promise.resolve();
+  private readonly locks = new TenantQueue();
   constructor(private readonly path: string) {}
+  /** One process owns a JSON file, so a lock in this process is enough. */
+  lockTenant<T>(tenantId: string, work: () => Promise<T>): Promise<T> { return this.locks.run(tenantId, work); }
   private serial<T>(operation: () => Promise<T>): Promise<T> { const next = this.queue.then(operation); this.queue = next.catch(() => {}); return next; }
   async init(): Promise<void> { await this.serial(async () => this.load()); }
   async list(tenantId: string): Promise<TenantMemberRecord[]> { await this.init(); return structuredClone(this.rows.filter(row => row.tenantId === tenantId)); }
@@ -205,6 +226,17 @@ export class PostgresTenantMemberStore implements TenantMemberStore {
       return next;
     });
   }
+  /** A session advisory lock per tenant, held on its own connection while `work` runs on others. */
+  async lockTenant<T>(tenantId: string, work: () => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    const key = `aeeis-tenant-members:${tenantId}`;
+    let broken: Error | undefined;
+    try {
+      await client.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [key]);
+      try { return await work(); }
+      finally { await client.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [key]).catch(error => { broken = error as Error; }); }
+    } finally { client.release(broken); }
+  }
   async close(): Promise<void> { await this.pool.end(); }
   private async transaction<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
@@ -285,10 +317,13 @@ export class TenantMembers implements SignInMembers {
   readonly index: MemberIndex;
   private readonly cacheTtlMs: number;
   private readonly accounts = new Map<string, { until: number; row: AccountRow | undefined }>();
-  private readonly tenantQueues = new Map<string, Promise<unknown>>();
-  constructor(private readonly store: TenantMemberStore, private readonly listed: readonly ListedMember[] = [], private readonly directory?: PrincipalDirectory, options: { index?: MemberIndex; cacheTtlMs?: number } = {}) {
+  private readonly tenantQueue = new TenantQueue();
+  private readonly domain: { domains: readonly string[]; tenantId: string } | undefined;
+  /** `domain`: the allowed Workspace domains and the tenant their people sign in to. */
+  constructor(private readonly store: TenantMemberStore, private readonly listed: readonly ListedMember[] = [], private readonly directory?: PrincipalDirectory, options: { index?: MemberIndex; cacheTtlMs?: number; domain?: { domains: readonly string[]; tenantId: string } | undefined } = {}) {
     this.index = options.index ?? new InMemoryMemberIndex();
     this.cacheTtlMs = options.cacheTtlMs ?? ACCOUNT_CACHE_TTL_MS;
+    this.domain = options.domain;
   }
 
   async list(viewer: Principal): Promise<MemberView[]> {
@@ -342,11 +377,13 @@ export class TenantMembers implements SignInMembers {
       if (!person) throw new MemberProblem(404, '这个租户里没有这个人');
       if (person.configured) throw new MemberProblem(409, '这个人在配置的登录名单里，是不是管理员按配置来，不能在这里改。');
       if (person.status !== 'active') throw new MemberProblem(409, '只有已加入的成员能设为管理员');
-      if (person.admin === admin) return person;
+      // No shortcut when the record already says so: doing it again also brings the sign-in index in step, so a
+      // retry repairs a change whose index write failed.
       if (!admin && (await this.list(viewer)).filter(item => item.admin && item.status === 'active' && item.principalId !== principalId).length === 0) throw new MemberProblem(409, '一个租户至少要留一位管理员。');
       const roles: TenantRole[] = admin ? ['admin'] : [];
+      // The record is the truth; the index follows it. A failed index write is repaired by a retry or the next sign-in.
       const record = await this.store.update(viewer.tenantId, principalId, current => ({ ...(current ?? { tenantId: viewer.tenantId, principalId }), roles, updatedAt: now }));
-      const sub = googleSub(principalId);
+      const sub = record.sub ?? googleSub(principalId);
       if (sub) {
         await this.index.updateAccount(sub, current => current && current.tenantId === viewer.tenantId && current.principalId === principalId ? { ...current, roles, updatedAt: now } : current);
         this.accounts.delete(sub);
@@ -374,12 +411,13 @@ export class TenantMembers implements SignInMembers {
     const email = inviteEmailSchema.parse(input.email);
     const displayName = input.displayName === undefined || input.displayName.trim() === '' ? undefined : displayNameSchema.parse(input.displayName);
     if (this.listed.some(entry => entry.email === email)) throw new MemberProblem(409, `${email} 在配置的登录名单（AEEIS_GOOGLE_USERS）里，按配置来：不用邀请，也不能在这里管理。`);
+    if (this.domainElsewhere(email, viewer.tenantId)) throw new MemberProblem(409, `${email} 属于允许域名登录的 Google Workspace 域，这个域的人用 Google 登录就进入他们自己的租户，不能邀请到这里。`);
     const at = now.toISOString();
     const inviteId = `inv_${randomUUID()}`;
     const expiresAt = new Date(now.getTime() + INVITE_TTL_MS).toISOString();
     let replaced: string | undefined;
     await this.index.updateAddress(addressKey(email), current => {
-      if (current?.status === 'member') throw new MemberProblem(409, current.tenantId === viewer.tenantId ? `${email} 已经是这个租户的成员了。` : `${email} 已经是另一个租户的成员。一个 Google 账号只能在一个租户里。`);
+      if (current?.status === 'member' && !this.formerlyListed(current)) throw new MemberProblem(409, current.tenantId === viewer.tenantId ? `${email} 已经是这个租户的成员了。` : `${email} 已经是另一个租户的成员。一个 Google 账号只能在一个租户里。`);
       if (current && current.tenantId !== viewer.tenantId && liveInvite(current, now.getTime())) throw new MemberProblem(409, `${email} 正在被另一个租户邀请。一个 Google 账号只能在一个租户里。`);
       if (current?.tenantId === viewer.tenantId && current.status === 'invited') replaced = current.inviteId;
       return { tenantId: viewer.tenantId, status: 'invited', inviteId, expiresAt, updatedAt: at };
@@ -421,19 +459,24 @@ export class TenantMembers implements SignInMembers {
       if (!liveInvite(row, now.getTime()) || !row?.inviteId) return undefined;
       const invite = await this.store.getInvite(row.tenantId, row.inviteId);
       if (!invite || invite.status !== 'pending' || invite.email !== email || Date.parse(invite.expiresAt) <= now.getTime()) return undefined;
-      if (await this.index.account(identityClaims.sub)) return undefined;
+      if (this.domainElsewhere(email, row.tenantId)) return undefined;
+      const existing = await this.index.account(identityClaims.sub);
+      if (existing && !this.formerlyListed(existing)) return undefined;
       const at = now.toISOString();
-      const principalId = `google:${identityClaims.sub}`;
+      // Someone who left the list and is invited back into the same tenant stays the same person, with their data.
+      const principalId = existing && existing.tenantId === row.tenantId ? existing.principalId : `google:${identityClaims.sub}`;
       if (!identity.safeParse(principalId).success) return undefined;
       const googleName = identityClaims.name?.trim().slice(0, 200);
       await this.store.update(row.tenantId, principalId, current => ({
         ...(current ?? { firstSignInAt: at }), tenantId: row.tenantId, principalId, email, ...(googleName ? { googleName } : {}), ...(invite.displayName ? { displayName: invite.displayName } : {}),
-        via: 'invite', status: 'active', roles: current?.roles ?? [], inviteId: invite.inviteId, lastSignInAt: at, updatedAt: at,
+        via: 'invite', status: 'active', roles: current?.roles ?? [], inviteId: invite.inviteId, sub: identityClaims.sub, lastSignInAt: at, updatedAt: at,
       }));
-      const account = await this.index.updateAccount(identityClaims.sub, current => current ?? { tenantId: row.tenantId, principalId, via: 'invite', status: 'active', roles: [], updatedAt: at });
+      // Written in this order, each step can be done again: a sign-in that fails part way through leaves the invite
+      // open, and the next sign-in either repeats the steps or, once the account row is there, finishes them in signedIn.
+      const account = await this.index.updateAccount(identityClaims.sub, current => current && !this.formerlyListed(current) ? current : { tenantId: row.tenantId, principalId, via: 'invite', status: 'active', roles: [], updatedAt: at });
       // Another sign-in of the same account won the race into another tenant: this invite stays open.
       if (!account || account.tenantId !== row.tenantId || account.principalId !== principalId) return undefined;
-      await this.index.updateAddress(key, current => current?.inviteId === invite.inviteId ? { tenantId: row.tenantId, status: 'member', principalId, updatedAt: at } : current);
+      await this.index.updateAddress(key, current => current?.inviteId === invite.inviteId ? { tenantId: row.tenantId, status: 'member', principalId, via: 'invite', updatedAt: at } : current);
       await this.store.updateInvite(row.tenantId, invite.inviteId, current => ({ ...(current ?? invite), status: 'joined', principalId, joinedAt: at, updatedAt: at }));
       this.accounts.delete(identityClaims.sub);
       return account;
@@ -450,14 +493,20 @@ export class TenantMembers implements SignInMembers {
       const roles: TenantRole[] = facts.via === 'listed'
         ? (entry && listedAdmin(entry) ? ['admin'] : [])
         : principal.roles.includes('operator') ? ['admin'] : current?.roles ?? [];
-      return { ...rest, email: facts.email.slice(0, 320), ...(googleName ? { googleName } : {}), via: facts.via, status: statusOf(current), roles, firstSignInAt: base.firstSignInAt ?? now, lastSignInAt: now, updatedAt: now };
+      return { ...rest, email: facts.email.slice(0, 320), ...(googleName ? { googleName } : {}), via: facts.via, status: statusOf(current), roles, ...(facts.sub ? { sub: facts.sub } : {}), firstSignInAt: base.firstSignInAt ?? now, lastSignInAt: now, updatedAt: now };
     });
     if (!facts.sub) return;
     const sub = facts.sub;
+    // Every sign-in brings the index in step with the record (the record is the truth), and finishes a join whose
+    // last steps failed.
     await withSystemScope(async () => {
       // The configured list wins: a listed account takes its row over from wherever it was.
       await this.index.updateAccount(sub, () => ({ tenantId: principal.tenantId, principalId: principal.id, via: facts.via, status: statusOf(record), roles: record.roles ?? [], updatedAt: now }));
-      await this.index.updateAddress(addressKey(facts.email), () => ({ tenantId: principal.tenantId, status: 'member', principalId: principal.id, updatedAt: now }));
+      await this.index.updateAddress(addressKey(facts.email), () => ({ tenantId: principal.tenantId, status: 'member', principalId: principal.id, via: facts.via, updatedAt: now }));
+      if (record.inviteId) {
+        const invite = await this.store.getInvite(principal.tenantId, record.inviteId);
+        if (invite?.status === 'pending') await this.store.updateInvite(principal.tenantId, record.inviteId, current => ({ ...(current ?? invite), status: 'joined', principalId: principal.id, joinedAt: now, updatedAt: now }));
+      }
     });
     this.accounts.delete(sub);
   }
@@ -473,6 +522,16 @@ export class TenantMembers implements SignInMembers {
       if (current && current.via === 'listed' && current.status && JSON.stringify(current.roles ?? []) === JSON.stringify(roles)) continue;
       await this.store.update(entry.tenantId, entry.principalId, record => ({ ...(record ?? { tenantId: entry.tenantId, principalId: entry.principalId }), via: 'listed', status: statusOf(record), roles, updatedAt: now }));
     }
+  }
+
+  /** An index row the configured list made, for someone no longer on it: an invite or the domain may take it over. */
+  private formerlyListed(row: { via?: string | undefined; tenantId: string; principalId?: string | undefined }): boolean {
+    return row.via === 'listed' && (row.principalId === undefined || !this.listedEntry(row.tenantId, row.principalId));
+  }
+
+  /** An address of an allowed Workspace domain belongs to the domain's tenant: no other tenant may invite it. */
+  private domainElsewhere(email: string, tenantId: string): boolean {
+    return this.domain !== undefined && this.domain.tenantId !== tenantId && this.domain.domains.includes(email.slice(email.lastIndexOf('@') + 1));
   }
 
   private listedEntry(tenantId: string, principalId: string): ListedMember | undefined {
@@ -493,13 +552,10 @@ export class TenantMembers implements SignInMembers {
     };
   }
 
-  /** Role changes in one tenant run one at a time in this process, so two can't remove the last two admins at once. */
+  /** Role changes in one tenant run one at a time, across processes when the store can lock, so two can't remove
+   * the last two admins at once. */
   private serialTenant<T>(tenantId: string, work: () => Promise<T>): Promise<T> {
-    const next = (this.tenantQueues.get(tenantId) ?? Promise.resolve()).then(work);
-    const tail = next.catch(() => undefined);
-    this.tenantQueues.set(tenantId, tail);
-    void tail.then(() => { if (this.tenantQueues.get(tenantId) === tail) this.tenantQueues.delete(tenantId); });
-    return next;
+    return this.store.lockTenant ? this.store.lockTenant(tenantId, work) : this.tenantQueue.run(tenantId, work);
   }
 
   private async view(viewer: Principal, principalId: string, record: TenantMemberRecord | undefined, entry: ListedMember | undefined): Promise<MemberView> {

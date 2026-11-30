@@ -326,7 +326,7 @@ const memberIndex: MemberIndex = process.env.DATABASE_URL
   ? new PostgresMemberIndex(process.env.DATABASE_URL)
   : new JsonMemberIndex(`${process.env.AEEIS_DATA_DIR ?? 'data/runs'}/member-index.json`);
 await memberIndex.init?.();
-const tenantMembers = new TenantMembers(tenantMemberStore, googleSignIn?.listedUsers() ?? [], principalDirectory, { index: memberIndex });
+const tenantMembers = new TenantMembers(tenantMemberStore, googleSignIn?.listedUsers() ?? [], principalDirectory, { index: memberIndex, domain: googleSignIn?.domainPolicy() });
 // People already on the list are active members, and a listed operator is an administrator.
 await withSystemScope(() => tenantMembers.syncListed());
 const domain = new AeeisService(domainStore, projectionTargets, roomMemberships, new MemberDirectory(tenantMembers, principalDirectory), ownedBots);

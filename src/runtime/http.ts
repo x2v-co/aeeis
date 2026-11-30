@@ -194,7 +194,7 @@ export function buildApp(options: Options) {
   const conversationService = () => { if (!conversations) throw new Conflict('Conversation routing is not configured'); return conversations; };
   // A person's display name in this tenant, for lines that name someone other than the reader.
   // The tenant's member list knows the names an administrator gave and the Google names; the directory comes after.
-  const tenantMembers = options.tenantMembers ?? new TenantMembers(new InMemoryTenantMemberStore(), options.googleSignIn?.listedUsers() ?? [], options.principalDirectory);
+  const tenantMembers = options.tenantMembers ?? new TenantMembers(new InMemoryTenantMemberStore(), options.googleSignIn?.listedUsers() ?? [], options.principalDirectory, { domain: options.googleSignIn?.domainPolicy() });
   // Members and invites admit people too (stage 4a); the allow-list still wins.
   options.googleSignIn?.connectMembers(tenantMembers);
   const personName = (principalId: string, tenantId: string): Promise<string | undefined> => tenantMembers.label(principalId, tenantId);
