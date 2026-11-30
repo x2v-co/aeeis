@@ -14,6 +14,7 @@ import { InMemoryMemberIndex, JsonMemberIndex, addressKey } from '../src/member-
 import { INVITE_TTL_MS, InMemoryTenantMemberStore, JsonTenantMemberStore, MemberDirectory, TenantMembers } from '../src/tenant-members.js';
 import { principalTokensSchema } from '../src/security/principal.js';
 import { fakeGoogle, type FakeGoogle } from './support/fake-google.js';
+import type { Mailer, MailMessage } from '../src/mail/smtp-mailer.js';
 
 /** Who configuration lets in. Owner and Carol are operators, so administrators of their own tenants. */
 const users: GoogleSignInConfig['users'] = {
@@ -29,7 +30,7 @@ let google: FakeGoogle | undefined;
 let app: FastifyInstance | undefined;
 afterEach(async () => { await app?.close(); app = undefined; await google?.close(); google = undefined; });
 
-async function setup(overrides: Partial<GoogleSignInConfig> = {}, shared: { store?: InMemoryTenantMemberStore; index?: InMemoryMemberIndex } = {}) {
+async function setup(overrides: Partial<GoogleSignInConfig> = {}, shared: { store?: InMemoryTenantMemberStore; index?: InMemoryMemberIndex; mailer?: Mailer } = {}) {
   await app?.close(); app = undefined; await google?.close();
   google = await fakeGoogle();
   const signIn = new GoogleSignIn(google.config({ users, ...overrides }));
@@ -38,7 +39,7 @@ async function setup(overrides: Partial<GoogleSignInConfig> = {}, shared: { stor
   const members = new TenantMembers(store, signIn.listedUsers(), undefined, { index, cacheTtlMs: 0, domain: signIn.domainPolicy() });
   await members.syncListed();
   const domain = new AeeisService(new InMemoryStore(), [], new InMemoryRoomMembershipRepository(), new MemberDirectory(members));
-  app = buildApp({ repository: new InMemoryRunRepository(), googleSignIn: signIn, tenantMembers: members, domain, authMode: 'google-principal-scoped' });
+  app = buildApp({ repository: new InMemoryRunRepository(), googleSignIn: signIn, tenantMembers: members, domain, authMode: 'google-principal-scoped', ...(shared.mailer ? { mailer: shared.mailer } : {}) });
   const g = google, a = app;
   const session = async (claims: Record<string, unknown>) => {
     const result = await g.signIn(a, claims);
@@ -81,6 +82,36 @@ describe('Invites and Google sign-in (stage 4a)', () => {
     const seenByDana = (await call(dana, 'GET', '/members')).json();
     expect(seenByDana).toMatchObject({ canName: false, canInvite: false, invites: [] });
     expect(seenByDana.address).toBeUndefined();
+  });
+
+  it('mails the invite when a mailer is set, and keeps the invite when the mail fails', async () => {
+    const sent: MailMessage[] = [];
+    let fail = false;
+    const mailer: Mailer = { send: async message => { if (fail) throw new Error('535 bad credentials'); sent.push(message); } };
+    const { session, call } = await setup({}, { mailer });
+    const owner = await session(OWNER);
+    await call(owner, 'PUT', '/members/owner', { displayName: '艾丽丝' });
+
+    const invited = await call(owner, 'POST', '/members/invites', { email: 'dana@gmail.com' });
+    expect(invited.statusCode).toBe(201);
+    expect(invited.json()).toMatchObject({ email: 'dana@gmail.com', mail: { sent: true } });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ to: 'dana@gmail.com', subject: '艾丽丝 邀请你使用 AEEIS', replyTo: 'owner@x2v.co' });
+    expect(sent[0]!.text).toContain('请用这个 Google 账号（dana@gmail.com）登录：\nhttp://localhost:4323\n');
+
+    fail = true;
+    const again = await call(owner, 'POST', '/members/invites', { email: 'erin@gmail.com' });
+    expect(again.statusCode).toBe(201);
+    expect(again.json()).toMatchObject({ email: 'erin@gmail.com', state: 'pending', mail: { sent: false, error: expect.stringContaining('535') } });
+    expect((await call(owner, 'GET', '/members')).json().invites.map((item: { email: string }) => item.email)).toEqual(expect.arrayContaining(['dana@gmail.com', 'erin@gmail.com']));
+  });
+
+  it('sends no mail and says nothing about it when no mailer is set', async () => {
+    const { session, call } = await setup();
+    const owner = await session(OWNER);
+    const invited = await call(owner, 'POST', '/members/invites', { email: 'dana@gmail.com' });
+    expect(invited.statusCode).toBe(201);
+    expect(invited.json().mail).toBeUndefined();
   });
 
   it('refuses an uninvited, expired or revoked address, an address Google does not vouch for, and someone of another tenant', async () => {

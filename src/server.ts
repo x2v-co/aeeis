@@ -84,6 +84,7 @@ import { CachedPrincipalDirectory, HttpPrincipalDirectory, JsonPrincipalDirector
 import { HttpChannelIdentityResolver, JsonChannelIdentityResolver, type ChannelIdentityResolver } from './security/channel-identity.js';
 import { JsonSessionEventRepository, PostgresSessionEventRepository, SessionEventService, type SessionEventRepository } from './session-events.js';
 import { loadFileEnvironment } from './config-secrets.js';
+import { mailerFromEnv } from './mail/smtp-mailer.js';
 import { prepareDatabaseSecurity } from './database-security.js';
 import { JsonDeviceSessionRepository, PostgresDeviceSessionRepository, type DeviceSessionRepository } from './device-sessions.js';
 import { JsonUiEventCountStore, PostgresUiEventCountStore, type UiEventCountStore } from './ui-event-counts.js';
@@ -330,6 +331,8 @@ const tenantMembers = new TenantMembers(tenantMemberStore, googleSignIn?.listedU
 // People already on the list are active members, and a listed operator is an administrator.
 await withSystemScope(() => tenantMembers.syncListed());
 const domain = new AeeisService(domainStore, projectionTargets, roomMemberships, new MemberDirectory(tenantMembers, principalDirectory), ownedBots);
+// Invite mails (SMTP, e.g. Google Workspace smtp.gmail.com with an app password). Unset: the page shows a sentence to pass on.
+const mailer = mailerFromEnv();
 const sessionEventRepository: SessionEventRepository = process.env.DATABASE_URL
   ? new PostgresSessionEventRepository(process.env.DATABASE_URL)
   : new JsonSessionEventRepository(process.env.AEEIS_SESSION_EVENTS_PATH ?? `${process.env.AEEIS_DATA_DIR ?? 'data/runs'}/session-events.json`);
@@ -680,6 +683,7 @@ try {
     deviceSessions,
     uiEvents,
     tenantMembers,
+    ...(mailer ? { mailer } : {}),
     privacy: { contact: process.env.AEEIS_PRIVACY_CONTACT?.trim() || undefined, backupDays: process.env.AEEIS_BACKUP_KEEP_DAYS ? Number(process.env.AEEIS_BACKUP_KEEP_DAYS) : undefined, encrypted: Boolean(databaseSecurity.cipher) },
     push: { store: pushStore, channels: Object.keys(pushSenders) as PushChannel[], ...(webPushPublicKey ? { webPublicKey: webPushPublicKey } : {}) },
     ownedBots, openBotUsage,

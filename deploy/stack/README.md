@@ -280,15 +280,36 @@ AEEIS_GOOGLE_USERS={"you@example.com":{"id":"owner","tenantId":"local","roles":[
 Settings → 成员 lists the people of your tenant: the `AEEIS_GOOGLE_USERS`
 entries for it, everyone who has signed in through the allowed domain, and
 people a tenant administrator invited. An `operator` is an administrator of its
-own tenant; an administrator can invite an address (valid 14 days, no mail is
-sent: the page gives a line to pass on with this deployment's address, taken
-from `AEEIS_GOOGLE_REDIRECT_URI`), revoke an invite, name people and make other
+own tenant; an administrator can invite an address (valid 14 days; with SMTP
+set up below the invitee gets a mail, otherwise the page gives a line to pass
+on with this deployment's address, taken from `AEEIS_GOOGLE_REDIRECT_URI`),
+revoke an invite, name people and make other
 members administrators. The invited Google account signs in as `google:<sub>`
 with role `owner`. `AEEIS_GOOGLE_USERS` still wins: those people cannot be
 invited or managed from the page. One Google account belongs to one tenant;
 a small sign-in index (`aeeis_member_index`, or `member-index.json` without
 PostgreSQL) holds only address hashes and ids for that. The public `/privacy` page (no sign-in) is the privacy policy
 link for the Google consent screen; the home page is `https://<public host>/`.
+
+Invite mails go out over SMTP, from a mailbox you own. With Google Workspace:
+turn on 2-Step Verification for the sending mailbox, create an app password at
+https://myaccount.google.com/apppasswords, put it in `secrets/smtp-password`
+(uid 1000, mode 0400; the spaces Google shows may stay) and set:
+
+```dotenv
+AEEIS_SMTP_HOST=smtp.gmail.com
+# 465 is TLS from the first byte; 587 uses STARTTLS. AEEIS never signs in without TLS.
+AEEIS_SMTP_PORT=465
+AEEIS_SMTP_USER=service@example.com
+AEEIS_SMTP_PASSWORD_FILE=/run/aeeis-secrets/smtp-password
+# Optional: the sender, if not the SMTP user (Workspace must allow it as a "Send mail as" address).
+# AEEIS_MAIL_FROM=service@example.com
+# AEEIS_MAIL_FROM_NAME=AEEIS
+```
+
+A mail that fails (wrong password, server down) does not undo the invite: the
+page says why and shows the line to pass on instead. Inviting the same address
+again sends the mail again. Without `AEEIS_SMTP_HOST` no mail is sent.
 
 Google sign-in cannot be combined with `AEEIS_ACCESS_TOKEN` or OIDC. Machines
 (a `/metrics` scraper, scripts) get their own entries in `AEEIS_PRINCIPAL_TOKENS`
