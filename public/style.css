@@ -1471,6 +1471,8 @@ button.bot-group-label { color: var(--muted); font-size: 12px; cursor: pointer; 
 .board-card.is-dragging { opacity: .35; border-style: dashed; box-shadow: none; }
 .channel-board-card, .channel-failure-card { display: grid; gap: 6px; width: 100%; padding: 10px 12px; border: 0; border-radius: 6px; background: transparent; color: inherit; font: inherit; text-align: left; }
 .channel-board-card:focus-visible, .channel-failure-card:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.board-placeholder { border-style: dashed; background: transparent; }
+.board-placeholder-note { color: var(--muted); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
 .board-card-title { font-size: 13px; font-weight: 500; line-height: 1.45; color: var(--ink); overflow-wrap: anywhere; }
 .board-card-meta { display: flex; flex-wrap: wrap; gap: 2px 6px; color: var(--muted); font-size: 12px; line-height: 1.4; }
 .board-card-owner { color: var(--ink-soft); font-weight: 500; }

@@ -243,6 +243,23 @@ export function buildApp(options: Options) {
       const binding = await dialogues?.binding(roomId, { owner: actorId, tenantId });
       if (!binding || binding.phase !== 'ready' || binding.roomId !== roomId) return undefined;
       return conversations!.get(binding.conversationId, { owner: actorId, tenantId });
+    }, {
+      // §11.8: a group task kept in the requester's own chat with a Bot opened to them. Only the Bot and the status leave their scope.
+      // A light read: the stored conversation and that task's latest Run, no full view.
+      status: async (conversationId, taskId, requester, tenantId, finishedAfter) => {
+        if (!options.conversationStore) return undefined;
+        const scope = { owner: requester, tenantId };
+        const stored = await options.conversationStore.get(conversationId, scope);
+        if (!stored.botOwner || !stored.agentId) return undefined;
+        const task = stored.tasks.find(item => item.id === taskId);
+        if (!task) return undefined;
+        if (!task.latestRunId) return { botId: stored.agentId, status: task.pendingMessageId ? 'preparing' : 'discussion' };
+        const run = await options.repository.get(task.latestRunId, scope).catch(() => undefined);
+        if (!run) return task.createdAt < finishedAfter ? undefined : { botId: stored.agentId, status: 'unreadable' };
+        if (['succeeded', 'failed', 'cancelled'].includes(run.status) && run.updatedAt < finishedAfter) return undefined;
+        return { botId: stored.agentId, status: run.status };
+      },
+      personName: (principalId, tenantId) => personName(principalId, tenantId),
     })
     : undefined;
   /** Display name of a group participant: AEEIS, one of the owner's Bots, or a registered Agent. */
@@ -2355,7 +2372,13 @@ export function buildApp(options: Options) {
       try {
         const event = await options.sessionEvents.get(source.externalEventId,scope.owner,scope.tenantId);
         const room = await options.domain.getRoomForPrincipal(event.roomId,scope.owner,scope.tenantId);
-        if ((room.owner ?? 'owner') !== scope.owner || event.owner !== scope.owner) continue;
+        const roomOwner = room.owner ?? 'owner';
+        // §11.8: someone else's group line handed to a Bot opened to them. The relation is in their scope; the group board shows a placeholder.
+        if (current.botOwner && room.chat === 'group' && roomOwner !== scope.owner && event.owner === roomOwner) {
+          for (const taskId of taskIds) await channelBoard.controls.link({ ...scope,roomId: room.id,conversationId: id,taskId,sourceId: event.id });
+          continue;
+        }
+        if (roomOwner !== scope.owner || event.owner !== scope.owner) continue;
         for (const taskId of taskIds) await channelBoard.controls.link({ ...scope,roomId: room.id,conversationId: id,taskId,sourceId: event.id });
       } catch (error) { if (!(error instanceof AeeisNotFound)) throw error; }
     }
@@ -2383,7 +2406,11 @@ export function buildApp(options: Options) {
   app.post<{ Params: { id: string } }>('/api/rooms/:id/dialogue/artifacts', async request => dialogueService().saveArtifact(request.params.id, request.body, request.headers['idempotency-key'], conversationScope(request), principalOf(request)));
   app.post<{ Params: { id: string; eventId: string } }>('/api/rooms/:id/session-events/:eventId/deliver', async request => {
     const body = z.object({ botId: z.string().min(1).max(100), kind: z.enum(['intake', 'entry', 'handoff']) }).strict().parse(request.body);
-    return dialogueService().deliver(request.params.id, request.params.eventId, body.botId, body.kind, conversationScope(request), principalOf(request));
+    const result = await dialogueService().deliver(request.params.id, request.params.eventId, body.botId, body.kind, conversationScope(request), principalOf(request));
+    // The hand-off is saved. A failed relation write only delays the board; the next board read or sweep registers it.
+    await registerTaskRelations(result.conversation.id, conversationScope(request))
+      .catch(error => console.error('AEEIS hand-off relation was not registered', error instanceof Error ? error.message : error));
+    return result;
   });
   app.post<{ Params: { id: string } }>('/api/rooms/:id/dialogue/messages', async (request, reply) => {
     const scope = conversationScope(request);

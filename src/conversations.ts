@@ -48,7 +48,8 @@ export interface ConversationRoute {
 /** Who spoke. `user` is the owner. `agent` is a roster bot. The role names the
  * speaker; it does not grant tools, budget, or plan approval. */
 export interface ConversationSpeaker {
-  role: 'user' | 'agent';
+  /** `user` is this scope's owner, `agent` a Bot or Agent, `person` someone else whose group line was handed over. */
+  role: 'user' | 'agent' | 'person';
   id: string;
 }
 export interface ConversationMessage {

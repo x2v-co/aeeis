@@ -5,7 +5,7 @@ import { AeeisConflict, AeeisNotFound, type AeeisService } from './application/a
 import type { SessionEvent, SessionEventService } from './session-events.js';
 import {
   WIP_LIMIT, actionNeedsAgent, channelTaskActionKindSchema, actionNeedsReason, emptyDecision, applyTaskAction, eventTaskAction, projectChannelBoard, taskActionLine, writableTaskActionKinds,
-  type BoardConversationView, type BoardDecision, type BoardEvent, type ChannelBoard, type ChannelTaskAction, eventCitation,
+  type BoardConversationView, type BoardDecision, type BoardEvent, type BoardPlaceholder, type ChannelBoard, type ChannelTaskAction, eventCitation, boardColumn,
 } from './channel-task-action.js';
 
 const id = z.string().trim().regex(/^[a-z][a-z0-9_.-]{1,127}$/);
@@ -27,6 +27,14 @@ type ServerTaskActionInput = z.infer<typeof serverTaskActionInputSchema>;
  * reader cannot open it; the board then shows its tasks as unreadable. */
 export type BoardConversationReader = (conversationId: string, actorId: string, tenantId: string) => Promise<BoardConversationView | undefined>;
 export type BoardNameReader = (agentId: string, tenantId: string) => Promise<string | undefined>;
+/** A group task someone other than the room owner keeps in their own chat with a Bot opened to them (§11.8).
+ * Reads that person's scope on the server and returns only which Bot holds it and its status, nothing else. */
+export interface BoardElsewhere {
+  /** A light read (the stored conversation and that one task's latest Run). Undefined when it is gone, is not a
+   * borrowed chat, or finished before `finishedAfter`. */
+  status(conversationId: string, taskId: string, requester: string, tenantId: string, finishedAfter: string): Promise<{ botId: string; status: string } | undefined>;
+  personName(principalId: string, tenantId: string): Promise<string | undefined>;
+}
 export interface BoardHolding {
   roomId: string; roomTitle: string; conversationId: string; taskId: string; holderId: string; fromId: string; title?: string; status: string; putDown?: true;
   /** The channel's block note: the task waits for a person even though no Run asks. */
@@ -35,6 +43,10 @@ export interface BoardHolding {
 
 /** Channel task board on the server. The room's session events are the fact
  * source; every rule is checked here, and the browser only sends intent. */
+/** How much of other people's group work one board shows (§11.8). Rows are never removed, so every read is bounded. */
+export const PLACEHOLDER_LIMITS = { rows: 60, shown: 20, finished: 5, finishedDays: 7 } as const;
+const FINISHED = new Set(['succeeded', 'failed', 'cancelled', 'unreadable']);
+
 export class ChannelBoardService {
   constructor(
     private readonly events: SessionEventService,
@@ -43,7 +55,33 @@ export class ChannelBoardService {
     private readonly nameOf: BoardNameReader = async () => undefined,
     readonly controls: TaskBoardStore = new InMemoryTaskBoardStore(),
     private readonly directConversation: (roomId: string, actorId: string, tenantId: string) => Promise<BoardConversationView | undefined> = async () => undefined,
+    private readonly elsewhere?: BoardElsewhere,
   ) {}
+
+  /** Content-free cards for tasks other people keep in their own scope. The room owner's board never reads their conversation. */
+  private async placeholders(roomId: string, roomOwner: string, actorId: string, tenantId: string): Promise<BoardPlaceholder[]> {
+    const elsewhere = this.elsewhere;
+    if (!elsewhere) return [];
+    const rows = (await this.controls.inRoom(roomId, tenantId, { excludeOwner: roomOwner, limit: PLACEHOLDER_LIMITS.rows }))
+      .filter(row => row.owner !== roomOwner && row.tenantId === tenantId && row.roomId === roomId);
+    const finishedAfter = new Date(Date.now() - PLACEHOLDER_LIMITS.finishedDays * 86_400_000).toISOString();
+    const found = await Promise.all(rows.map(row => elsewhere.status(row.conversationId, row.taskId, row.owner, tenantId, finishedAfter).catch(() => undefined)));
+    const people = new Map<string, Promise<string>>(), bots = new Map<string, Promise<string>>();
+    const person = (id: string) => people.get(id) ?? people.set(id, elsewhere.personName(id, tenantId).catch(() => undefined).then(name => name?.trim() || id)).get(id)!;
+    const bot = (id: string) => bots.get(id) ?? bots.set(id, this.nameFor(id, tenantId)).get(id)!;
+    const items: BoardPlaceholder[] = [];
+    let finished = 0;
+    // Newest first: everything still open, plus the few most recently finished.
+    for (const [index, row] of rows.entries()) {
+      const item = found[index];
+      if (!item) continue;
+      if (FINISHED.has(item.status) && ++finished > PLACEHOLDER_LIMITS.finished) continue;
+      items.push({ requesterId: row.owner, requesterName: await person(row.owner), botId: item.botId, botName: await bot(item.botId), status: item.status, column: boardColumn(item.status),
+        ...(row.owner === actorId ? { mine: true as const } : {}) });
+      if (items.length >= PLACEHOLDER_LIMITS.shown) break;
+    }
+    return items;
+  }
 
   /** Display name of a participant; the id itself when there is none. */
   async nameFor(agentId: string, tenantId: string): Promise<string> {
@@ -82,7 +120,8 @@ export class ChannelBoardService {
     if (fresh.length !== history.length) board = await this.snapshot(roomId, actorId, tenantId, fresh);
     const latestAudits = new Map(fresh.filter(event => event.taskAction?.schemaVersion === 'channel-task-action/2' || event.taskAction?.schemaVersion === 'channel-task-action/1' && event.taskAction.boardVersion !== undefined).map(event => [JSON.stringify([event.taskAction!.conversationId,event.taskAction!.taskId]),event]));
     await this.controls.repair?.([...latestAudits.values()]);
-    return board;
+    const placeholders = await this.placeholders(roomId, owner, actorId, tenantId);
+    return placeholders.length ? { ...board, placeholders } : board;
   }
 
   private async snapshot(roomId: string, actorId: string, tenantId: string, history: readonly SessionEvent[]): Promise<ChannelBoard> {

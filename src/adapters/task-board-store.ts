@@ -40,13 +40,28 @@ CREATE POLICY aeeis_tenant ON aeeis_task_board_controls
   USING (current_setting('aeeis.system', true) = 'on' OR tenant_id = current_setting('aeeis.tenant_id', true))
   WITH CHECK (current_setting('aeeis.system', true) = 'on' OR tenant_id = current_setting('aeeis.tenant_id', true));
 `;
+// Keep in sync with src/adapters/migrations/010-room-tasks-by-room.sql.
+export const roomTasksByRoomMigration = `-- Stage 3 (others-talk-to-your-bot §11.8): a group task someone other than the room owner keeps in their own chat.
+-- The group board lists those relations by room, whoever's scope they are in.
+-- Rollback: DROP INDEX IF EXISTS aeeis_room_tasks_room_idx;
+CREATE INDEX IF NOT EXISTS aeeis_room_tasks_room_idx ON aeeis_room_tasks (tenant_id, room_id, created_at DESC);
+`;
 const relationSchema = z.object({ tenantId: z.string(), owner: z.string(), roomId: z.string(), conversationId: z.string(), taskId: z.string(), sourceId: z.string() }).strict();
 export type RoomTask = z.infer<typeof relationSchema>;
+/** `excludeOwner` leaves out the room owner's own relations; `limit` keeps only the newest rows. */
+export interface RoomTaskQuery { excludeOwner?: string; limit?: number }
+const boundedLimit = (limit: number | undefined) => {
+  if (limit === undefined) return undefined;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new RangeError('Invalid room task limit');
+  return limit;
+};
 export interface TaskBoardStore {
   repair?(events: SessionEvent[]): Promise<void>;
   init(): Promise<void>;
   link(relation: RoomTask): Promise<void>;
   list(roomId: string, owner: string, tenantId: string): Promise<RoomTask[]>;
+  /** Relations that name this room in this tenant, whoever's scope the task lives in (§11.8 placeholders). Newest first. */
+  inRoom(roomId: string, tenantId: string, options?: RoomTaskQuery): Promise<RoomTask[]>;
   /** Bounded cyclic recovery inventory, including inactive rooms. */
   page(after?: string, limit?: number): Promise<{ items: RoomTask[]; next?: string }>;
   close(): Promise<void>;
@@ -57,6 +72,11 @@ export class InMemoryTaskBoardStore implements TaskBoardStore {
   async init(): Promise<void> {}
   async link(row: RoomTask): Promise<void> { relationSchema.parse(row); if (!this.rows.some(item => key(item) === key(row))) this.rows.push(structuredClone(row)); }
   async list(roomId: string, owner: string, tenantId: string): Promise<RoomTask[]> { return structuredClone(this.rows.filter(row => row.roomId === roomId && row.owner === owner && row.tenantId === tenantId)); }
+  async inRoom(roomId: string, tenantId: string, options: RoomTaskQuery = {}): Promise<RoomTask[]> {
+    const limit = boundedLimit(options.limit);
+    const rows = this.rows.filter(row => row.roomId === roomId && row.tenantId === tenantId && row.owner !== options.excludeOwner).reverse();
+    return structuredClone(limit === undefined ? rows : rows.slice(0, limit));
+  }
   async page(after?: string, limit = 25): Promise<{ items: RoomTask[]; next?: string }> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new RangeError('Invalid board scan limit');
     const rows = this.rows.filter(row => !after || key(row) > after).sort((a,b) => key(a) < key(b) ? -1 : 1);
@@ -97,7 +117,7 @@ export class FileTaskBoardStore extends InMemoryTaskBoardStore {
 export class PostgresTaskBoardStore implements TaskBoardStore {
   private readonly pool: pg.Pool;
   constructor(url: string) { this.pool = createPostgresPool(url); }
-  async init(): Promise<void> { await withPostgresMigrationLock(this.pool, 'task-board-controls', client => client.query(taskBoardMigration).then(() => undefined)); }
+  async init(): Promise<void> { await withPostgresMigrationLock(this.pool, 'task-board-controls', async client => { await client.query(taskBoardMigration); await client.query(roomTasksByRoomMigration); }); }
   async link(row: RoomTask): Promise<void> {
     relationSchema.parse(row);
     await this.pool.query(`INSERT INTO aeeis_room_tasks(tenant_id,owner,room_id,conversation_id,task_id,source_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, [row.tenantId,row.owner,row.roomId,row.conversationId,row.taskId,row.sourceId]);
@@ -114,6 +134,12 @@ export class PostgresTaskBoardStore implements TaskBoardStore {
   }
   async list(roomId: string, owner: string, tenantId: string): Promise<RoomTask[]> {
     const result = await this.pool.query('SELECT * FROM aeeis_room_tasks WHERE room_id=$1 AND owner=$2 AND tenant_id=$3 ORDER BY conversation_id,task_id', [roomId,owner,tenantId]); return result.rows.map(decode);
+  }
+  async inRoom(roomId: string, tenantId: string, options: RoomTaskQuery = {}): Promise<RoomTask[]> {
+    const limit = boundedLimit(options.limit);
+    const result = await this.pool.query(`SELECT * FROM aeeis_room_tasks WHERE room_id=$1 AND tenant_id=$2 AND ($3::text IS NULL OR owner<>$3)
+      ORDER BY created_at DESC,owner,conversation_id,task_id${limit === undefined ? '' : ' LIMIT $4'}`, limit === undefined ? [roomId,tenantId,options.excludeOwner ?? null] : [roomId,tenantId,options.excludeOwner ?? null,limit]);
+    return result.rows.map(decode);
   }
   async page(after?: string, limit = 25): Promise<{ items: RoomTask[]; next?: string }> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new RangeError('Invalid board scan limit');
