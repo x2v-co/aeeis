@@ -5,13 +5,16 @@ const identity = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/);
 export const principalSchema = z.object({
   id: identity,
   tenantId: identity,
-  roles: z.array(z.enum(['owner', 'agent', 'operator'])).max(3),
+  /** `admin` is a tenant role (stage 4a): it comes from the member record, never from configuration. */
+  roles: z.array(z.enum(['owner', 'agent', 'operator', 'admin'])).max(4),
 }).strict();
 export type Principal = z.infer<typeof principalSchema>;
 export interface Ownership { owner: string; tenantId: string }
 export const localPrincipal = (): Principal => ({ id: 'owner', tenantId: 'local', roles: ['owner', 'operator'] });
 export const validatePrincipal = (principal: unknown): Principal => principalSchema.parse(principal);
-export const principalTokensSchema = z.record(z.string().regex(/^\S+$/).max(4096), principalSchema);
+/** Roles configuration may give. `admin` is not one: a tenant gives it on the member record. */
+export const configuredRolesSchema = z.array(z.enum(['owner', 'agent', 'operator'])).max(3);
+export const principalTokensSchema = z.record(z.string().regex(/^\S+$/).max(4096), principalSchema.extend({ roles: configuredRolesSchema }));
 export type PrincipalResolver = (authorization: string | undefined) => Principal | undefined | Promise<Principal | undefined>;
 export const ownershipOf = (principal: Principal): Ownership => ({ owner: principal.id, tenantId: principal.tenantId });
 export function isOwnedBy(record: { owner?: string | undefined; tenantId?: string | undefined }, scope: Ownership): boolean {

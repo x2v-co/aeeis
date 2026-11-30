@@ -87,11 +87,12 @@ import { loadFileEnvironment } from './config-secrets.js';
 import { prepareDatabaseSecurity } from './database-security.js';
 import { JsonDeviceSessionRepository, PostgresDeviceSessionRepository, type DeviceSessionRepository } from './device-sessions.js';
 import { JsonUiEventCountStore, PostgresUiEventCountStore, type UiEventCountStore } from './ui-event-counts.js';
-import { JsonTenantMemberStore, PostgresTenantMemberStore, TenantMembers, type TenantMemberStore } from './tenant-members.js';
+import { JsonTenantMemberStore, MemberDirectory, PostgresTenantMemberStore, TenantMembers, type TenantMemberStore } from './tenant-members.js';
+import { JsonMemberIndex, PostgresMemberIndex, type MemberIndex } from './member-index.js';
 import { ApnsSender, FcmSender, JsonPushStore, PostgresPushStore, PushPump, WebPushSender, loadVapidKeys, channelPushAllowed, type PushChannel, type PushSender, type PushStore } from './push.js';
 import { readFile } from 'node:fs/promises';
 import { FileResourceRegistry, type ResourceRegistry } from './runtime/resources.js';
-import { createPostgresPool, withTenantScope } from './adapters/postgres-pool.js';
+import { createPostgresPool, withSystemScope, withTenantScope } from './adapters/postgres-pool.js';
 
 // Validate credentials before opening stores and acquiring writer locks.
 loadFileEnvironment();
@@ -314,7 +315,21 @@ const channelIdentityResolver: ChannelIdentityResolver | undefined = process.env
   ? new JsonChannelIdentityResolver(process.env.AEEIS_CHANNEL_IDENTITY_PATH)
   : undefined;
 await channelIdentityResolver?.init?.();
-const domain = new AeeisService(domainStore, projectionTargets, roomMemberships, principalDirectory, ownedBots);
+// The people of each tenant (stage 3a) and, since stage 4a, their status, tenant administrators and invites. The
+// sign-in index finds a Google account's tenant before the tenant is known. AEEIS_GOOGLE_USERS and the domain still
+// admit people too, and the list always wins.
+const tenantMemberStore: TenantMemberStore = process.env.DATABASE_URL
+  ? new PostgresTenantMemberStore(process.env.DATABASE_URL)
+  : new JsonTenantMemberStore(`${process.env.AEEIS_DATA_DIR ?? 'data/runs'}/tenant-members.json`);
+await tenantMemberStore.init?.();
+const memberIndex: MemberIndex = process.env.DATABASE_URL
+  ? new PostgresMemberIndex(process.env.DATABASE_URL)
+  : new JsonMemberIndex(`${process.env.AEEIS_DATA_DIR ?? 'data/runs'}/member-index.json`);
+await memberIndex.init?.();
+const tenantMembers = new TenantMembers(tenantMemberStore, googleSignIn?.listedUsers() ?? [], principalDirectory, { index: memberIndex });
+// People already on the list are active members, and a listed operator is an administrator.
+await withSystemScope(() => tenantMembers.syncListed());
+const domain = new AeeisService(domainStore, projectionTargets, roomMemberships, new MemberDirectory(tenantMembers, principalDirectory), ownedBots);
 const sessionEventRepository: SessionEventRepository = process.env.DATABASE_URL
   ? new PostgresSessionEventRepository(process.env.DATABASE_URL)
   : new JsonSessionEventRepository(process.env.AEEIS_SESSION_EVENTS_PATH ?? `${process.env.AEEIS_DATA_DIR ?? 'data/runs'}/session-events.json`);
@@ -342,12 +357,6 @@ const uiEvents: UiEventCountStore = process.env.DATABASE_URL
   ? new PostgresUiEventCountStore(process.env.DATABASE_URL)
   : new JsonUiEventCountStore(`${process.env.AEEIS_DATA_DIR ?? 'data/runs'}/ui-event-counts.json`);
 await uiEvents.init?.();
-// Stage 3a: names and last sign-ins of each tenant's people. Who may sign in stays in AEEIS_GOOGLE_USERS / the domain.
-const tenantMemberStore: TenantMemberStore = process.env.DATABASE_URL
-  ? new PostgresTenantMemberStore(process.env.DATABASE_URL)
-  : new JsonTenantMemberStore(`${process.env.AEEIS_DATA_DIR ?? 'data/runs'}/tenant-members.json`);
-await tenantMemberStore.init?.();
-const tenantMembers = new TenantMembers(tenantMemberStore, googleSignIn?.listedUsers() ?? [], principalDirectory);
 // §9.4 push to installed web apps and the phone apps. Web Push works with no setup (the VAPID key is generated into the
 // data directory); APNs and FCM turn on only when their credentials are configured.
 const pushStore: PushStore = process.env.DATABASE_URL
@@ -1097,7 +1106,7 @@ try {
     // Detach change notifications before draining pumps. A callback already
     // in flight is covered by the pump drains; no callback can start another
     // scan after this point.
-    await unsubscribeRunChanges?.(); await localToolkit?.close(); await app.close(); await app.aeeisBots?.drain(); await Promise.allSettled([...backgroundWork]); await reminderPump.drain(); await rsiProposalPump.drain(); await rsiAutomation?.drain(); await collaborationTriggerPump.drain(); await dispatcher?.close(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close();
+    await unsubscribeRunChanges?.(); await localToolkit?.close(); await app.close(); await app.aeeisBots?.drain(); await Promise.allSettled([...backgroundWork]); await reminderPump.drain(); await rsiProposalPump.drain(); await rsiAutomation?.drain(); await collaborationTriggerPump.drain(); await dispatcher?.close(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await memberIndex.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close();
   };
   process.once('SIGINT', () => void close()); process.once('SIGTERM', () => void close());
-} catch (error) { await localToolkit?.close(); await dispatcher?.close(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close(); throw error; }
+} catch (error) { await localToolkit?.close(); await dispatcher?.close(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await memberIndex.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close(); throw error; }

@@ -1119,8 +1119,16 @@
 </section>
 <section id="settings-members" class="settings-section" aria-labelledby="settings-members-title">
 <h2 id="settings-members-title">成员</h2>
-<p class="muted">和你在同一个租户里的人：登录名单里的地址，和用允许的 Google Workspace 域登录过的人。别的租户的人不会出现在这里。点名字看这个人的档案和你们共同的群聊。</p>
-<p class="muted">这里不能邀请人。要加人，请管理员把对方的邮箱加进登录名单。</p>
+<p class="muted">和你在同一个租户里的人：登录名单里的地址、用允许的 Google Workspace 域登录过的人，和管理员邀请进来的人。别的租户的人不会出现在这里。点名字看这个人的档案和你们共同的群聊。</p>
+<p id="member-invite-hint" class="muted">要加人，请管理员在这里邀请对方的邮箱。</p>
+<form id="member-invite" class="member-invite" hidden>
+<input id="member-invite-email" type="email" required maxlength="320" placeholder="对方的 Google 邮箱" aria-label="要邀请的邮箱">
+<input id="member-invite-name" maxlength="80" placeholder="显示名（可不填）" aria-label="显示名">
+<button type="submit">邀请</button>
+</form>
+<p id="member-invite-line" class="member-invite-line" hidden><span id="member-invite-text"></span><button type="button" id="member-invite-copy" class="quiet-button">复制</button></p>
+<p id="member-invite-rule" class="muted" hidden>AEEIS 不发邮件。邀请 14 天内有效：对方用这个邮箱的 Google 账号登录就加入，以后靠这个 Google 账号登录。只接受 Gmail，或这个域名自己的 Google Workspace 账号。</p>
+<div id="member-invites" class="member-list"></div>
 <div id="member-list" class="member-list"></div>
 <p id="member-note" class="muted" role="status"></p>
 </section>

@@ -1764,6 +1764,15 @@ body.gb.conversation-mode #conversation-status:empty, body.gb.conversation-mode 
 .member-row small { color: var(--muted, #737373); }
 .member-rename { grid-column: 2; display: flex; gap: 8px; margin-top: 4px; }
 .member-rename input { flex: 1; min-width: 0; }
+.member-invite { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.member-invite input { flex: 1 1 180px; min-width: 0; }
+.member-invite-line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 12px; border-radius: 10px; background: var(--surface, #f7f7f7); }
+.member-invite-line span { user-select: all; }
+.member-tags { display: inline-flex; gap: 6px; margin-left: 8px; }
+.member-tag { font-size: 0.75rem; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line, #e5e5e5); color: var(--muted, #737373); font-weight: 400; }
+.member-tag[data-tone="pending"] { border-color: #e4d0a4; color: #8a5a12; background: #fbf6ea; }
+.member-tag[data-tone="admin"] { border-color: #b7d4c4; color: #1f6b45; background: #f3faf6; }
+.member-actions { grid-column: 2; display: flex; gap: 8px; flex-wrap: wrap; }
 
 /* 消息: one list of Bots and group chats. The avatar opens the profile; a small corner mark says Bot. */
 .chat-avatar { position: relative; display: inline-grid; width: 28px; height: 28px; cursor: pointer; }

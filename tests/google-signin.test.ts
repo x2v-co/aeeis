@@ -72,13 +72,13 @@ describe('Google sign-in', () => {
     fake.claims = nonce => validClaims(nonce, { name: ' Owner\u0007 Name ' });
     const result = await signIn.callback({ code: 'auth-code', state }, cookie);
     expect(result).toMatchObject({ ok: true, location: '/#room=abc', signedIn: { email: 'owner@x2v.co', name: 'Owner Name', via: 'listed', principal: { id: 'owner', tenantId: 'local' } } });
-    expect(signIn.listedUsers()).toEqual([{ email: 'owner@x2v.co', principalId: 'owner', tenantId: 'local' }]);
+    expect(signIn.listedUsers()).toEqual([{ email: 'owner@x2v.co', principalId: 'owner', tenantId: 'local', roles: ['owner', 'operator'] }]);
     const form = fake.tokenRequests[0]!;
     expect(Object.fromEntries(form)).toMatchObject({ code: 'auth-code', client_id: CLIENT_ID, client_secret: 'client-secret', redirect_uri: REDIRECT, grant_type: 'authorization_code' });
     expect(createHash('sha256').update(form.get('code_verifier')!).digest('base64url')).toBe(url.searchParams.get('code_challenge'));
     const session = sessionFrom(result.cookies)!;
     expect(result.cookies.find(item => item.startsWith(SESSION_COOKIE))).toMatch(/HttpOnly; Secure; SameSite=Lax/);
-    expect(signIn.session(session)).toEqual({ email: 'owner@x2v.co', principal: { id: 'owner', tenantId: 'local', roles: ['owner', 'operator'] } });
+    expect(await signIn.session(session)).toEqual({ email: 'owner@x2v.co', principal: { id: 'owner', tenantId: 'local', roles: ['owner', 'operator'] } });
   });
 
   it('refuses a sign-in whose state, nonce, audience, issuer or verification does not match', async () => {
@@ -106,7 +106,7 @@ describe('Google sign-in', () => {
     attempt = begin(signIn);
     fake.claims = nonce => validClaims(nonce, { sub: '2002', email: 'pm@x2v.co' });
     const admitted = await signIn.callback({ code: 'c', state: attempt.state }, attempt.cookie);
-    expect(signIn.session(sessionFrom(admitted.cookies))?.principal).toEqual({ id: 'google:2002', tenantId: 'x2v', roles: ['owner'] });
+    expect((await signIn.session(sessionFrom(admitted.cookies)))?.principal).toEqual({ id: 'google:2002', tenantId: 'x2v', roles: ['owner'] });
     expect(admitted).toMatchObject({ ok: true, signedIn: { email: 'pm@x2v.co', via: 'domain', principal: { id: 'google:2002', tenantId: 'x2v' } } });
     // A personal account whose address merely ends in the domain has no hd claim.
     attempt = begin(signIn);
@@ -130,7 +130,7 @@ describe('Google sign-in', () => {
     attempt = begin(signIn);
     fake.claims = nonce => validClaims(nonce, { sub: '1001', hd: undefined });
     const pinned = await signIn.callback({ code: 'c', state: attempt.state }, attempt.cookie);
-    expect(signIn.session(sessionFrom(pinned.cookies))?.principal.id).toBe('owner');
+    expect((await signIn.session(sessionFrom(pinned.cookies)))?.principal.id).toBe('owner');
 
     // A Gmail address needs no pin: Google is authoritative for it.
     signIn = new GoogleSignIn(config({ users: { 'someone@gmail.com': { id: 'someone', tenantId: 'local', roles: ['owner'] } } }));
@@ -143,8 +143,8 @@ describe('Google sign-in', () => {
     const signIn = new GoogleSignIn(config());
     const attempt = begin(signIn);
     const session = sessionFrom((await signIn.callback({ code: 'c', state: attempt.state }, attempt.cookie)).cookies)!;
-    expect(new GoogleSignIn(config({ users: { 'owner@x2v.co': { id: 'owner', tenantId: 'local', roles: ['owner'], sub: '1001' } } })).session(session)?.principal.id).toBe('owner');
-    expect(new GoogleSignIn(config({ users: { 'owner@x2v.co': { id: 'owner', tenantId: 'local', roles: ['owner'], sub: 'someone-else' } } })).session(session)).toBeUndefined();
+    expect((await new GoogleSignIn(config({ users: { 'owner@x2v.co': { id: 'owner', tenantId: 'local', roles: ['owner'], sub: '1001' } } })).session(session))?.principal.id).toBe('owner');
+    expect(await new GoogleSignIn(config({ users: { 'owner@x2v.co': { id: 'owner', tenantId: 'local', roles: ['owner'], sub: 'someone-else' } } })).session(session)).toBeUndefined();
   });
 
   it('rejects a tampered or expired session and drops someone removed from the list', async () => {
@@ -154,11 +154,11 @@ describe('Google sign-in', () => {
     const [name, value] = session.split('=');
     const [body, mac] = value!.split('.');
     const forged = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(body!, 'base64url').toString()), email: 'other@x2v.co' })).toString('base64url');
-    expect(signIn.session(`${name}=${forged}.${mac}`)).toBeUndefined();
-    expect(new GoogleSignIn(config({ sessionSecret: 'another-secret-that-is-long-enough-5678' })).session(session)).toBeUndefined();
-    expect(new GoogleSignIn(config({ users: { 'someone@x2v.co': { id: 'someone', tenantId: 'local', roles: ['owner'] } } })).session(session)).toBeUndefined();
+    expect(await signIn.session(`${name}=${forged}.${mac}`)).toBeUndefined();
+    expect(await new GoogleSignIn(config({ sessionSecret: 'another-secret-that-is-long-enough-5678' })).session(session)).toBeUndefined();
+    expect(await new GoogleSignIn(config({ users: { 'someone@x2v.co': { id: 'someone', tenantId: 'local', roles: ['owner'] } } })).session(session)).toBeUndefined();
     const realNow = Date.now;
-    try { Date.now = () => realNow() + 8 * 86_400_000; expect(signIn.session(session)).toBeUndefined(); }
+    try { Date.now = () => realNow() + 8 * 86_400_000; expect(await signIn.session(session)).toBeUndefined(); }
     finally { Date.now = realNow; }
   });
 
