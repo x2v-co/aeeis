@@ -278,9 +278,16 @@ AEEIS_GOOGLE_USERS={"you@example.com":{"id":"owner","tenantId":"local","roles":[
    any browser use.
 
 Settings → 成员 lists the people of your tenant: the `AEEIS_GOOGLE_USERS`
-entries for it and everyone who has signed in through the allowed domain. An
-operator can give each person a display name there. Adding people is still this
-configuration. The public `/privacy` page (no sign-in) is the privacy policy
+entries for it, everyone who has signed in through the allowed domain, and
+people a tenant administrator invited. An `operator` is an administrator of its
+own tenant; an administrator can invite an address (valid 14 days, no mail is
+sent: the page gives a line to pass on with this deployment's address, taken
+from `AEEIS_GOOGLE_REDIRECT_URI`), revoke an invite, name people and make other
+members administrators. The invited Google account signs in as `google:<sub>`
+with role `owner`. `AEEIS_GOOGLE_USERS` still wins: those people cannot be
+invited or managed from the page. One Google account belongs to one tenant;
+a small sign-in index (`aeeis_member_index`, or `member-index.json` without
+PostgreSQL) holds only address hashes and ids for that. The public `/privacy` page (no sign-in) is the privacy policy
 link for the Google consent screen; the home page is `https://<public host>/`.
 
 Google sign-in cannot be combined with `AEEIS_ACCESS_TOKEN` or OIDC. Machines

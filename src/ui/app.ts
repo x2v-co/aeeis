@@ -1054,28 +1054,93 @@ $('work-grant-add')?.addEventListener('submit', event => {
 document.querySelector<HTMLAnchorElement>('nav.settings-index a[href="#settings-grants"]')?.addEventListener('click', () => { void loadWorkGrants(); });
 void loadWorkGrants();
 void loadActionPolicy();
-/** Settings → 成员 (stage 3a): the people of this tenant. Adding someone is still configuration; an administrator
- * can give each person a display name, which everyone in the tenant then sees. */
-interface MemberView { principalId: string; name: string; displayName?: string; googleName?: string; email?: string; source: 'listed' | 'domain' | 'self'; lastSignInAt?: string; isSelf: boolean }
+/** Settings → 成员: the people of this tenant (stage 3a), their status, administrators and invites (stage 4a). An
+ * administrator invites an address and passes the sign-in line on themselves; AEEIS sends no mail. Display names are
+ * the same for everyone in the tenant. People on the configured list are managed by configuration, not here. */
+interface MemberView { principalId: string; name: string; displayName?: string; googleName?: string; email?: string; source: 'listed' | 'domain' | 'invite' | 'self'; status?: 'invited' | 'active' | 'suspended' | 'removed'; admin?: boolean; configured?: boolean; lastSignInAt?: string; isSelf: boolean }
+interface InviteView { inviteId: string; email: string; displayName?: string; invitedAt: string; expiresAt: string; state: 'pending' | 'expired'; configured: boolean }
 interface PersonView extends MemberView { sharedGroups: Array<{ id: string; title: string }> }
-const MEMBER_SOURCE: Record<MemberView['source'], string> = { listed: '登录名单', domain: '域名登录', self: '你自己' };
+const MEMBER_SOURCE: Record<MemberView['source'], string> = { listed: '登录名单', domain: '域名登录', invite: '邀请加入', self: '你自己' };
+const MEMBER_STATUS: Record<NonNullable<MemberView['status']>, string> = { invited: '邀请中', active: '已加入', suspended: '已停用', removed: '移出中' };
 let memberViews: MemberView[] = [];
+let inviteViews: InviteView[] = [];
 let membersNameable = false;
+let membersInvitable = false;
+let membersSignIn: 'google' | 'token' = 'token';
+let membersAddress = '';
 function memberLine(member: MemberView): string {
   const seen = member.lastSignInAt ? `最近登录 ${new Date(member.lastSignInAt).toLocaleString()}` : member.isSelf ? '' : '还没有登录过';
   return [member.email, member.isSelf ? '你' : MEMBER_SOURCE[member.source], seen].filter(Boolean).join(' · ');
 }
+/** What an administrator sends to the person they invited. */
+function inviteSentence(): string { return `用这个 Google 账号登录 ${membersAddress} 就行`; }
 async function loadMembers(): Promise<void> {
   const list = $('member-list');
   if (!list) return;
   try {
-    const result = await api<{ canName: boolean; members: MemberView[] }>('/members');
+    const result = await api<{ canName: boolean; canInvite?: boolean; signIn?: 'google' | 'token'; address?: string; members: MemberView[]; invites?: InviteView[] }>('/members');
     memberViews = result.members ?? [];
+    inviteViews = result.invites ?? [];
     membersNameable = result.canName === true;
+    membersInvitable = result.canInvite === true;
+    membersSignIn = result.signIn === 'google' ? 'google' : 'token';
+    membersAddress = result.address ?? '';
   } catch (error) { list.replaceChildren(element('p', `读不到成员：${errorMessage(error)}`, 'muted')); return; }
   renderMembers();
 }
+function memberTag(text: string, tone?: 'pending' | 'admin'): HTMLElement {
+  const tag = element('span', text, 'member-tag');
+  if (tone) tag.dataset.tone = tone;
+  return tag;
+}
+function renderInviteControls(): void {
+  const form = $('member-invite'), line = $('member-invite-line'), rule = $('member-invite-rule'), hint = $('member-invite-hint');
+  if (form) form.hidden = !membersInvitable;
+  if (rule) rule.hidden = !membersInvitable;
+  if (line) line.hidden = !membersInvitable || !membersAddress;
+  const text = $('member-invite-text');
+  if (text) text.textContent = `「${inviteSentence()}」`;
+  if (hint) {
+    hint.hidden = membersInvitable;
+    hint.textContent = membersSignIn === 'google' ? '要加人，请管理员在这里邀请对方的邮箱。' : '这台 AEEIS 没有开 Google 登录，不能在这里邀请人。';
+  }
+}
+function renderInvites(): void {
+  const host = $('member-invites');
+  if (!host) return;
+  host.replaceChildren();
+  for (const invite of inviteViews) {
+    const row = element('div', '', 'member-row');
+    row.dataset.invite = invite.inviteId;
+    const avatar = chatAvatar(invite.displayName ?? invite.email, {});
+    const title = element('strong', invite.displayName ?? invite.email, 'member-name');
+    const tags = element('span', '', 'member-tags');
+    tags.append(memberTag(invite.state === 'expired' ? '邀请已过期' : '邀请中', 'pending'));
+    title.append(tags);
+    const detail = invite.configured
+      ? `${invite.email} · 这个邮箱在配置的登录名单里，按配置来，这条邀请不生效`
+      : invite.state === 'expired' ? `${invite.email} · 已过期，可以再邀请一次` : `${invite.email} · ${new Date(invite.expiresAt).toLocaleDateString()} 前有效 · 还没有登录过`;
+    row.append(avatar, title, element('small', detail));
+    if (membersInvitable) {
+      const actions = element('div', '', 'member-actions');
+      if (invite.state === 'expired') {
+        const again = element('button', '再邀请') as HTMLButtonElement;
+        again.type = 'button';
+        again.addEventListener('click', () => { void inviteMember(invite.email, invite.displayName ?? ''); });
+        actions.append(again);
+      }
+      const revoke = element('button', '撤回邀请', 'quiet-button') as HTMLButtonElement;
+      revoke.type = 'button';
+      revoke.addEventListener('click', () => { void revokeInvite(invite); });
+      actions.append(revoke);
+      row.append(actions);
+    }
+    host.append(row);
+  }
+}
 function renderMembers(): void {
+  renderInviteControls();
+  renderInvites();
   const list = $('member-list');
   if (!list) return;
   list.replaceChildren();
@@ -1089,7 +1154,12 @@ function renderMembers(): void {
     const name = element('button', member.name, 'quiet-button member-name');
     name.type = 'button';
     name.addEventListener('click', () => openProfile(subject));
-    row.append(avatar, name, element('small', memberLine(member)));
+    const tags = element('span', '', 'member-tags');
+    tags.append(memberTag(MEMBER_STATUS[member.status ?? 'active'], member.status && member.status !== 'active' ? 'pending' : undefined));
+    if (member.admin) tags.append(memberTag('管理员', 'admin'));
+    const heading = element('div', '');
+    heading.append(name, tags);
+    row.append(avatar, heading, element('small', memberLine(member)));
     if (membersNameable) {
       const form = element('form', '', 'member-rename');
       const input = document.createElement('input');
@@ -1102,6 +1172,15 @@ function renderMembers(): void {
       form.append(input, save);
       form.addEventListener('submit', event => { event.preventDefault(); void renameMember(member, input.value.trim()); });
       row.append(form);
+      const actions = element('div', '', 'member-actions');
+      if (member.configured) actions.append(element('small', '在配置的登录名单里：角色和状态按配置来，不能在这里改。'));
+      else if ((member.status ?? 'active') === 'active') {
+        const toggle = element('button', member.admin ? '取消管理员' : '设为管理员', 'quiet-button') as HTMLButtonElement;
+        toggle.type = 'button';
+        toggle.addEventListener('click', () => { void setMemberAdmin(member, !member.admin); });
+        actions.append(toggle);
+      }
+      if (actions.childElementCount) row.append(actions);
     }
     list.append(row);
   }
@@ -1115,6 +1194,43 @@ async function renameMember(member: MemberView, displayName: string): Promise<vo
     if (note) note.textContent = displayName ? `已把 ${member.email ?? member.principalId} 的名字改成「${displayName}」。` : `已去掉 ${member.email ?? member.principalId} 的显示名。`;
   } catch (error) { if (note) note.textContent = errorMessage(error); }
 }
+async function setMemberAdmin(member: MemberView, admin: boolean): Promise<void> {
+  const note = $('member-note');
+  try {
+    const next = await api<MemberView>(`/members/${encodeURIComponent(member.principalId)}/admin`, { admin }, 'PUT');
+    memberViews = memberViews.map(item => item.principalId === next.principalId ? next : item);
+    renderMembers();
+    if (note) note.textContent = admin ? `${member.name} 现在是管理员了。` : `${member.name} 不再是管理员。`;
+  } catch (error) { if (note) note.textContent = errorMessage(error); }
+}
+async function inviteMember(email: string, displayName: string): Promise<boolean> {
+  const note = $('member-note');
+  try {
+    const invite = await api<InviteView>('/members/invites', { email, ...(displayName ? { displayName } : {}) });
+    inviteViews = [invite, ...inviteViews.filter(item => item.email !== invite.email)];
+    renderMembers();
+    if (note) note.textContent = `已邀请 ${invite.email}，${new Date(invite.expiresAt).toLocaleDateString()} 前有效。把这句话发给对方：「${inviteSentence()}」`;
+    return true;
+  } catch (error) { if (note) note.textContent = errorMessage(error); return false; }
+}
+async function revokeInvite(invite: InviteView): Promise<void> {
+  const note = $('member-note');
+  try {
+    await api(`/members/invites/${encodeURIComponent(invite.inviteId)}`, undefined, 'DELETE');
+    inviteViews = inviteViews.filter(item => item.inviteId !== invite.inviteId);
+    renderMembers();
+    if (note) note.textContent = `已撤回给 ${invite.email} 的邀请。`;
+  } catch (error) { if (note) note.textContent = errorMessage(error); }
+}
+$('member-invite')?.addEventListener('submit', event => {
+  event.preventDefault();
+  const email = $<HTMLInputElement>('member-invite-email'), name = $<HTMLInputElement>('member-invite-name');
+  void inviteMember(email?.value.trim() ?? '', name?.value.trim() ?? '').then(done => { if (done) ($('member-invite') as HTMLFormElement).reset(); });
+});
+$('member-invite-copy')?.addEventListener('click', () => {
+  const copy = $('member-invite-copy');
+  void navigator.clipboard?.writeText(inviteSentence()).then(() => { if (copy) copy.textContent = '已复制'; }).catch(() => { if (copy) copy.textContent = '复制不了，请手动选中'; });
+});
 document.querySelector<HTMLAnchorElement>('nav.settings-index a[href="#settings-members"]')?.addEventListener('click', () => { void loadMembers(); });
 void loadMembers();
 // The Settings page's own index: jump within the open pane without changing the URL.

@@ -11,7 +11,7 @@ import { decodePdfMaterial, MAX_PDF_OUTPUT_BYTES, pdfSha256 } from './pdf-materi
 import { BackgroundHealthMonitor, HealthProbes, HealthProbeTimeout } from './health-probes.js';
 import { readinessToolsEnvMs } from './readiness-tools-config.js';
 import type { Ownership } from '../security/principal.js';
-import Fastify, { type FastifyRequest } from 'fastify';
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import secureJsonParse from 'secure-json-parse';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { SAVED_SITE_HEADERS, SITE_LINK_SECONDS, siteTicket, siteTicketValid } from '../saved-site.js';
@@ -90,7 +90,7 @@ import { releaseHeldBotTasks } from '../release-owned-bot.js';
 import type { HostWait, MachineView } from '../docker-sandbox.js';
 import { runMetrics } from './run-metrics.js';
 import { previewServerFactory, type PreviewProxy } from '../preview-proxy.js';
-import { InMemoryTenantMemberStore, TenantMembers, canNameMembers, displayNameSchema } from '../tenant-members.js';
+import { InMemoryTenantMemberStore, MemberProblem, TenantMembers, canNameMembers, displayNameSchema, isTenantAdmin } from '../tenant-members.js';
 import { privacyPage, type PrivacyPageOptions } from '../privacy-page.js';
 
 declare module 'fastify' { interface FastifyInstance { aeeisBoard?: ChannelBoardService; aeeisBoardScan?: () => Promise<boolean>; aeeisBoardRecover?: (scope: Ownership) => Promise<void>; aeeisRunNotice?: (run: AgentRun) => Promise<boolean>; aeeisSeedThreadIndex?: () => Promise<number>; aeeisRoutines?: RoutineService; aeeisBots?: BotTeam; aeeisPushMessages?: (scope: Ownership) => Promise<PushMessage[]> } interface FastifyRequest { aeeisPrincipal: Principal | null; aeeisDeviceId?: string; aeeisRawBody?: string; aeeisRequestId: string; aeeisDbTenant?: string; aeeisStartedAt?: bigint } }
@@ -194,7 +194,9 @@ export function buildApp(options: Options) {
   const conversationService = () => { if (!conversations) throw new Conflict('Conversation routing is not configured'); return conversations; };
   // A person's display name in this tenant, for lines that name someone other than the reader.
   // The tenant's member list knows the names an administrator gave and the Google names; the directory comes after.
-  const tenantMembers = options.tenantMembers ?? new TenantMembers(new InMemoryTenantMemberStore(), options.googleSignIn?.listedUsers() ?? [], options.principalDirectory);
+  const tenantMembers = options.tenantMembers ?? new TenantMembers(new InMemoryTenantMemberStore(), options.googleSignIn?.listedUsers() ?? [], options.principalDirectory, { domain: options.googleSignIn?.domainPolicy() });
+  // Members and invites admit people too (stage 4a); the allow-list still wins.
+  options.googleSignIn?.connectMembers(tenantMembers);
   const personName = (principalId: string, tenantId: string): Promise<string | undefined> => tenantMembers.label(principalId, tenantId);
   const dialogues = conversations && options.conversationStore && options.domain && options.sessionEvents
     ? new BotDialogueService(options.botDialogues ?? new InMemoryBotDialogueStore(), conversations, options.conversationStore, options.domain, options.sessionEvents, options.ownedBots, personName) : undefined;
@@ -317,7 +319,7 @@ export function buildApp(options: Options) {
   const resolvePrincipal: (authorization: string | undefined, cookie: string | undefined) => Principal | undefined | Promise<Principal | undefined> = googleSignIn
     ? (authorization, cookie) => authorization !== undefined
       ? (options.principalTokens !== undefined ? tokenResolver(authorization) : undefined)
-      : googleSignIn.session(cookie)?.principal
+      : googleSignIn.session(cookie).then(session => session?.principal)
     : authorization => tokenResolver(authorization);
   const trustedHosts = new Set((options.trustedHosts ?? []).map(host => host.trim().toLowerCase()).filter(Boolean));
   const publicHosts = new Set((options.publicHosts ?? []).map(host => host.trim().toLowerCase()).filter(Boolean));
@@ -707,7 +709,7 @@ export function buildApp(options: Options) {
   // Sign-in state for the page. Public: it says only whether sign-in is on and who this browser is signed in as.
   app.get('/auth/session', async request => {
     if (!googleSignIn) return { mode: 'token' };
-    const session = googleSignIn.session(request.headers.cookie);
+    const session = await googleSignIn.session(request.headers.cookie);
     return session ? { mode: 'google', signedIn: true, email: session.email } : { mode: 'google', signedIn: false };
   });
   if (googleSignIn) {
@@ -719,7 +721,7 @@ export function buildApp(options: Options) {
       const result = await googleSignIn.callback(request.query as Record<string, unknown>, request.headers.cookie);
       reply.header('set-cookie', result.cookies);
       // The member list remembers the address and Google name. A failure here never blocks the sign-in.
-      if (result.ok) await withSystemScope(() => tenantMembers.signedIn(result.signedIn.principal, { email: result.signedIn.email, googleName: result.signedIn.name, via: result.signedIn.via }))
+      if (result.ok) await withSystemScope(() => tenantMembers.signedIn(result.signedIn.principal, { email: result.signedIn.email, googleName: result.signedIn.name, via: result.signedIn.via, sub: result.signedIn.sub }))
         .catch(error => console.warn('Could not record the sign-in in the member list', error instanceof Error ? error.name : 'Error'));
       // Not a redirect: the request that follows a redirect out of Google still counts as cross-site and would be
       // refused. A page of our own moves on, so the next request comes from this site.
@@ -1190,10 +1192,44 @@ export function buildApp(options: Options) {
       return { ...member, displayName: bot.name };
     }));
   });
-  // Stage 3a: the people of the viewer's tenant. Adding someone is still configuration; this only names them.
+  // The people of the viewer's tenant (stage 3a), and since stage 4a the invites: an administrator invites an address,
+  // and the Google account that proves it owns that address joins. Invites need Google sign-in to prove the address.
+  const memberProblem = (reply: FastifyReply, error: unknown) => {
+    if (error instanceof MemberProblem) return reply.code(error.status).send({ error: error.message });
+    if (error instanceof z.ZodError) return reply.code(400).send({ error: '邮箱或名字不对，请检查后再试。' });
+    throw error;
+  };
   app.get('/api/members', async request => {
     const principal = principalOf(request);
-    return { canName: canNameMembers(principal), signIn: googleSignIn ? 'google' : 'token', members: await tenantMembers.list(principal) };
+    const admin = isTenantAdmin(principal);
+    return {
+      canName: canNameMembers(principal), canInvite: admin && googleSignIn !== undefined, signIn: googleSignIn ? 'google' : 'token',
+      ...(admin && googleSignIn ? { address: googleSignIn.publicAddress() } : {}),
+      members: await tenantMembers.list(principal), invites: await tenantMembers.invites(principal),
+    };
+  });
+  app.post('/api/members/invites', async (request, reply) => {
+    const principal = principalOf(request);
+    if (!isTenantAdmin(principal)) return reply.code(403).send({ error: '只有管理员能邀请' });
+    if (!googleSignIn) return reply.code(409).send({ error: '只有开了 Google 登录才能邀请：对方要用 Google 证明这个邮箱是自己的。' });
+    try {
+      const body = z.object({ email: z.string().max(400), displayName: z.string().max(200).optional() }).strict().parse(request.body);
+      return reply.code(201).send(await tenantMembers.invite(principal, body));
+    } catch (error) { return memberProblem(reply, error); }
+  });
+  app.delete<{ Params: { inviteId: string } }>('/api/members/invites/:inviteId', async (request, reply) => {
+    const principal = principalOf(request);
+    if (!isTenantAdmin(principal)) return reply.code(403).send({ error: '只有管理员能撤回邀请' });
+    if (!await tenantMembers.revokeInvite(principal, request.params.inviteId)) return reply.code(404).send({ error: '没有这条邀请，或者它已经用过、撤回了' });
+    return reply.code(204).send();
+  });
+  app.put<{ Params: { principalId: string } }>('/api/members/:principalId/admin', async (request, reply) => {
+    const principal = principalOf(request);
+    if (!isTenantAdmin(principal)) return reply.code(403).send({ error: '只有管理员能设管理员' });
+    try {
+      const body = z.object({ admin: z.boolean() }).strict().parse(request.body);
+      return await tenantMembers.setAdmin(principal, request.params.principalId, body.admin);
+    } catch (error) { return memberProblem(reply, error); }
   });
   app.put<{ Params: { principalId: string } }>('/api/members/:principalId', async (request, reply) => {
     const principal = principalOf(request);

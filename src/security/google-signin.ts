@@ -2,13 +2,15 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 import { z } from 'zod';
 import { JwksKeySet, isLoopback } from './jwks.js';
 import { audienceContains } from './oidc.js';
-import { principalSchema, type Principal } from './principal.js';
+import { configuredRolesSchema, principalSchema, type Principal } from './principal.js';
+import type { AccountRow } from '../member-index.js';
+import type { SignInMembers } from '../tenant-members.js';
 
 /** Who may sign in, and as whom. Emails are matched lower-cased; a listed email keeps its identity across sign-ins.
  * `sub` pins the entry to one Google account. It is required for an address Google is not authoritative for (not
  * Gmail, not a Workspace account of its own domain): such an address may have changed hands since that Google
  * account verified it. */
-const userSchema = z.object({ id: principalSchema.shape.id, tenantId: principalSchema.shape.tenantId, roles: principalSchema.shape.roles, sub: z.string().trim().min(1).max(500).optional() }).strict();
+const userSchema = z.object({ id: principalSchema.shape.id, tenantId: principalSchema.shape.tenantId, roles: configuredRolesSchema, sub: z.string().trim().min(1).max(500).optional() }).strict();
 export const googleUsersSchema = z.record(z.string().trim().toLowerCase().email().max(320), userSchema);
 const roleSchema = z.enum(['owner', 'agent', 'operator']);
 
@@ -53,8 +55,8 @@ const SIGNIN_COOKIE = '__Host-aeeis_signin';
 const SIGNIN_TTL_SECONDS = 600;
 
 export interface SignInSession { email: string; principal: Principal }
-/** Who just signed in, for the tenant's member list. `via` says whether the allow-list or the domain admitted them. */
-export interface SignedIn { principal: Principal; email: string; name?: string; via: 'listed' | 'domain' }
+/** Who just signed in, for the tenant's member list. `via` says whether the allow-list, the domain or an invite admitted them. */
+export interface SignedIn { principal: Principal; email: string; sub: string; name?: string; via: 'listed' | 'domain' | 'invite' }
 export type CallbackResult =
   | { ok: true; location: string; cookies: string[]; signedIn: SignedIn }
   | { ok: false; status: number; message: string; cookies: string[] };
@@ -64,14 +66,19 @@ const signInPayloadSchema = z.object({ v: z.literal(1), state: z.string(), nonce
 
 /**
  * Google sign-in for the web page, done on the server: the browser never holds a Google token. After Google
- * confirms a verified address on the allow-list, the server sets a signed, HttpOnly session cookie. Every request
- * re-checks the session's address against the current allow-list, so removing someone takes effect at once.
+ * confirms a verified address that may sign in, the server sets a signed, HttpOnly session cookie. Every request
+ * re-checks the session against the current allow-list and the member index, so removing someone takes effect at
+ * once (or within the member cache's few seconds).
+ *
+ * Who may sign in, in order: the allow-list (`AEEIS_GOOGLE_USERS`) always wins; then a member, by Google account;
+ * then, at sign-in only, a live invite for an address Google vouches for; then the allowed Workspace domain.
  */
 export class GoogleSignIn {
   private readonly config: z.infer<typeof configSchema>;
   private readonly keySet: JwksKeySet;
   private readonly sessionKey: Buffer;
   private readonly signInKey: Buffer;
+  private members: SignInMembers | undefined;
 
   constructor(config: GoogleSignInConfig) {
     this.config = configSchema.parse(config);
@@ -79,6 +86,12 @@ export class GoogleSignIn {
     this.sessionKey = createHmac('sha256', this.config.sessionSecret).update('aeeis-session/1').digest();
     this.signInKey = createHmac('sha256', this.config.sessionSecret).update('aeeis-signin/1').digest();
   }
+
+  /** Members and invites (stage 4a). Without them only the allow-list and the domain admit anyone. */
+  connectMembers(members: SignInMembers): void { this.members = members; }
+
+  /** This deployment's own address, from the callback Google returns to: what an invited person opens. */
+  publicAddress(): string { return new URL(this.config.redirectUri).origin; }
 
   /** Where to send the browser to sign in, and the short-lived cookie that ties Google's answer to this browser. */
   start(returnTo: string | undefined): { location: string; cookie: string } {
@@ -117,33 +130,36 @@ export class GoogleSignIn {
     const claims = await this.keySet.verify(idToken);
     const identity = claims ? this.verifiedIdentity(claims, pending.nonce) : undefined;
     if (!identity) return { ok: false, status: 401, message: 'Google 登录结果无法验证，请重新登录。', cookies: clear };
-    const principal = this.principalFor(identity);
-    if (!principal) {
+    let admitted: { principal: Principal; via: SignedIn['via'] } | undefined;
+    try { admitted = await this.admit(identity, true); }
+    catch { return { ok: false, status: 503, message: '暂时无法确认你的成员身份，请稍后再试。', cookies: clear }; }
+    if (!admitted) {
       const listed = this.config.users[identity.email];
       const message = listed && !listed.sub && !googleAuthoritative(identity)
         ? `${identity.email} 不是 Gmail 或这个域自己的 Google Workspace 账号，Google 不能保证它现在仍属于你。请让管理员在名单里为这个地址写上 "sub": "${identity.sub}"，确认是这个 Google 账号。`
-        : `${identity.email} 没有权限使用这个 AEEIS。请让管理员把这个地址加进名单。`;
+        : `${identity.email} 没有权限使用这个 AEEIS。请让管理员在「设置 → 成员」里邀请这个地址。`;
       return { ok: false, status: 403, message, cookies: clear };
     }
+    const { principal, via } = admitted;
     const issuedAt = now();
     const session = seal({ v: 1 as const, sub: identity.sub, email: identity.email, ...(identity.hd ? { hd: identity.hd } : {}), iat: issuedAt, exp: issuedAt + this.config.sessionTtlSeconds }, this.sessionKey);
-    const signedIn: SignedIn = { principal, email: identity.email, ...(identity.name ? { name: identity.name } : {}), via: this.config.users[identity.email] ? 'listed' : 'domain' };
+    const signedIn: SignedIn = { principal, email: identity.email, sub: identity.sub, ...(identity.name ? { name: identity.name } : {}), via };
     return { ok: true, location: pending.returnTo, cookies: [...clear, cookie(SESSION_COOKIE, session, this.config.sessionTtlSeconds)], signedIn };
   }
 
   /** The signed-in person for this request's cookies, if the session is valid and still allowed. */
-  session(cookieHeader: string | undefined): SignInSession | undefined {
+  async session(cookieHeader: string | undefined): Promise<SignInSession | undefined> {
     const payload = open(readCookie(cookieHeader, SESSION_COOKIE), this.sessionKey, sessionPayloadSchema);
     if (!payload || payload.exp < now()) return undefined;
-    const principal = this.principalFor(payload);
-    return principal ? { email: payload.email, principal } : undefined;
+    const admitted = await this.admit(payload, false);
+    return admitted ? { email: payload.email, principal: admitted.principal } : undefined;
   }
 
   signOutCookie(): string { return cookie(SESSION_COOKIE, '', 0); }
 
-  /** The allow-list as addresses and the people they sign in as. Never the pinned Google account. */
-  listedUsers(): Array<{ email: string; principalId: string; tenantId: string }> {
-    return Object.entries(this.config.users).map(([email, user]) => ({ email, principalId: user.id, tenantId: user.tenantId }));
+  /** The allow-list as addresses, the people they sign in as and their configured roles. Never the pinned Google account. */
+  listedUsers(): Array<{ email: string; principalId: string; tenantId: string; roles: string[] }> {
+    return Object.entries(this.config.users).map(([email, user]) => ({ email, principalId: user.id, tenantId: user.tenantId, roles: [...user.roles] }));
   }
 
   private verifiedIdentity(claims: Record<string, unknown>, nonce: string): { sub: string; email: string; hd?: string; name?: string } | undefined {
@@ -161,20 +177,51 @@ export class GoogleSignIn {
     return { sub: claims.sub, email, ...(typeof claims.hd === 'string' ? { hd: claims.hd.toLowerCase() } : {}), ...(name ? { name } : {}) };
   }
 
-  private principalFor(identity: { sub: string; email: string; hd?: string | undefined }): Principal | undefined {
+  /** `fresh` is a sign-in that just came back from Google: only then may an invite be used. */
+  private async admit(identity: { sub: string; email: string; hd?: string | undefined; name?: string | undefined }, fresh: boolean): Promise<{ principal: Principal; via: SignedIn['via'] } | undefined> {
     const listed = this.config.users[identity.email];
     if (listed) {
       // A pinned entry admits only that Google account; an unpinned one only an address Google vouches for today.
       if (listed.sub ? listed.sub !== identity.sub : !googleAuthoritative(identity)) return undefined;
-      return principalSchema.parse({ id: listed.id, tenantId: listed.tenantId, roles: [...listed.roles] });
+      return { principal: principalSchema.parse({ id: listed.id, tenantId: listed.tenantId, roles: [...listed.roles] }), via: 'listed' };
     }
-    if (identity.hd && this.config.allowedDomains.includes(identity.hd) && identity.email.endsWith(`@${identity.hd}`)) {
-      const id = `google:${identity.sub}`;
-      return principalSchema.safeParse({ id, tenantId: this.config.domainTenantId, roles: this.config.domainRoles }).success
-        ? principalSchema.parse({ id, tenantId: this.config.domainTenantId, roles: [...new Set(this.config.domainRoles)] })
-        : undefined;
+    // An account the list admitted before, whose address is no longer on the list. The row is stale: an invite or the
+    // domain may take it over, and keeps the same person (and so their data) when it lands in the same tenant.
+    let formerlyListed: AccountRow | undefined;
+    if (this.members) {
+      // A member's own record decides, whatever else would admit the account: one Google account, one tenant.
+      const account = await this.members.account(identity.sub);
+      if (account?.via === 'listed') formerlyListed = account;
+      else if (account) return this.fromAccount(account, identity);
+      if (fresh && googleAuthoritative(identity)) {
+        const joined = await this.members.acceptInvite(identity);
+        if (joined) return this.fromAccount(joined, identity);
+      }
+    }
+    if (this.domainAllows(identity)) {
+      const id = formerlyListed && formerlyListed.tenantId === this.config.domainTenantId ? formerlyListed.principalId : `google:${identity.sub}`;
+      const principal = principalSchema.safeParse({ id, tenantId: this.config.domainTenantId, roles: [...new Set(this.config.domainRoles)] });
+      return principal.success ? { principal: principal.data, via: 'domain' } : undefined;
     }
     return undefined;
+  }
+
+  private fromAccount(account: AccountRow, identity: { sub: string; email: string; hd?: string | undefined }): { principal: Principal; via: SignedIn['via'] } | undefined {
+    if (account.status !== 'active') return undefined;
+    // A domain member stays in while the domain is allowed and its tenant is unchanged.
+    if (account.via === 'domain' && (!this.domainAllows(identity) || account.tenantId !== this.config.domainTenantId)) return undefined;
+    const base = account.via === 'domain' ? this.config.domainRoles : ['owner' as const];
+    const principal = principalSchema.safeParse({ id: account.principalId, tenantId: account.tenantId, roles: [...new Set([...base, ...account.roles])] });
+    return principal.success ? { principal: principal.data, via: account.via } : undefined;
+  }
+
+  /** Who the allowed Workspace domains belong to, for refusing invites from other tenants. */
+  domainPolicy(): { domains: string[]; tenantId: string } | undefined {
+    return this.config.allowedDomains.length && this.config.domainTenantId ? { domains: [...this.config.allowedDomains], tenantId: this.config.domainTenantId } : undefined;
+  }
+
+  private domainAllows(identity: { email: string; hd?: string | undefined }): boolean {
+    return identity.hd !== undefined && this.config.allowedDomains.includes(identity.hd) && identity.email.endsWith(`@${identity.hd}`);
   }
 }
 
