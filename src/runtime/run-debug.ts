@@ -12,8 +12,13 @@ const safeCounter = /^(?:inputTokens|outputTokens|tokens|unreportedTokenCalls|ma
 const isSensitive = (key: string): boolean => sensitiveKey.test(key) && !safeCounter.test(key);
 /** A tool receipt's `authorization` is AEEIS's own admission record (tool, version, task, decision), not a credential.
  * Treating it as one masked `web-search`, the version `1` and every lone `1` in the answer (12月[REDACTED]日). */
-const isAdmissionRecord = (key: string, value: unknown): boolean => key === 'authorization' && Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-  && typeof (value as Record<string, unknown>).toolId === 'string' && typeof (value as Record<string, unknown>).decision === 'string';
+/** The admission decisions AEEIS writes on tool events and receipts. */
+const ADMISSION_DECISIONS = new Set(['authorized', 'isolated', 'pending']);
+const isAdmissionRecord = (key: string, value: unknown): boolean => key === 'authorization' && (
+  // Tool events record just the decision word (`authorization: 'authorized'`); a real Authorization header never is one.
+  (typeof value === 'string' && ADMISSION_DECISIONS.has(value))
+  || (Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+    && typeof (value as Record<string, unknown>).toolId === 'string' && typeof (value as Record<string, unknown>).decision === 'string'));
 const sensitiveField = (key: string, value: unknown): boolean => isSensitive(key) && !isAdmissionRecord(key, value);
 /** One or two characters cannot be a credential; scrubbing them everywhere would mask every lone digit in a Run. */
 const MIN_SCRUBBED_SECRET = 3;

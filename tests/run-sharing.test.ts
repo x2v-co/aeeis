@@ -271,6 +271,22 @@ describe('share storage and redaction helpers', () => {
     expect(redactRunData({ authorization: 'Bearer abc.def', note: 'x' }).authorization).toBeUndefined();
     expect(JSON.stringify(redactRunData({ headers: { authorization: { scheme: 'Bearer', value: 'opaque-header-secret' } }, note: 'opaque-header-secret' }))).not.toContain('opaque-header-secret');
   });
+  it('keeps the admission decision that tool events record as a plain word', () => {
+    // After #272 the receipts on run_016b04cf still read `"decision":"[REDACTED]"`: each tool.completed event records
+    // `authorization: 'authorized'`, and that string was still collected as a secret.
+    const run = {
+      events: [{ type: 'tool.completed', data: { toolId: 'web-search', authorization: 'authorized' } }, { type: 'tool.result_discarded', data: { authorization: 'pending' } }],
+      toolReceipts: [{ operation: 'search', authorization: { toolId: 'web-search', toolVersion: '1', taskId: 'search', decision: 'authorized', reason: 'admitted' } }],
+      note: 'The call was authorized.',
+    };
+    const shared = redactRunData(run, { credentialSource: run, capFields: false });
+    expect(JSON.stringify(shared)).not.toContain('[REDACTED]');
+    expect(shared.events[0]!.data).toEqual({ toolId: 'web-search', authorization: 'authorized' });
+    expect(shared.toolReceipts[0]!.authorization).toMatchObject({ decision: 'authorized' });
+    // Any other authorization string is still a credential.
+    const leaky = { events: [{ data: { authorization: 'opaque-auth-value' } }], note: 'copied opaque-auth-value' };
+    expect(JSON.stringify(redactRunData(leaky, { credentialSource: leaky }))).not.toContain('opaque-auth-value');
+  });
   it('never scrubs one- or two-character values across a Run, but still removes the field', () => {
     const result = redactRunData({ apiKey: '1', token: 'ab', note: '12月1日 最低-1℃，ab 测试' }, { capFields: false });
     expect(result).toEqual({ note: '12月1日 最低-1℃，ab 测试' });
