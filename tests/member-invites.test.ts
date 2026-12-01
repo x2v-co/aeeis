@@ -90,6 +90,7 @@ describe('Invites and Google sign-in (stage 4a)', () => {
     const mailer: Mailer = { send: async message => { if (fail) throw new Error('535 bad credentials'); sent.push(message); } };
     const { session, call } = await setup({}, { mailer });
     const owner = await session(OWNER);
+    expect((await call(owner, 'GET', '/members')).json()).toMatchObject({ canInvite: true, inviteMail: true });
     await call(owner, 'PUT', '/members/owner', { displayName: '艾丽丝' });
 
     const invited = await call(owner, 'POST', '/members/invites', { email: 'dana@gmail.com' });
@@ -109,6 +110,7 @@ describe('Invites and Google sign-in (stage 4a)', () => {
   it('sends no mail and says nothing about it when no mailer is set', async () => {
     const { session, call } = await setup();
     const owner = await session(OWNER);
+    expect((await call(owner, 'GET', '/members')).json()).toMatchObject({ canInvite: true, inviteMail: false });
     const invited = await call(owner, 'POST', '/members/invites', { email: 'dana@gmail.com' });
     expect(invited.statusCode).toBe(201);
     expect(invited.json().mail).toBeUndefined();

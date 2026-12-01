@@ -1070,6 +1070,8 @@ let membersNameable = false;
 let membersInvitable = false;
 let membersSignIn: 'google' | 'token' = 'token';
 let membersAddress = '';
+/** Whether an invite also sends a mail (SMTP is set up on the server). */
+let membersInviteMail = false;
 function memberLine(member: MemberView): string {
   const seen = member.lastSignInAt ? `最近登录 ${new Date(member.lastSignInAt).toLocaleString()}` : member.isSelf ? '' : '还没有登录过';
   return [member.email, member.isSelf ? '你' : MEMBER_SOURCE[member.source], seen].filter(Boolean).join(' · ');
@@ -1080,13 +1082,14 @@ async function loadMembers(): Promise<void> {
   const list = $('member-list');
   if (!list) return;
   try {
-    const result = await api<{ canName: boolean; canInvite?: boolean; signIn?: 'google' | 'token'; address?: string; members: MemberView[]; invites?: InviteView[] }>('/members');
+    const result = await api<{ canName: boolean; canInvite?: boolean; inviteMail?: boolean; signIn?: 'google' | 'token'; address?: string; members: MemberView[]; invites?: InviteView[] }>('/members');
     memberViews = result.members ?? [];
     inviteViews = result.invites ?? [];
     membersNameable = result.canName === true;
     membersInvitable = result.canInvite === true;
     membersSignIn = result.signIn === 'google' ? 'google' : 'token';
     membersAddress = result.address ?? '';
+    membersInviteMail = result.inviteMail === true;
   } catch (error) { list.replaceChildren(element('p', `读不到成员：${errorMessage(error)}`, 'muted')); return; }
   renderMembers();
 }
@@ -1098,7 +1101,10 @@ function memberTag(text: string, tone?: 'pending' | 'admin'): HTMLElement {
 function renderInviteControls(): void {
   const form = $('member-invite'), line = $('member-invite-line'), rule = $('member-invite-rule'), hint = $('member-invite-hint');
   if (form) form.hidden = !membersInvitable;
-  if (rule) rule.hidden = !membersInvitable;
+  if (rule) {
+    rule.hidden = !membersInvitable;
+    rule.textContent = `${membersInviteMail ? '对方会收到一封邀请邮件。' : 'AEEIS 不发邮件，请把下面这句话发给对方。'}邀请 14 天内有效：对方用这个邮箱的 Google 账号登录就加入，以后靠这个 Google 账号登录。只接受 Gmail，或这个域名自己的 Google Workspace 账号。`;
+  }
   if (line) line.hidden = !membersInvitable || !membersAddress;
   const text = $('member-invite-text');
   if (text) text.textContent = `「${inviteSentence()}」`;
