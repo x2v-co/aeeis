@@ -1206,6 +1206,8 @@ export function buildApp(options: Options) {
     const admin = isTenantAdmin(principal);
     return {
       canName: canNameMembers(principal), canInvite: admin && googleSignIn !== undefined, signIn: googleSignIn ? 'google' : 'token',
+      // Whether an invite also sends a mail, so the page says the right thing.
+      ...(admin && googleSignIn ? { inviteMail: options.mailer !== undefined } : {}),
       ...(admin && googleSignIn ? { address: googleSignIn.publicAddress() } : {}),
       members: await tenantMembers.list(principal), invites: await tenantMembers.invites(principal),
     };

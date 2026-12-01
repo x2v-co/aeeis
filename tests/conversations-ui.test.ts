@@ -5099,6 +5099,21 @@ describe('handing a sent group line to a Bot', () => {
     expect(el('error').textContent).toBe('');
   });
 
+  it.each([
+    [true, '对方会收到一封邀请邮件。'],
+    [false, 'AEEIS 不发邮件，请把下面这句话发给对方。'],
+  ])('tells an administrator whether an invite sends a mail (mail on: %s)', async (inviteMail, opening) => {
+    const view = { ...fixture(), agentId: 'aeeis' };
+    const h = harness(view as any, { owned: true, handler: url => {
+      if (url === '/api/members') return response({ canName: true, canInvite: true, inviteMail, signIn: 'google', address: 'https://aeeis.example', members: [], invites: [] });
+      return undefined;
+    } });
+    start(h.fetch);
+    await ready();
+    await vi.waitFor(() => expect(el('member-invite-rule').hidden).toBe(false));
+    expect(el('member-invite-rule').textContent).toMatch(new RegExp(`^${opening}邀请 14 天内有效`));
+  });
+
   it('names the room owner in someone else\'s group; only the reader\'s own lines are 你', async () => {
     // bob is an editor in alice's room. The room's member list never includes its owner.
     const room = { id: 'room_alice', title: 'alice 的群', description: '群聊', chat: 'group', status: 'active', memberRole: 'editor', canEdit: true, canWrite: true, createdAt: date, updatedAt: date };
