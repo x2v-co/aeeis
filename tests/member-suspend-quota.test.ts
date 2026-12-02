@@ -271,6 +271,8 @@ describe('suspending someone (§4)', () => {
     const room = (await f.call('bob', 'GET', `/rooms/${roomId}`)).json();
     expect(room).toMatchObject({ ownerSuspended: true });
     expect(room.ownerSuspendedNote).toContain('群主已停用');
+    // The room list says so too, so the page shows it however the group opens (a restored tab included).
+    expect((await f.call('bob', 'GET', '/rooms')).json().find((item: { id: string }) => item.id === roomId)).toMatchObject({ ownerSuspended: true });
     const refused = await say('bob', '还在吗');
     expect(refused.statusCode).toBe(409);
     expect(refused.body).toContain('群主已停用');
@@ -283,6 +285,7 @@ describe('suspending someone (§4)', () => {
     await f.suspend('alice', 'active');
     expect((await f.call('bob', 'GET', '/open-bots')).json().items).toHaveLength(1);
     expect((await f.call('bob', 'GET', `/rooms/${roomId}`)).json().ownerSuspended).toBeUndefined();
+    expect((await f.call('bob', 'GET', '/rooms')).json().find((item: { id: string }) => item.id === roomId).ownerSuspended).toBeUndefined();
     expect((await say('bob', '回来了')).statusCode).toBe(200);
   });
 

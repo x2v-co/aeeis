@@ -4289,6 +4289,15 @@ function syncEntrySurface(): void {
   if (archiveButton) archiveButton.hidden = room?.canArchive === false || room?.status === 'archived';
   if (send) send.disabled = room?.canWrite === false || room?.status === 'archived';
   if (groupText) groupText.disabled = room?.canWrite === false || room?.status === 'archived';
+  // Stage 4b: a group whose owner is suspended is read-only for everyone; no composer, and the empty hint says why.
+  const ownerGone = room?.ownerSuspended === true && view === 'group';
+  const groupComposer = $('group-composer');
+  if (groupComposer && (ownerGone || groupComposer.dataset.ownerSuspended)) {
+    groupComposer.hidden = ownerGone;
+    if (ownerGone) groupComposer.dataset.ownerSuspended = '1'; else delete groupComposer.dataset.ownerSuspended;
+  }
+  const groupEmpty = $('group-thread-empty');
+  if (groupEmpty) groupEmpty.textContent = ownerGone ? '还没有消息。群主已停用，这个群现在只能阅读。' : '还没有消息。写下共同要完成的事，并用 @ 点名下一步交给谁。';
   if (room?.ownerSuspended) {
     if (send) send.disabled = true;
     if (groupText) groupText.disabled = true;
@@ -4989,16 +4998,6 @@ async function openGroup(id: string): Promise<void> {
   }
   if (openGroupId !== id) { groupMembers = []; resetChannelLog(); handoffViews.clear(); hideChannelSurfaces(); clearChannelUpgrades(); trackUi('ui.channel.open', id); }
   openGroupId = id;
-  // Stage 4b: whether the owner is suspended is read fresh each time a group opens.
-  if (room) {
-    const known = room;
-    void api<RoomSummary>(`/rooms/${encodeURIComponent(id)}`).then(fresh => {
-      if (Boolean(fresh.ownerSuspended) === Boolean(known.ownerSuspended)) return;
-      known.ownerSuspended = fresh.ownerSuspended === true;
-      if (fresh.ownerSuspendedNote) known.ownerSuspendedNote = fresh.ownerSuspendedNote; else delete known.ownerSuspendedNote;
-      if (openGroupId === id) renderGroups(roomSummaries);
-    }).catch(() => undefined);
-  }
   groupDraftOpen = false;
   showRoster(false);
   localStorage.setItem('aeeis.group', id);

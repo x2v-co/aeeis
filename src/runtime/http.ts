@@ -1182,7 +1182,15 @@ export function buildApp(options: Options) {
     if (!principal.roles.includes('owner') && body.roomId === undefined) return reply.code(403).send({ error: 'Room editor role required for shared Goal creation' });
     return options.domain.createGoal({ title: body.title, ...(body.description === undefined ? {} : { description: body.description }), ...(body.roomId === undefined ? {} : { roomId: body.roomId }) }, undefined, principal.id, principal.tenantId);
   });
-  app.get<{ Querystring: { limit?: string } }>('/api/rooms', async request => { const principal = principalOf(request); const limit = collectionLimit(request.query); return options.domain ? options.domain.listRoomsForPrincipal(principal.id, principal.tenantId, limit) : []; });
+  app.get<{ Querystring: { limit?: string } }>('/api/rooms', async request => {
+    const principal = principalOf(request); const limit = collectionLimit(request.query);
+    if (!options.domain) return [];
+    const rooms = await options.domain.listRoomsForPrincipal(principal.id, principal.tenantId, limit);
+    // Stage 4b: each room says whether its owner is suspended, so the page shows 「群主已停用」 however the room opens.
+    const suspended = new Map<string, boolean>();
+    for (const owner of new Set(rooms.map(room => room.owner ?? 'owner'))) suspended.set(owner, !await memberActive({ owner, tenantId: principal.tenantId }));
+    return rooms.map(room => suspended.get(room.owner ?? 'owner') ? { ...room, ownerSuspended: true, ownerSuspendedNote: ROOM_OWNER_SUSPENDED } : room);
+  });
   app.post('/api/rooms', async request => {
     if (!options.domain) throw new Error('Goal service is not configured');
     const body = z.object({ title: z.string().trim().min(1).max(500), description: z.string().max(8000).optional(), chat: z.enum(['direct', 'group', 'unclassified']).optional(), category: z.enum(['product', 'topic', 'general']).optional(), topicRef: z.string().trim().max(500).optional() }).strict().parse(request.body);
