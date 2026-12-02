@@ -40,6 +40,7 @@ import { projectSourceSyncReceiptSchema, synchronizeProjectSources, validateProj
 import { claimDigest, type BrainAudit, type BrainClaim, type BrainPersistence, type GovernedBrain, type BrainSemanticSearcher } from '../brain.js';
 import type { AeeisService } from '../application/aeeis-service.js';
 import { parseActivationChange, type ActiveEvolution, type EvolutionSnapshotProvider } from '../evolution-activation.js';
+import { DailyQuotaExceeded, MemberSuspended, SUSPENDED_NOTE, type PersonQuotaPort } from '../person-quota.js';
 import { globalBudgetReconciliationSchema, normalizeUsd, type GlobalBudgetLedger, type GlobalBudgetReservation, type GlobalBudgetSelector, type GlobalBudgetSelection, type GlobalBudgetUsage } from '../global-budget.js';
 import { escapeMaterialRef, materialContentHash, materialQueryTerms, materialExcerpt, materialFormat, materialForModel, presentedMaterials, readMaterialPage, isSmallTabularSource } from './materials.js';
 import { CsvQueryInputError, queryCsvSource } from './csv-query.js';
@@ -1168,6 +1169,8 @@ export class AgentEngine {
   private domain: AeeisService | undefined;
   private evolution: EvolutionSnapshotProvider | undefined;
   private globalBudget: { ledger: GlobalBudgetLedger; select: GlobalBudgetSelector } | undefined;
+  /** Each person's daily allowance and status (stage 4b), checked as well as the global budget. */
+  personQuota: PersonQuotaPort | undefined;
   private resourceRegistry: ResourceRegistry | undefined;
   private actionPolicies: ActionPolicyStore | undefined;
   private workGrants: WorkGrantStore | undefined;
@@ -1192,11 +1195,11 @@ export class AgentEngine {
     callMaxMs: z.coerce.number().int().min(10_000).parse(process.env.AEEIS_MODEL_CALL_MAX_MS ?? 420_000),
     minCallMs: z.coerce.number().int().min(1_000).parse(process.env.AEEIS_MODEL_CALL_MIN_MS ?? 60_000),
   };
-  constructor(readonly repository: RunRepository, modelOrServices: ModelAdapter | { executionLimits?: Partial<ExecutionLimits>; model?: ModelAdapter; resolver?: ModelResolver; tools?: ToolGateway; verifier?: AcceptanceVerifier; skills?: SkillGovernance; agents?: AgentGateway; knowledge?: KnowledgeProvider; projectSources?: ProjectSourceProvider; projectSourceCheckpoints?: ProjectSourceCheckpointStore; actionPolicies?: ActionPolicyStore; workGrants?: WorkGrantStore; brain?: GovernedBrain; brainPersistence?: BrainPersistence; brainSemanticSearcher?: BrainSemanticSearcher; domain?: AeeisService; evolution?: EvolutionSnapshotProvider; globalBudget?: { ledger: GlobalBudgetLedger; select: GlobalBudgetSelector }; resourceRegistry?: ResourceRegistry; maxDerivationDepth?: number }) {
+  constructor(readonly repository: RunRepository, modelOrServices: ModelAdapter | { executionLimits?: Partial<ExecutionLimits>; model?: ModelAdapter; resolver?: ModelResolver; tools?: ToolGateway; verifier?: AcceptanceVerifier; skills?: SkillGovernance; agents?: AgentGateway; knowledge?: KnowledgeProvider; projectSources?: ProjectSourceProvider; projectSourceCheckpoints?: ProjectSourceCheckpointStore; actionPolicies?: ActionPolicyStore; workGrants?: WorkGrantStore; brain?: GovernedBrain; brainPersistence?: BrainPersistence; brainSemanticSearcher?: BrainSemanticSearcher; domain?: AeeisService; evolution?: EvolutionSnapshotProvider; globalBudget?: { ledger: GlobalBudgetLedger; select: GlobalBudgetSelector }; personQuota?: PersonQuotaPort; resourceRegistry?: ResourceRegistry; maxDerivationDepth?: number }) {
     this.executionLimits = executionLimitsSchema.parse('complete' in modelOrServices ? {} : modelOrServices.executionLimits ?? {});
     this.maxDerivationDepth = validMaxDerivationDepth(('complete' in modelOrServices ? undefined : modelOrServices.maxDerivationDepth) ?? DEFAULT_MAX_DERIVATION_DEPTH);
     if ('complete' in modelOrServices) this.defaultModel = modelOrServices;
-    else { this.defaultModel = modelOrServices.model; this.verifier = modelOrServices.verifier; this.resolver = modelOrServices.resolver; this.tools = modelOrServices.tools; this.skills = modelOrServices.skills; this.agents = modelOrServices.agents; this.knowledge = modelOrServices.knowledge; this.projectSources = modelOrServices.projectSources; this.projectSourceCheckpoints = modelOrServices.projectSourceCheckpoints; this.actionPolicies = modelOrServices.actionPolicies; this.workGrants = modelOrServices.workGrants; this.brain = modelOrServices.brain; this.brainPersistence = modelOrServices.brainPersistence; this.brainSemanticSearcher = modelOrServices.brainSemanticSearcher; this.domain = modelOrServices.domain; this.evolution = modelOrServices.evolution; this.globalBudget = modelOrServices.globalBudget; this.resourceRegistry = modelOrServices.resourceRegistry; }
+    else { this.defaultModel = modelOrServices.model; this.verifier = modelOrServices.verifier; this.resolver = modelOrServices.resolver; this.tools = modelOrServices.tools; this.skills = modelOrServices.skills; this.agents = modelOrServices.agents; this.knowledge = modelOrServices.knowledge; this.projectSources = modelOrServices.projectSources; this.projectSourceCheckpoints = modelOrServices.projectSourceCheckpoints; this.actionPolicies = modelOrServices.actionPolicies; this.workGrants = modelOrServices.workGrants; this.brain = modelOrServices.brain; this.brainPersistence = modelOrServices.brainPersistence; this.brainSemanticSearcher = modelOrServices.brainSemanticSearcher; this.domain = modelOrServices.domain; this.evolution = modelOrServices.evolution; this.globalBudget = modelOrServices.globalBudget; this.personQuota = modelOrServices.personQuota; this.resourceRegistry = modelOrServices.resourceRegistry; }
     if (!this.defaultModel && !this.resolver) throw new Error('A model or model resolver is required');
   }
   get modelPin() { return this.defaultModel?.pin; }
@@ -1241,6 +1244,12 @@ export class AgentEngine {
     const resolution = this.defaultModel ? { adapter: this.defaultModel } : this.resolver ? await this.resolver.resolve({ capability: 'agent', privacy: 'internal' }) : undefined;
     const adapter = resolution?.adapter;
     if (!adapter) throw new Conflict('模型尚未就绪');
+    await this.reservePerson(scope, budgetKey);
+    let personSettled = false;
+    const settlePerson = async (usage: ModelResponse['usage'] | undefined) => {
+      if (personSettled) return; personSettled = true;
+      await this.settlePerson(scope, budgetKey, usage);
+    };
     const selection = this.globalBudget?.select(scope, now());
     if (selection && this.globalBudget) {
       const priced = adapter.pin.usageAccounting === 'tokens-only' ? undefined : modelPrices(resolution && 'decision' in resolution ? resolution.decision : undefined);
@@ -1278,9 +1287,11 @@ export class AgentEngine {
     };
     try {
       const result = await call(adapter);
+      await settlePerson(result.usage);
       await account(result.usage, 'settled');
       return result.value;
     } catch (error) {
+      await settlePerson(error instanceof ModelAccountRefused ? error.usage : undefined);
       if (error instanceof Conflict) throw error;
       if (error instanceof ModelOutcomeUnknown) {
         await account(undefined, 'unknown');
@@ -1319,6 +1330,8 @@ export class AgentEngine {
    * from a parent; the strict request schema rejects it in `input`. */
   async create(input: unknown, owner = 'owner', tenantId = 'local', commit?: (run: AgentRun) => Promise<AgentRun>, reservedRunId?: string, checkpoint?: CreateRunCheckpoint, trusted?: { lineage?: Lineage }): Promise<AgentRun> {
     const principal = validatePrincipal({ id: owner, tenantId, roles: ['owner'] });
+    // A suspended person starts nothing, from any entry (stage 4b).
+    if (this.personQuota && !await this.personQuota.active({ owner, tenantId })) throw new Conflict(new MemberSuspended().message);
     const audience = principalAudience(principal);
     const request = requestSchema.parse(input);
     if (request.acceptance) {
@@ -1565,6 +1578,8 @@ export class AgentEngine {
       return existing;
     }
     this.adapters.set(run.id, selectedModel);
+    // The member page counts Runs per person per day; a counting failure never stops the Run.
+    await this.personQuota?.countRun({ owner, tenantId }, run.id, run.createdAt).catch(error => console.error('AEEIS person usage: Run not counted', error instanceof Error ? error.message : error));
     return committed;
   }
   async recover(): Promise<void> {
@@ -1724,6 +1739,22 @@ export class AgentEngine {
     await this.repository.mutate(runId, run => {
       event(run, result.confirmed ? 'machine.interrupted' : 'machine.interrupt_unconfirmed', { action, ...(result.detail ? { detail: result.detail } : {}) });
     }, scope).catch(error => console.warn(`AEEIS: could not record machine ${action} for ${runId}: ${error instanceof Error ? error.message : error}`));
+  }
+  /**
+   * Cancels a Run because its person was suspended (stage 4b). Same as the owner's cancel, plus the reason on the
+   * Run: 「成员已停用」. A Run that already finished is left alone and undefined is returned.
+   */
+  async cancelForSuspension(runId: string, scope: Ownership): Promise<AgentRun | undefined> {
+    const before = await this.repository.get(runId, scope);
+    if (terminalRunStatuses.has(before.status)) return undefined;
+    await this.mutateCommand(runId, 'cancel', undefined, scope);
+    const after = await this.repository.mutate(runId, run => {
+      if (run.status !== 'cancelled') return;
+      run.error = SUSPENDED_NOTE;
+      event(run, 'run.member_suspended', { reason: SUSPENDED_NOTE });
+    }, scope);
+    await this.interruptMachine(runId, 'halt', scope);
+    return after;
   }
   async command(runId: string, action: string, body: unknown, scope?: Ownership): Promise<AgentRun> {
     const interrupt = ({ pause: 'freeze', resume: 'thaw', takeover: 'thaw', handback: 'thaw', cancel: 'halt' } as Record<string, MachineInterrupt>)[action];
@@ -1996,7 +2027,22 @@ export class AgentEngine {
     }
   }
   private modelGlobalKey(runId: string, callId: string): string { return `aeeis:model:${runId}:${callId}`; }
+  /** Takes one call into the person's day, or refuses it with a message the page can show. */
+  private async reservePerson(scope: Ownership, key: string): Promise<void> {
+    if (!this.personQuota) return;
+    try { await this.personQuota.reserve(scope, key); }
+    catch (error) {
+      if (error instanceof MemberSuspended || error instanceof DailyQuotaExceeded) throw new Conflict(error.message);
+      throw error;
+    }
+  }
+  /** What the call used goes onto the person's day. Accounting trouble is logged, never turned into a failed call. */
+  private async settlePerson(scope: Ownership, key: string, usage: ModelCall['usage'] | undefined): Promise<void> {
+    await this.personQuota?.settle(scope, key, validModelUsage(usage) ? usage.inputTokens + usage.outputTokens : undefined)
+      .catch(error => console.error('AEEIS person usage: call not settled', error instanceof Error ? error.message : error));
+  }
   private async settleModelGlobal(run: AgentRun, callId: string, usage: ModelCall['usage'] | undefined): Promise<void> {
+    await this.settlePerson({ owner: run.owner, tenantId: run.tenantId ?? 'local' }, this.modelGlobalKey(run.id, callId), usage);
     const call = run.calls.find(item => item.id === callId);
     if (!this.globalBudget || !call?.globalBudgetAccountKey) return;
     await this.globalBudget.ledger.settle(call.globalBudgetAccountKey, this.modelGlobalKey(run.id, callId), this.modelGlobalUsage(run, usage));
@@ -2206,6 +2252,8 @@ export class AgentEngine {
       if (run.calls.length >= run.maxModelCalls) throw new Error('Model call budget exhausted');
       assertModelBudget(run); assertExternalSettlement(run);
     }
+    // The person's own day first (stage 4b): a used-up day or a suspended person refuses before anything is reserved.
+    if (!existingCallId) await this.reservePerson({ owner: run.owner, tenantId: run.tenantId ?? 'local' }, this.modelGlobalKey(run.id, callId));
     const globalSelection = existingCallId ? undefined : this.modelGlobalSelection(run, startedAt);
     if (globalSelection?.budget.moneyUsd !== undefined && (run.model.usageAccounting === 'tokens-only' || model.pin.usageAccounting === 'tokens-only')) throw new Conflict('Selected model adapter cannot enforce global USD budgets');
     let globalReservation: GlobalBudgetReservation | undefined;
@@ -2329,6 +2377,7 @@ export class AgentEngine {
       // A competing tick won the durable fence after budget admission. No
       // provider request occurred for this key, so refund its call allowance.
       if (globalSelection && globalReservation?.reserved && this.globalBudget) await this.globalBudget.ledger.release(globalSelection.accountKey, this.modelGlobalKey(run.id, callId));
+      if (!existingCallId) await this.personQuota?.release({ owner: run.owner, tenantId: run.tenantId ?? 'local' }, this.modelGlobalKey(run.id, callId)).catch(() => undefined);
       return;
     }
     let result: ModelResponse | undefined;

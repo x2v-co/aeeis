@@ -21,6 +21,8 @@ export interface FeishuDebateIngressOptions {
   encryptKey: string;
   verificationToken?: string;
   onTrigger?: (event: CollaborationTriggerEvent) => Promise<unknown>;
+  /** Whether the debate owner may use AEEIS now (stage 4b). */
+  ownerActive?: (scope: Ownership) => Promise<boolean>;
   maxAgeSeconds?: number;
   now?: () => number;
 }
@@ -28,7 +30,7 @@ export interface FeishuDebateIngressOptions {
 export type FeishuIngressResult =
   | { status: 'challenge'; challenge: string }
   | { status: 'accepted' | 'duplicate'; debate: DebateRecord; externalEventId: string }
-  | { status: 'ignored'; reason: 'unsupported_event' | 'unmapped_chat' | 'unmapped_sender' | 'sender_not_admitted' | 'decision_not_allowed' };
+  | { status: 'ignored'; reason: 'unsupported_event' | 'unmapped_chat' | 'unmapped_sender' | 'sender_not_admitted' | 'decision_not_allowed' | 'owner_suspended' };
 
 /** Feishu/Hermes ingress. Accepted transport events become durable Debate
  * messages carrying external provenance; the transport is never canonical. */
@@ -76,6 +78,10 @@ export class FeishuDebateIngress {
     if (!sender) return { status: 'ignored', reason: 'unmapped_sender' };
     const speakerAgentId = sender.agentId;
     const externalEventId = body.header?.event_id ?? body.event.message.message_id;
+    if (this.options.ownerActive && !await this.options.ownerActive(ownership(route))) {
+      console.error('AEEIS debate message refused: 成员已停用', { debateId: route.debateId });
+      return { status: 'ignored', reason: 'owner_suspended' };
+    }
     const debate = await this.options.collaboration.getDebate(route.debateId, ownership(route));
     if (!debate.room.participantAgentIds.includes(speakerAgentId)) return { status: 'ignored', reason: 'sender_not_admitted' };
     const messageId = `msg_feishu_${createHash('sha256').update(`${chatId}:${externalEventId}`).digest('hex').slice(0, 32)}`;

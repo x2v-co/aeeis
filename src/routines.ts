@@ -391,7 +391,12 @@ export interface RoutineServiceOptions {
   runActive: (runId: string, scope: Ownership) => Promise<boolean>;
   /** Default disabled; production wiring reads AEEIS_ROUTINE_WEBHOOKS_ENABLED. */
   webhooksEnabled?: boolean;
+  /** Whether the routine's owner may start anything now (stage 4b). A suspended owner's routines do not fire. */
+  ownerActive?: (scope: Ownership) => Promise<boolean>;
 }
+
+/** What a delivery records when its owner is suspended. */
+export const ROUTINE_OWNER_SUSPENDED = '成员已停用：没有开始';
 
 export class RoutineService {
   private readonly now: () => string;
@@ -491,6 +496,11 @@ export class RoutineService {
       await this.store.updateDelivery({ ...delivery, state: 'failed', error: '例程已暂停' });
       throw new RoutineConflict('例程已暂停');
     }
+    // Refused and recorded: the sender learns it did not start, and the routine's history shows why.
+    if (!await this.ownerActive(scope)) {
+      await this.store.updateDelivery({ ...delivery, state: 'failed', error: ROUTINE_OWNER_SUSPENDED });
+      throw new RoutineConflict(ROUTINE_OWNER_SUSPENDED);
+    }
     const result = await this.attempt(routine, delivery);
     return { status: result.state, deliveryId, ...(result.runId ? { runId: result.runId } : {}) };
   }
@@ -506,6 +516,8 @@ export class RoutineService {
     const result = await this.attempt(routine, delivery);
     return { status: result.state, deliveryId: delivery.deliveryId, ...(result.runId ? { runId: result.runId } : {}) };
   }
+
+  private async ownerActive(scope: Ownership): Promise<boolean> { return this.options.ownerActive ? this.options.ownerActive(scope) : true; }
 
   private checkWebhookRate(id: string): void {
     const now = Date.parse(this.now());
@@ -556,6 +568,8 @@ export class RoutineService {
     if (due.trigger.kind !== 'schedule') return;
     const scope = { owner: due.owner, tenantId: due.tenantId };
     const at = this.now();
+    // A suspended owner's schedule moves on without firing: nothing is owed when they come back.
+    const suspended = !await this.ownerActive(scope);
     const busy = due.lastRunId ? await this.options.runActive(due.lastRunId, scope) : false;
     let fire: { scheduledFor: string; missed: number } | undefined;
     const routine = await this.store.mutate(due.id, scope, current => {
@@ -575,6 +589,7 @@ export class RoutineService {
         changed = true;
       }
       if (!owed) return changed;
+      if (suspended) { delete current.pendingDueAt; delete current.pendingMissed; return true; }
       if (busy || current.lastRunId !== due.lastRunId) {
         current.pendingDueAt = owed;
         if (skipped) current.pendingMissed = skipped;
@@ -604,6 +619,10 @@ export class RoutineService {
     // Another worker is starting it, or it has already started.
     if (!claimed) return { state: 'pending' };
     const { leaseUntil: _lease, ...delivery } = claimed;
+    if (!await this.ownerActive(scope)) {
+      await this.store.updateDelivery({ ...delivery, state: 'failed', attempts: delivery.attempts + 1, error: ROUTINE_OWNER_SUSPENDED });
+      return { state: 'failed' };
+    }
     const lines = [routine.prompt];
     if (delivery.scheduledFor) {
       const late = minutesLate(delivery.scheduledFor, at);

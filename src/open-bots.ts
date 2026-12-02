@@ -295,12 +295,20 @@ export interface BorrowedBot { bot: OwnedBot; open: BotOpen }
 export class OpenBots {
   constructor(private readonly bots: Pick<OwnedBotStore, 'get' | 'recall'>, readonly usage: OpenBotUsageStore, readonly machineTools: ReadonlySet<string> = new Set(),
     private readonly personName: (principalId: string, tenantId: string) => Promise<string | undefined> = async () => undefined, private readonly now: () => string = () => new Date().toISOString()) {}
+  /**
+   * Whether a Bot's owner may use AEEIS now (stage 4b). A suspended owner's Bots read as closed to everyone, the same
+   * 「已不再开放」 path as closing them, but the open settings stay on the Bot: restoring the owner reopens them as they were.
+   */
+  ownerActive?: (scope: Ownership) => Promise<boolean>;
+  private async ownerIn(bot: OwnedBot | undefined): Promise<boolean> {
+    return !bot || !this.ownerActive || this.ownerActive({ owner: bot.owner, tenantId: bot.tenantId });
+  }
   /** The Bot and its open settings when `who` may use it now. */
   async access(botId: string, who: Ownership): Promise<BorrowedBot | undefined> {
     if (!botId.startsWith('bot_')) return undefined;
     const bot = await this.bots.get(botId).catch(() => undefined);
     const open = openAccess(bot, who);
-    return bot && open ? { bot, open } : undefined;
+    return bot && open && await this.ownerIn(bot) ? { bot, open } : undefined;
   }
   /** Whether a Bot id belongs to someone else (so this scope cannot start a plain chat, routine or channel with it). */
   async foreign(botId: string, who: Ownership): Promise<boolean> {
@@ -309,7 +317,9 @@ export class OpenBots {
     return Boolean(bot && (bot.owner !== who.owner || bot.tenantId !== who.tenantId));
   }
   async state(botId: string, who: Ownership): Promise<OpenBotState> {
-    return openState(await this.bots.recall(botId).catch(() => undefined), who);
+    const bot = await this.bots.recall(botId).catch(() => undefined);
+    const state = openState(bot, who);
+    return state === 'open' && !await this.ownerIn(bot) ? 'closed' : state;
   }
   async ownerName(owner: string, tenantId: string): Promise<string> {
     return (await this.personName(owner, tenantId).catch(() => undefined))?.trim() || owner;

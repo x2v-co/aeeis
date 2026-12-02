@@ -1128,6 +1128,12 @@
 </form>
 <p id="member-invite-line" class="member-invite-line" hidden><span id="member-invite-text"></span><button type="button" id="member-invite-copy" class="quiet-button">复制</button></p>
 <p id="member-invite-rule" class="muted" hidden>邀请 14 天内有效：对方用这个邮箱的 Google 账号登录就加入，以后靠这个 Google 账号登录。只接受 Gmail，或这个域名自己的 Google Workspace 账号。</p>
+<form id="member-default-limit" class="member-invite" hidden>
+<label for="member-default-limit-value">每人每天的模型额度（token，按 UTC 每天算）</label>
+<input id="member-default-limit-value" type="number" min="1" step="1" inputmode="numeric" placeholder="300000000">
+<button type="submit">保存</button>
+</form>
+<p id="member-default-limit-rule" class="muted" hidden>没单独设的人都用这个上限，到了上限新的模型调用会被拒绝，第二天恢复。改了马上生效。留空就回到默认的 3 亿。</p>
 <div id="member-invites" class="member-list"></div>
 <div id="member-list" class="member-list"></div>
 <p id="member-note" class="muted" role="status"></p>

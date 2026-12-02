@@ -52,6 +52,8 @@ export interface BotTeamOptions {
   personName?: (principalId: string, tenantId: string) => Promise<string | undefined>;
   now?: () => number;
   log?: (message: string, detail?: unknown) => void;
+  /** Whether a person may use AEEIS now (stage 4b). A suspended owner's Bots say nothing and start nothing. */
+  ownerActive?: (scope: Ownership) => Promise<boolean>;
 }
 
 interface Speaker { id: string; name: string; role?: string; background?: string; autonomy: BotAutonomy; bot?: OwnedBot }
@@ -122,6 +124,12 @@ export class BotTeam {
   }
 
   /** Runs Bot work after the request that caused it has answered. */
+  /** Unknown or unreadable status counts as in: the model call itself still refuses a suspended person. */
+  private async ownerActive(scope: Ownership): Promise<boolean> {
+    if (!this.options.ownerActive) return true;
+    return this.options.ownerActive(scope).catch(() => true);
+  }
+
   enqueue(work: () => Promise<unknown>): void {
     const pending = work().catch(error => this.options.log?.('AEEIS bot work failed', error instanceof Error ? error.message : error));
     this.inflight.add(pending);
@@ -152,6 +160,7 @@ export class BotTeam {
   /** Answers one message. Safe to call twice: replies and failures are keyed by the message and the Bot. */
   async respond(event: SessionEvent): Promise<void> {
     const scope = { owner: event.owner, tenantId: event.tenantId };
+    if (!await this.ownerActive(scope)) return;
     const room = await this.options.domain.getRoomForPrincipal(event.roomId, event.owner, event.tenantId);
     if (await this.options.dialogueRoom?.(room, scope)) return;
     const roster = await this.roster(room, scope);
@@ -271,6 +280,7 @@ export class BotTeam {
    * reads what was already said, so a restart continues where it stopped.
    */
   async negotiate(roomId: string, scope: Ownership, conversationId: string, taskId: string, fromId?: string): Promise<void> {
+    if (!await this.ownerActive(scope)) return;
     const lock = `offer:${roomId}:${conversationId}:${taskId}`;
     if (this.running.has(lock)) return;
     this.running.add(lock);
@@ -360,6 +370,7 @@ export class BotTeam {
 
   /** What a private-chat reply asked for: a question for another Bot, a task to hand over, or both. */
   async directActions(actions: DirectActions, scope: Ownership): Promise<void> {
+    if (!await this.ownerActive(scope)) return;
     if (actions.ask) await this.consult(actions, actions.ask, scope).catch(error => this.options.log?.('AEEIS bot ask failed', error instanceof Error ? error.message : error));
     if (actions.handoff) await this.directHandoff(actions, actions.handoff, scope).catch(error => this.options.log?.('AEEIS bot handoff failed', error instanceof Error ? error.message : error));
   }
@@ -415,6 +426,7 @@ export class BotTeam {
    * up to the owner. It reads what was already said, so a restart continues where it stopped.
    */
   async negotiateDirect(conversationId: string, taskId: string, scope: Ownership): Promise<void> {
+    if (!await this.ownerActive(scope)) return;
     const lock = `direct-offer:${conversationId}:${taskId}`;
     if (this.running.has(lock)) return;
     this.running.add(lock);
@@ -503,6 +515,7 @@ export class BotTeam {
 
   /** Finishes private-chat handoffs left open by a restart. */
   async sweepDirect(scope: Ownership): Promise<void> {
+    if (!await this.ownerActive(scope)) return;
     for (const open of await this.options.conversations.openHandoffs(scope)) {
       await this.negotiateDirect(open.conversationId, open.taskId, scope).catch(error => this.options.log?.('AEEIS bot handoff failed', error instanceof Error ? error.message : error));
     }
@@ -513,6 +526,7 @@ export class BotTeam {
   /** A task whose last two Runs failed goes to someone else, once per failure. */
   async reassignFailures(room: Room, scope: Ownership): Promise<number> {
     if (room.status !== 'active' || room.chat !== 'group') return 0;
+    if (!await this.ownerActive(scope)) return 0;
     const board = await this.options.board.board(room.id, scope.owner, scope.tenantId);
     const recent = (await this.options.events.pageBefore(room.id, scope.owner, scope.tenantId, 200)).items;
     let started = 0;
@@ -550,6 +564,7 @@ export class BotTeam {
 
   /** Catches up after a restart: recent messages with neither a reply nor a failure note, and offers left open. */
   async sweep(room: Room, scope: Ownership): Promise<void> {
+    if (!await this.ownerActive(scope)) return;
     if (await this.options.dialogueRoom?.(room, scope)) { await this.options.dialogueSweep?.(room, scope); return; }
     if (room.status !== 'active' || room.description === SIDE_THREAD) return;
     const recent = (await this.options.events.pageBefore(room.id, scope.owner, scope.tenantId, 50)).items;

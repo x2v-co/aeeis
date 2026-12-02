@@ -311,6 +311,8 @@ export class FcmSender implements PushSender {
  */
 export class PushPump {
   private running: Promise<void> | undefined;
+  /** Stage 4b: a suspended person's devices get no pushes. */
+  ownerActive?: (scope: Ownership) => Promise<boolean>;
   constructor(private readonly store: PushStore, private readonly senders: Partial<Record<PushChannel, PushSender>>, private readonly collect: (scope: Ownership) => Promise<PushMessage[]>, private readonly log: (message: string) => void = () => {}, private readonly allow: (message: PushMessage, scope: Ownership) => Promise<boolean> = async () => true) {}
   tick(): Promise<void> {
     this.running ??= this.scan().finally(() => { this.running = undefined; });
@@ -318,7 +320,7 @@ export class PushPump {
   }
   private async scan() {
     for (const scope of await this.store.scopes()) {
-      try { await this.scanScope(scope); }
+      try { if (!this.ownerActive || await this.ownerActive(scope)) await this.scanScope(scope); }
       catch (error) { this.log(`Push scan failed for ${scope.tenantId}/${scope.owner}: ${error instanceof Error ? error.message : String(error)}`); }
     }
   }

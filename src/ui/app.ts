@@ -14,7 +14,9 @@ interface RunSummary { id: string; goal: string; goalId?: string; domainPlanId?:
 interface ThreadRun extends RunSummary { threadSequence: number; privacy?: string; outputExcerpt?: string }
 interface ThreadPage { id: string; title?: string; runs: ThreadRun[]; nextAfterSequence?: number }
 interface ThreadShareView { kind: 'thread'; thread: { id: string; title?: string }; throughSequence: number; runs: Array<RunView & { explanation: RunExplanation }> }
-interface RoomSummary { chat?: 'direct' | 'group' | 'unclassified'; category?: string; topicRef?: string; revision?: number; memberRole?: string; canEdit?: boolean; canArchive?: boolean; canWrite?: boolean; id: string; title: string; description?: string; status: string; createdAt: string; updatedAt: string }
+interface RoomSummary { chat?: 'direct' | 'group' | 'unclassified'; category?: string; topicRef?: string; revision?: number; memberRole?: string; canEdit?: boolean; canArchive?: boolean; canWrite?: boolean; id: string; title: string; description?: string; status: string; createdAt: string; updatedAt: string;
+  /** Stage 4b: the group's owner is suspended, so it is read-only for everyone (「群主已停用」). */
+  ownerSuspended?: boolean; ownerSuspendedNote?: string }
 interface RoomMemberSummary { id: string; roomId: string; principalId: string; role: 'editor' | 'viewer' | 'agent' | 'owner'; status: 'active' | 'revoked'; invitedBy: string; createdAt: string; updatedAt: string; displayName?: string }
 interface SessionEventSummary {
   schemaVersion: 'session-event/1'; id: string; roomId: string; goalId?: string; owner: string; tenantId: string;
@@ -1057,7 +1059,9 @@ void loadActionPolicy();
 /** Settings → 成员: the people of this tenant (stage 3a), their status, administrators and invites (stage 4a). An
  * administrator invites an address and passes the sign-in line on themselves; AEEIS sends no mail. Display names are
  * the same for everyone in the tenant. People on the configured list are managed by configuration, not here. */
-interface MemberView { principalId: string; name: string; displayName?: string; googleName?: string; email?: string; source: 'listed' | 'domain' | 'invite' | 'self'; status?: 'invited' | 'active' | 'suspended' | 'removed'; admin?: boolean; configured?: boolean; lastSignInAt?: string; isSelf: boolean }
+interface MemberView { principalId: string; name: string; displayName?: string; googleName?: string; email?: string; source: 'listed' | 'domain' | 'invite' | 'self'; status?: 'invited' | 'active' | 'suspended' | 'removed'; admin?: boolean; configured?: boolean; lastSignInAt?: string; isSelf: boolean; dailyTokenLimit?: number }
+/** Stage 4b: what one person used today and this month (UTC), and the limit that applies to them. No content. */
+interface MemberUsage { today: { tokens: number; runs: number }; month: { tokens: number; runs: number }; dailyTokenLimit: number }
 interface InviteView { inviteId: string; email: string; displayName?: string; invitedAt: string; expiresAt: string; state: 'pending' | 'expired'; configured: boolean }
 /** Whether the invite mail went out. Missing when this AEEIS sends no mail. */
 type InviteMailResult = { sent: true } | { sent: false; error: string };
@@ -1072,6 +1076,18 @@ let membersSignIn: 'google' | 'token' = 'token';
 let membersAddress = '';
 /** Whether an invite also sends a mail (SMTP is set up on the server). */
 let membersInviteMail = false;
+/** Stage 4b: whether the viewer manages people (suspend, limits), each person's usage, and the tenant's default limit. */
+let membersManageable = false;
+let memberUsage: Record<string, MemberUsage> = {};
+let membersDefaultLimit = 300_000_000;
+function tokenCount(value: number): string {
+  if (value >= 100_000_000) return `${+(value / 100_000_000).toFixed(2)} 亿`;
+  if (value >= 10_000) return `${+(value / 10_000).toFixed(1)} 万`;
+  return String(value);
+}
+function usageLine(usage: MemberUsage): string {
+  return `今天 ${tokenCount(usage.today.tokens)} token · ${usage.today.runs} 个 Run；本月 ${tokenCount(usage.month.tokens)} token · ${usage.month.runs} 个 Run；每天上限 ${tokenCount(usage.dailyTokenLimit)} token`;
+}
 function memberLine(member: MemberView): string {
   const seen = member.lastSignInAt ? `最近登录 ${new Date(member.lastSignInAt).toLocaleString()}` : member.isSelf ? '' : '还没有登录过';
   return [member.email, member.isSelf ? '你' : MEMBER_SOURCE[member.source], seen].filter(Boolean).join(' · ');
@@ -1082,7 +1098,10 @@ async function loadMembers(): Promise<void> {
   const list = $('member-list');
   if (!list) return;
   try {
-    const result = await api<{ canName: boolean; canInvite?: boolean; inviteMail?: boolean; signIn?: 'google' | 'token'; address?: string; members: MemberView[]; invites?: InviteView[] }>('/members');
+    const result = await api<{ canName: boolean; canInvite?: boolean; inviteMail?: boolean; signIn?: 'google' | 'token'; address?: string; members: MemberView[]; invites?: InviteView[]; canManage?: boolean; usage?: Record<string, MemberUsage>; defaultDailyTokenLimit?: number }>('/members');
+    membersManageable = result.canManage === true;
+    memberUsage = result.usage ?? {};
+    membersDefaultLimit = result.defaultDailyTokenLimit ?? 300_000_000;
     memberViews = result.members ?? [];
     inviteViews = result.invites ?? [];
     membersNameable = result.canName === true;
@@ -1146,8 +1165,15 @@ function renderInvites(): void {
     host.append(row);
   }
 }
+function renderLimitControls(): void {
+  const form = $('member-default-limit'), rule = $('member-default-limit-rule'), input = $<HTMLInputElement>('member-default-limit-value');
+  if (form) form.hidden = !membersManageable;
+  if (rule) rule.hidden = !membersManageable;
+  if (input && document.activeElement !== input) input.value = String(membersDefaultLimit);
+}
 function renderMembers(): void {
   renderInviteControls();
+  renderLimitControls();
   renderInvites();
   const list = $('member-list');
   if (!list) return;
@@ -1168,6 +1194,8 @@ function renderMembers(): void {
     const heading = element('div', '');
     heading.append(name, tags);
     row.append(avatar, heading, element('small', memberLine(member)));
+    const usage = memberUsage[member.principalId];
+    if (usage) row.append(element('small', usageLine(usage), 'member-usage'));
     if (membersNameable) {
       const form = element('form', '', 'member-rename');
       const input = document.createElement('input');
@@ -1188,7 +1216,27 @@ function renderMembers(): void {
         toggle.addEventListener('click', () => { void setMemberAdmin(member, !member.admin); });
         actions.append(toggle);
       }
+      if (membersManageable && !member.configured && !member.isSelf && (member.status === 'active' || member.status === 'suspended' || member.status === undefined)) {
+        const suspended = member.status === 'suspended';
+        const status = element('button', suspended ? '恢复' : '停用', 'quiet-button') as HTMLButtonElement;
+        status.type = 'button';
+        status.addEventListener('click', () => { void setMemberStatus(member, suspended ? 'active' : 'suspended'); });
+        actions.append(status);
+      }
       if (actions.childElementCount) row.append(actions);
+      if (membersManageable) {
+        const limit = element('form', '', 'member-limit');
+        const field = document.createElement('input');
+        field.type = 'number'; field.min = '1'; field.step = '1'; field.inputMode = 'numeric';
+        field.value = member.dailyTokenLimit === undefined ? '' : String(member.dailyTokenLimit);
+        field.placeholder = `用租户默认（${tokenCount(membersDefaultLimit)}）`;
+        field.setAttribute('aria-label', `${member.name}每天的模型额度`);
+        const saveLimit = element('button', '保存额度', 'quiet-button');
+        saveLimit.type = 'submit';
+        limit.append(element('small', '每天额度'), field, saveLimit);
+        limit.addEventListener('submit', event => { event.preventDefault(); void setMemberLimit(member, field.value.trim()); });
+        row.append(limit);
+      }
     }
     list.append(row);
   }
@@ -1211,6 +1259,38 @@ async function setMemberAdmin(member: MemberView, admin: boolean): Promise<void>
     if (note) note.textContent = admin ? `${member.name} 现在是管理员了。` : `${member.name} 不再是管理员。`;
   } catch (error) { if (note) note.textContent = errorMessage(error); }
 }
+async function setMemberStatus(member: MemberView, status: 'active' | 'suspended'): Promise<void> {
+  const note = $('member-note');
+  if (status === 'suspended' && !window.confirm(`停用 ${member.name}？\n\n这个人马上进不来；正在跑和等批准的 Run 会取消，Bot 电脑会释放；这个人开放给别人的 Bot 变成只读，这个人的群只能阅读。数据都留着，随时可以恢复。`)) return;
+  try {
+    const result = await api<{ member: MemberView; cancelledRuns: number; releasedMachines: number }>(`/members/${encodeURIComponent(member.principalId)}/status`, { status }, 'PUT');
+    memberViews = memberViews.map(item => item.principalId === result.member.principalId ? result.member : item);
+    renderMembers();
+    if (note) note.textContent = status === 'suspended'
+      ? `已停用 ${member.name}。取消了 ${result.cancelledRuns} 个 Run，释放了 ${result.releasedMachines} 台 Bot 电脑。`
+      : `已恢复 ${member.name}，一切照旧。`;
+  } catch (error) { if (note) note.textContent = errorMessage(error); }
+}
+async function setMemberLimit(member: MemberView, value: string): Promise<void> {
+  const note = $('member-note');
+  try {
+    const next = await api<MemberView>(`/members/${encodeURIComponent(member.principalId)}/limit`, { dailyTokenLimit: value ? Number(value) : null }, 'PUT');
+    memberViews = memberViews.map(item => item.principalId === next.principalId ? next : item);
+    const usage = memberUsage[member.principalId];
+    if (usage) usage.dailyTokenLimit = next.dailyTokenLimit ?? membersDefaultLimit;
+    renderMembers();
+    if (note) note.textContent = value ? `${member.name} 每天的模型额度改成 ${tokenCount(Number(value))} token，马上生效。` : `${member.name} 改回用租户默认的额度。`;
+  } catch (error) { if (note) note.textContent = errorMessage(error); }
+}
+$('member-default-limit')?.addEventListener('submit', event => {
+  event.preventDefault();
+  const note = $('member-note');
+  const value = $<HTMLInputElement>('member-default-limit-value')?.value.trim() ?? '';
+  void api<{ defaultDailyTokenLimit: number }>('/members-limit', { dailyTokenLimit: value ? Number(value) : null }, 'PUT').then(async result => {
+    if (note) note.textContent = `每人每天的模型额度改成 ${tokenCount(result.defaultDailyTokenLimit)} token，马上生效。`;
+    await loadMembers();
+  }).catch(error => { if (note) note.textContent = errorMessage(error); });
+});
 async function inviteMember(email: string, displayName: string): Promise<boolean> {
   const note = $('member-note');
   try {
@@ -4209,7 +4289,21 @@ function syncEntrySurface(): void {
   if (archiveButton) archiveButton.hidden = room?.canArchive === false || room?.status === 'archived';
   if (send) send.disabled = room?.canWrite === false || room?.status === 'archived';
   if (groupText) groupText.disabled = room?.canWrite === false || room?.status === 'archived';
-  if (room && chatNote && (room.memberRole || room.status === 'archived')) chatNote.textContent = `${room.memberRole ?? ''} · ${room.status === 'archived' ? '已归档，只读。已有 Run 继续运行；可从频道管理恢复。' : room.canWrite === false ? '只有阅读权限。' : '按频道成员权限协作。'}`;
+  // Stage 4b: a group whose owner is suspended is read-only for everyone; no composer, and the empty hint says why.
+  const ownerGone = room?.ownerSuspended === true && view === 'group';
+  const groupComposer = $('group-composer');
+  if (groupComposer && (ownerGone || groupComposer.dataset.ownerSuspended)) {
+    groupComposer.hidden = ownerGone;
+    if (ownerGone) groupComposer.dataset.ownerSuspended = '1'; else delete groupComposer.dataset.ownerSuspended;
+  }
+  const groupEmpty = $('group-thread-empty');
+  if (groupEmpty) groupEmpty.textContent = ownerGone ? '还没有消息。群主已停用，这个群现在只能阅读。' : '还没有消息。写下共同要完成的事，并用 @ 点名下一步交给谁。';
+  if (room?.ownerSuspended) {
+    if (send) send.disabled = true;
+    if (groupText) groupText.disabled = true;
+  }
+  if (room?.ownerSuspended && chatNote) chatNote.textContent = room.ownerSuspendedNote ?? '群主已停用：这个群现在只能阅读。';
+  else if (room && chatNote && (room.memberRole || room.status === 'archived')) chatNote.textContent = `${room.memberRole ?? ''} · ${room.status === 'archived' ? '已归档，只读。已有 Run 继续运行；可从频道管理恢复。' : room.canWrite === false ? '只有阅读权限。' : '按频道成员权限协作。'}`;
   if (send) send.textContent = view === 'direct' ? '发给这位' : '发到群里';
   if (groupText) groupText.placeholder = view === 'direct' ? '写给这一位。@AEEIS 会记到 AEEIS 的对话里，不执行，也不调用模型。' : '写到这间群里。没有点名时，成员用 👍 表示收到；写了常驻要求的成员会被提醒。@某一位或 @AEEIS 时，这一位和 AEEIS 同时接收。';
   if (groupText && botsActive) groupText.placeholder = view === 'direct' ? '写给这一位，它会自己回复。' : '写到这间群里。没有点名时 AEEIS 回复；@某一位时这一位回复。';

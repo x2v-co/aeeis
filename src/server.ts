@@ -88,6 +88,7 @@ import { mailerFromEnv } from './mail/smtp-mailer.js';
 import { prepareDatabaseSecurity } from './database-security.js';
 import { JsonDeviceSessionRepository, PostgresDeviceSessionRepository, type DeviceSessionRepository } from './device-sessions.js';
 import { JsonUiEventCountStore, PostgresUiEventCountStore, type UiEventCountStore } from './ui-event-counts.js';
+import { JsonPersonUsageStore, PersonQuota, PostgresPersonUsageStore, type PersonUsageStore } from './person-quota.js';
 import { JsonTenantMemberStore, MemberDirectory, PostgresTenantMemberStore, TenantMembers, type TenantMemberStore } from './tenant-members.js';
 import { JsonMemberIndex, PostgresMemberIndex, type MemberIndex } from './member-index.js';
 import { ApnsSender, FcmSender, JsonPushStore, PostgresPushStore, PushPump, WebPushSender, loadVapidKeys, channelPushAllowed, type PushChannel, type PushSender, type PushStore } from './push.js';
@@ -215,7 +216,12 @@ const runScanIdleMs = Number(process.env.AEEIS_RUN_SCAN_IDLE_MS ?? 60_000);
 const runScanReplayMs = Number(process.env.AEEIS_RUN_SCAN_REPLAY_MS ?? 1_800_000);
 if (!Number.isInteger(runScanReplayMs) || (runScanReplayMs !== 0 && (runScanReplayMs < 60_000 || runScanReplayMs > 86_400_000))) throw new Error('AEEIS_RUN_SCAN_REPLAY_MS must be 0 or between 60000 and 86400000 milliseconds');
 if (!Number.isInteger(runScanIdleMs) || (runScanIdleMs !== 0 && (runScanIdleMs < 1000 || runScanIdleMs > 3_600_000))) throw new Error('AEEIS_RUN_SCAN_IDLE_MS must be 0 or between 1000 and 3600000 milliseconds');
+// Stage 4b: whether a person may use AEEIS now. The member list is built further down; background pumps created before
+// it ask through this, and every one of them checks before it starts work for someone.
+let memberGate: ((scope: { owner: string; tenantId: string }) => Promise<boolean>) | undefined;
+const ownerActive = (scope: { owner: string; tenantId: string }): Promise<boolean> => memberGate ? memberGate(scope) : Promise.resolve(true);
 const rsiProposalPump = new RsiProposalPump(repository, rsi, {
+  ownerActive,
   maxSignalsPerPass: Number(process.env.AEEIS_RSI_PROPOSAL_BATCH ?? 100),
   lowConfidenceThreshold: Number(process.env.AEEIS_RSI_LOW_CONFIDENCE_THRESHOLD ?? 0.5),
   claimLeaseMs: Number(process.env.AEEIS_RSI_PROPOSAL_CLAIM_LEASE_MS ?? 30_000),
@@ -240,6 +246,7 @@ const collaborationTriggerPump = new CollaborationTriggerPump(repository, collab
   scanCursorStore: runScanCursors,
   scanIdle: runScanIdle,
   scanCursorName: 'collaboration-trigger-pump',
+  ownerActive,
   onError: (error, run, event) => console.error('AEEIS collaboration trigger pump failed', { runId: run.id, eventId: event.id, error: error instanceof Error ? error.message : error }),
 });
 const projection = process.env.DATABASE_URL
@@ -254,6 +261,7 @@ const reminderPump = new ReminderPump(reminderStore, projection, {
   batchSize: Number(process.env.AEEIS_REMINDER_BATCH ?? 20),
   leaseMs: Number(process.env.AEEIS_REMINDER_LEASE_MS ?? 30_000),
   retryDelayMs: Number(process.env.AEEIS_REMINDER_RETRY_DELAY_MS ?? 30_000),
+  ownerActive,
 });
 const feishuAppConfigured = Boolean(process.env.AEEIS_FEISHU_APP_ID || process.env.AEEIS_FEISHU_APP_SECRET);
 if (feishuAppConfigured && (!process.env.AEEIS_FEISHU_APP_ID || !process.env.AEEIS_FEISHU_APP_SECRET)) throw new Error('Feishu application projection requires AEEIS_FEISHU_APP_ID and AEEIS_FEISHU_APP_SECRET together');
@@ -328,6 +336,13 @@ const memberIndex: MemberIndex = process.env.DATABASE_URL
   : new JsonMemberIndex(`${process.env.AEEIS_DATA_DIR ?? 'data/runs'}/member-index.json`);
 await memberIndex.init?.();
 const tenantMembers = new TenantMembers(tenantMemberStore, googleSignIn?.listedUsers() ?? [], principalDirectory, { index: memberIndex, domain: googleSignIn?.domainPolicy() });
+memberGate = scope => tenantMembers.active(scope);
+// Stage 4b: each person's daily model allowance (default 300,000,000 tokens a day, UTC) and the member page's usage.
+const personUsageStore: PersonUsageStore = process.env.DATABASE_URL
+  ? new PostgresPersonUsageStore(process.env.DATABASE_URL)
+  : new JsonPersonUsageStore(`${process.env.AEEIS_DATA_DIR ?? 'data/runs'}/person-usage.json`);
+await personUsageStore.init?.();
+const personQuota = new PersonQuota(personUsageStore, tenantMembers);
 // People already on the list are active members, and a listed operator is an administrator.
 await withSystemScope(() => tenantMembers.syncListed());
 const domain = new AeeisService(domainStore, projectionTargets, roomMemberships, new MemberDirectory(tenantMembers, principalDirectory), ownedBots);
@@ -410,6 +425,7 @@ if (process.env.AEEIS_RSI_AUTOMATION_ENABLED === '1') {
     suite,
     suiteVersion: process.env.AEEIS_RSI_EVALUATION_SUITE_VERSION ?? 'internal-v1',
     ...(process.env.AEEIS_RSI_AUTOMATION_MINIMUM_SCORE === undefined ? {} : { minimumScore: Number(process.env.AEEIS_RSI_AUTOMATION_MINIMUM_SCORE) }),
+    ownerActive,
     onError: (candidate, error) => console.error('AEEIS RSI automation failed', { candidateId: candidate.id, status: candidate.status, error: error instanceof Error ? error.message : error }),
   };
   rsiAutomation = new RsiAutomationPump(rsi, rsiHarness, automationOptions);
@@ -444,7 +460,7 @@ try {
   if (process.env.AEEIS_FEISHU_EVENT_ENCRYPT_KEY) {
     const routes = process.env.AEEIS_FEISHU_DEBATE_ROUTES ? z.array(feishuDebateRouteSchema).max(100).parse(JSON.parse(process.env.AEEIS_FEISHU_DEBATE_ROUTES)) : [];
     const senderAgentIds = process.env.AEEIS_FEISHU_SENDER_AGENTS ? z.record(z.string().min(1).max(500), z.string().min(1).max(128)).parse(JSON.parse(process.env.AEEIS_FEISHU_SENDER_AGENTS)) : {};
-    feishuDebateIngress = new FeishuDebateIngress({ collaboration, routes, senderAgentIds, ...(channelIdentityResolver ? { channelIdentityResolver } : {}), encryptKey: process.env.AEEIS_FEISHU_EVENT_ENCRYPT_KEY, onTrigger: collaborationTriggers.onChannelMessage, ...(process.env.AEEIS_FEISHU_VERIFICATION_TOKEN ? { verificationToken: process.env.AEEIS_FEISHU_VERIFICATION_TOKEN } : {}) });
+    feishuDebateIngress = new FeishuDebateIngress({ collaboration, routes, senderAgentIds, ...(channelIdentityResolver ? { channelIdentityResolver } : {}), encryptKey: process.env.AEEIS_FEISHU_EVENT_ENCRYPT_KEY, onTrigger: collaborationTriggers.onChannelMessage, ownerActive, ...(process.env.AEEIS_FEISHU_VERIFICATION_TOKEN ? { verificationToken: process.env.AEEIS_FEISHU_VERIFICATION_TOKEN } : {}) });
   }
   if (process.env.AEEIS_FEISHU_LIFE_ROUTES) {
     if (!process.env.AEEIS_FEISHU_EVENT_ENCRYPT_KEY) throw new Error('AEEIS_FEISHU_LIFE_ROUTES requires AEEIS_FEISHU_EVENT_ENCRYPT_KEY');
@@ -455,7 +471,7 @@ try {
     const routes = process.env.AEEIS_HERMES_DEBATE_ROUTES ? z.array(hermesDebateRouteSchema).max(100).parse(JSON.parse(process.env.AEEIS_HERMES_DEBATE_ROUTES)) : [];
     const senderAgentIds = process.env.AEEIS_HERMES_SENDER_AGENTS ? z.record(z.string().min(1).max(500), z.string().min(1).max(128)).parse(JSON.parse(process.env.AEEIS_HERMES_SENDER_AGENTS)) : {};
     const signingKeys = z.record(z.string().min(1).max(128), z.string().min(16).max(1000)).parse(JSON.parse(process.env.AEEIS_HERMES_SIGNING_KEYS));
-    hermesDebateIngress = new HermesDebateIngress({ collaboration, routes, senderAgentIds, ...(channelIdentityResolver ? { channelIdentityResolver } : {}), signingKeys, onTrigger: collaborationTriggers.onChannelMessage });
+    hermesDebateIngress = new HermesDebateIngress({ collaboration, routes, senderAgentIds, ...(channelIdentityResolver ? { channelIdentityResolver } : {}), signingKeys, onTrigger: collaborationTriggers.onChannelMessage, ownerActive });
   }
   let signingKeys: Record<string, string> = {};
   if (process.env.AEEIS_AGENT_SIGNING_KEYS) {
@@ -599,7 +615,7 @@ try {
   }
   if (modelServices) {
     const verifier = localToolkit?.executorTransport();
-    engine = new AgentEngine(repository, { ...modelServices, ...(verifier ? { verifier } : {}), maxDerivationDepth, executionLimits: executionLimitsConfig(process.env), actionPolicies, workGrants, domain, brain, brainPersistence: brainStore, ...(brainSemanticIndex ? { brainSemanticSearcher: brainSemanticIndex } : {}), evolution: rsi, projectSourceCheckpoints, ...(globalBudgetLedger ? { globalBudget: { ledger: globalBudgetLedger, select: createGlobalBudgetSelector(globalBudgetRules) } } : {}), ...(toolkit ? { tools: toolkit } : {}), ...(skills ? { skills } : {}), ...(agents ? { agents } : {}), ...(knowledge ? { knowledge } : {}), ...(projectSources ? { projectSources } : {}), ...(resourceRegistry ? { resourceRegistry } : {}) });
+    engine = new AgentEngine(repository, { ...modelServices, ...(verifier ? { verifier } : {}), maxDerivationDepth, executionLimits: executionLimitsConfig(process.env), actionPolicies, workGrants, domain, brain, brainPersistence: brainStore, ...(brainSemanticIndex ? { brainSemanticSearcher: brainSemanticIndex } : {}), evolution: rsi, projectSourceCheckpoints, ...(globalBudgetLedger ? { globalBudget: { ledger: globalBudgetLedger, select: createGlobalBudgetSelector(globalBudgetRules) } } : {}), ...(toolkit ? { tools: toolkit } : {}), ...(skills ? { skills } : {}), ...(agents ? { agents } : {}), ...(knowledge ? { knowledge } : {}), ...(projectSources ? { projectSources } : {}), ...(resourceRegistry ? { resourceRegistry } : {}), personQuota });
     const threadService = new ThreadService(repository, engine, Number(process.env.AEEIS_THREAD_CONTEXT_BUDGET_BYTES ?? DEFAULT_THREAD_HISTORY_BYTES));
     await new ConversationService(conversationStore, repository, threadService, undefined, undefined, undefined, undefined, conversationThreads).recover();
     await threadService.recover();
@@ -683,6 +699,8 @@ try {
     deviceSessions,
     uiEvents,
     tenantMembers,
+    personQuota,
+    ...(localToolkit ? { releaseMachines: (scope: { owner: string; tenantId: string }) => localToolkit!.releasePrincipal(scope.owner, scope.tenantId) } : {}),
     ...(mailer ? { mailer } : {}),
     privacy: { contact: process.env.AEEIS_PRIVACY_CONTACT?.trim() || undefined, backupDays: process.env.AEEIS_BACKUP_KEEP_DAYS ? Number(process.env.AEEIS_BACKUP_KEEP_DAYS) : undefined, encrypted: Boolean(databaseSecurity.cipher) },
     push: { store: pushStore, channels: Object.keys(pushSenders) as PushChannel[], ...(webPushPublicKey ? { webPublicKey: webPushPublicKey } : {}) },
@@ -930,11 +948,12 @@ try {
   trackBackground(seedSummaries());
   const digestTimer = setInterval(() => { if (!closing) trackBackground(sessionEvents.delivery.pump()); }, 15_000);
   digestTimer.unref();
-  const pushPump = new PushPump(pushStore, pushSenders, scope => withTenantScope(scope.tenantId, () => app.aeeisPushMessages!(scope)), message => console.error(`AEEIS push: ${message}`), async (message, scope) => {
+  const pushPump: PushPump = new PushPump(pushStore, pushSenders, scope => withTenantScope(scope.tenantId, () => app.aeeisPushMessages!(scope)), message => console.error(`AEEIS push: ${message}`), async (message, scope) => {
     if (!message.roomId) return true;
     const room = await domain.getRoomForPrincipal(message.roomId, scope.owner, scope.tenantId);
     return channelPushAllowed(message, await channelNoise.get({ roomId: room.id, owner: room.owner ?? 'owner', tenantId: scope.tenantId }));
   });
+  pushPump.ownerActive = ownerActive;
   const pushIntervalMs = Number(process.env.AEEIS_PUSH_INTERVAL_MS ?? 15_000);
   const pushTimer = Object.keys(pushSenders).length && pushIntervalMs > 0 ? setInterval(() => { if (!closing) trackBackground(pushPump.tick()); }, pushIntervalMs) : undefined;
   pushTimer?.unref();
@@ -993,7 +1012,8 @@ try {
       const scopes = taskDispatchRepository.listScopes
         ? await taskDispatchRepository.listScopes()
         : [...new Map((await taskDispatchRepository.list()).map(record => [`${record.owner}:${record.tenantId}`, { owner: record.owner, tenantId: record.tenantId }])).values()];
-      await Promise.all(scopes.map(scope => taskScheduler!.reconcileAll(scope)));
+      // A suspended person's scheduled tasks do not dispatch (stage 4b).
+      await Promise.all(scopes.map(async scope => { if (await ownerActive(scope)) await taskScheduler!.reconcileAll(scope); }));
     })().catch(error => console.error('AEEIS task scheduler pump failed', error instanceof Error ? error.message : error));
     trackBackground(work);
   }, 1000) : undefined;

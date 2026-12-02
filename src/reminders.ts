@@ -292,15 +292,20 @@ export interface ReminderAdvanceResult {
 export class ReminderPump {
   private pumpInFlight: Promise<{ claimed: number; projected: number; failed: number }> | undefined;
   private inFlight = new Set<Promise<unknown>>();
-  constructor(private readonly store: ReminderStore, private readonly projector: ReminderProjector, private readonly options: { batchSize?: number; leaseMs?: number; retryDelayMs?: number } = {}) {}
+  /** `ownerActive` (stage 4b): a suspended person's reminders are not sent; they wait, due, until the person is back. */
+  constructor(private readonly store: ReminderStore, private readonly projector: ReminderProjector, private readonly options: { batchSize?: number; leaseMs?: number; retryDelayMs?: number; ownerActive?: (scope: { owner: string; tenantId: string }) => Promise<boolean> } = {}) {}
   async pump(now = new Date().toISOString()): Promise<{ claimed: number; projected: number; failed: number }> {
     if (this.pumpInFlight) return this.pumpInFlight;
     const work = (async () => {
       const batchSize = this.options.batchSize ?? 20; const scopes = await this.store.listScopes(); const targets = scopes.length ? scopes : [undefined]; let claimed = 0; let projected = 0; let failed = 0;
       for (const scope of targets) {
+        if (scope && this.options.ownerActive && !await this.options.ownerActive(scope)) continue;
         const reminders = await this.store.claimDue(scope, now, batchSize, this.options.leaseMs ?? 30_000); claimed += reminders.length;
         for (const reminder of reminders) {
-          const work = this.project(reminder).then(() => { projected += 1; }, async error => {
+          const send = !scope && this.options.ownerActive
+            ? this.options.ownerActive({ owner: reminder.owner, tenantId: reminder.tenantId }).then(active => { if (!active) throw new Error('成员已停用'); return this.project(reminder); })
+            : this.project(reminder);
+          const work = send.then(() => { projected += 1; }, async error => {
             const scope = { owner: reminder.owner, tenantId: reminder.tenantId };
             // A lease may expire while a slow sink is still delivering. The
             // second worker can safely lose the mark race after the first one
