@@ -424,6 +424,8 @@ function settingText(taskKind: string, skill: SkillProfileView | undefined, mode
 
 export class ConversationService implements LifeThreadInbox {
   writeGate?: <T>(id: string, scope: Ownership, work: () => Promise<T>) => Promise<T>;
+  /** Whether a person may start anything now (stage 4b). Routines, webhooks, channels and Bot proposals ask here. */
+  ownerActive?: (scope: Ownership) => Promise<boolean>;
   /** Bots other people opened to this scope (stage 3c). Without it no conversation can be with someone else's Bot. */
   openBots?: OpenBots;
   constructor(private store: ConversationStore, private runs: RunRepository, private threads: ThreadService, private brain: GovernedBrain | undefined = undefined, private rsi: RsiService | undefined = undefined, private machines: ((runId: string) => Promise<{ state: 'present' | 'released'; ready: boolean } | undefined>) | undefined = undefined, private bots: Pick<OwnedBotStore, 'list'> | undefined = undefined, private threadIndex: ConversationThreadIndex | undefined = undefined) {}
@@ -1272,6 +1274,8 @@ export class ConversationService implements LifeThreadInbox {
 
   /** The person's life thread, created on first use by a channel or a routine. */
   private async lifeThread(agentId: string, title: string, scope: Ownership): Promise<Conversation> {
+    // Every background way in (routine, webhook, channel message, a Bot's proposal) comes through here.
+    if (this.ownerActive && !await this.ownerActive(scope)) throw new Conflict('成员已停用：这个人现在不能用 AEEIS。');
     const all = await this.store.list(scope);
     const existing = all.find(item => item.agentId === agentId);
     // Routines, channels and Bot proposals run in the Bot owner's scope; a Bot someone opened to you is not reachable from them.

@@ -447,6 +447,8 @@ export class DockerSandbox {
     const created = await this.command(['volume', 'create', '--label', `aeeis.owner=${this.owner}`, '--label', 'aeeis.sandbox=2', ...(principal ? ['--label', `aeeis.principal=${principal}`] : []), volume], 8000);
     if (created.code !== 0) throw new SandboxError('Cannot create workspace volume');
   }
+  /** Every Run this user (by the hash AEEIS labels machines with) has a machine for on this host's records. */
+  machinesOf(principal: string): Promise<Set<string>> { return this.liveMachines(principal, ''); }
   /** The Runs this user has machines for on any host, apart from `runId`. Read from the shared records, without Docker. */
   private async liveMachines(principal: string, runId: string): Promise<Set<string>> {
     let names: string[];

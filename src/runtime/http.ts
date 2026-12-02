@@ -85,6 +85,7 @@ import { createWorkGrantSchema, WorkGrantConflict, WorkGrantNotFound, workGrantR
 import type { GrantLedger } from '../agent-ledger.js';
 import { DeviceSessionConflict, DeviceSessionNotFound, deviceCapabilitySchema, deviceIdSchema, type DeviceSessionRepository } from '../device-sessions.js';
 import { botAutonomySchema, botOpenAudienceSchema, OPEN_RUN_LIMIT_DEFAULT, OwnedBotConflict, OwnedBotNotFound, OWNED_BOT_COLORS, OWNED_BOT_MARKS, visibleOwnedBot, type OwnedBotStore } from '../owned-bots.js';
+import { InMemoryPersonUsageStore, PersonQuota, ROOM_OWNER_SUSPENDED, SUSPENDED_NOTE, dailyTokenLimitSchema } from '../person-quota.js';
 import { checkOpenTools, InMemoryOpenBotUsageStore, openAccess, openBotCard, OpenBotRefusal, OpenBots, openToolChoices, usageMonth, type OpenBotUsageStore } from '../open-bots.js';
 import { releaseHeldBotTasks } from '../release-owned-bot.js';
 import type { HostWait, MachineView } from '../docker-sandbox.js';
@@ -107,7 +108,11 @@ interface RunComputer {
   deliverables?(runId: string): Promise<{ savedSite: boolean; sourceArchive: boolean }>;
   savedSiteFile?(runId: string, path: string): Promise<{ body: Buffer; type: string } | undefined>;
 }
-interface Options { /** Sends invite mails (SMTP). Without it the inviting page shows a sentence to pass on instead. */ mailer?: Mailer; runComputer?: RunComputer; previewProxy?: PreviewProxy; taskBoardControls?: TaskBoardStore; conversationStore?: ConversationStore; chatSummaries?: ChatSummaryService; conversationThreads?: ConversationThreadIndex; botDialogues?: BotDialogueStore; threadContextBudgetBytes?: number; localToolDefaults?: string[]; demoMode?: boolean; repository: RunRepository; engine?: AgentEngine; dispatcher?: Dispatcher; token?: string; workerToken?: string; trustedHosts?: string[]; publicHosts?: string[]; trustedOrigins?: string[]; agentEndpointHosts?: string[]; principalTokens?: Record<string, Principal>; principalResolver?: PrincipalResolver; googleSignIn?: GoogleSignIn; authMode?: string; brain?: GovernedBrain; brainStore?: BrainPersistence; brainSemanticIndex?: BrainSemanticIndexMaintenance; rsi?: RsiService; rsiProposalSynthesis?: DurableRsiProposalSynthesis; rsiHarness?: RsiEvaluationHarness; rsiAutomation?: { status(): unknown }; skills?: SkillGovernance; tools?: ToolGateway; runMachines?: (runId: string) => Promise<{ state: 'present'; ready: boolean } | { state: 'released'; ready: false } | undefined>; knowledge?: KnowledgeEmbeddingMaintenance; knowledgeProvider?: KnowledgeProvider; projectSourcesProvider?: ProjectSourceProvider; collaboration?: CollaborationService; collaborationTriggers?: CollaborationTriggerService; projection?: ProjectionOutbox; projectionSink?: ProjectionSink; domain?: AeeisService; taskScheduler?: TaskScheduler; reminders?: ReminderStore; reminderPump?: Pick<ReminderPump, 'advance'>; competitionRunner?: CandidateRunner; competitionEvaluator?: IndependentEvaluator; competitionEvaluatorAgentId?: string; debateRunner?: { run(id: string, scope?: Ownership): Promise<DebateRecord> }; feishuDebateIngress?: FeishuDebateIngress; hermesDebateIngress?: HermesDebateIngress; agentDirectory?: AgentDirectoryPort; grantLedger?: GrantLedger; principalDirectory?: PrincipalDirectory; channelIdentityResolver?: ChannelIdentityResolver; sessionEvents?: SessionEventService; actionPolicies?: ActionPolicyStore; workGrants?: WorkGrantStore; routines?: RoutineStore; feishuLife?: { routes: FeishuLifeRoute[]; encryptKey: string; verificationToken?: string }; deviceSessions?: DeviceSessionRepository; uiEvents?: UiEventCountStore; push?: { store: PushStore; webPublicKey?: string; channels: PushChannel[] }; ownedBots?: OwnedBotStore; openBotUsage?: OpenBotUsageStore; machineTools?: string[]; globalBudget?: { ledger: GlobalBudgetLedger; select: GlobalBudgetSelector }; readinessCheckTimeoutMs?: number; readinessCacheTtlMs?: number; readinessLastGoodGraceMs?: number; readinessToolsGraceMs?: number; readinessToolsTimeoutMs?: number; readinessToolsRefreshMs?: number; readinessToolsLastGoodMs?: number; maxSseConnections?: number; tenantMembers?: TenantMembers; privacy?: PrivacyPageOptions }
+interface Options { /** Sends invite mails (SMTP). Without it the inviting page shows a sentence to pass on instead. */ mailer?: Mailer; runComputer?: RunComputer; previewProxy?: PreviewProxy; taskBoardControls?: TaskBoardStore; conversationStore?: ConversationStore; chatSummaries?: ChatSummaryService; conversationThreads?: ConversationThreadIndex; botDialogues?: BotDialogueStore; threadContextBudgetBytes?: number; localToolDefaults?: string[]; demoMode?: boolean; repository: RunRepository; engine?: AgentEngine; dispatcher?: Dispatcher; token?: string; workerToken?: string; trustedHosts?: string[]; publicHosts?: string[]; trustedOrigins?: string[]; agentEndpointHosts?: string[]; principalTokens?: Record<string, Principal>; principalResolver?: PrincipalResolver; googleSignIn?: GoogleSignIn; authMode?: string; brain?: GovernedBrain; brainStore?: BrainPersistence; brainSemanticIndex?: BrainSemanticIndexMaintenance; rsi?: RsiService; rsiProposalSynthesis?: DurableRsiProposalSynthesis; rsiHarness?: RsiEvaluationHarness; rsiAutomation?: { status(): unknown }; skills?: SkillGovernance; tools?: ToolGateway; runMachines?: (runId: string) => Promise<{ state: 'present'; ready: boolean } | { state: 'released'; ready: false } | undefined>; knowledge?: KnowledgeEmbeddingMaintenance; knowledgeProvider?: KnowledgeProvider; projectSourcesProvider?: ProjectSourceProvider; collaboration?: CollaborationService; collaborationTriggers?: CollaborationTriggerService; projection?: ProjectionOutbox; projectionSink?: ProjectionSink; domain?: AeeisService; taskScheduler?: TaskScheduler; reminders?: ReminderStore; reminderPump?: Pick<ReminderPump, 'advance'>; competitionRunner?: CandidateRunner; competitionEvaluator?: IndependentEvaluator; competitionEvaluatorAgentId?: string; debateRunner?: { run(id: string, scope?: Ownership): Promise<DebateRecord> }; feishuDebateIngress?: FeishuDebateIngress; hermesDebateIngress?: HermesDebateIngress; agentDirectory?: AgentDirectoryPort; grantLedger?: GrantLedger; principalDirectory?: PrincipalDirectory; channelIdentityResolver?: ChannelIdentityResolver; sessionEvents?: SessionEventService; actionPolicies?: ActionPolicyStore; workGrants?: WorkGrantStore; routines?: RoutineStore; feishuLife?: { routes: FeishuLifeRoute[]; encryptKey: string; verificationToken?: string }; deviceSessions?: DeviceSessionRepository; uiEvents?: UiEventCountStore; push?: { store: PushStore; webPublicKey?: string; channels: PushChannel[] }; ownedBots?: OwnedBotStore; openBotUsage?: OpenBotUsageStore; machineTools?: string[]; globalBudget?: { ledger: GlobalBudgetLedger; select: GlobalBudgetSelector }; readinessCheckTimeoutMs?: number; readinessCacheTtlMs?: number; readinessLastGoodGraceMs?: number; readinessToolsGraceMs?: number; readinessToolsTimeoutMs?: number; readinessToolsRefreshMs?: number; readinessToolsLastGoodMs?: number; maxSseConnections?: number; tenantMembers?: TenantMembers; privacy?: PrivacyPageOptions;
+  /** Each person's daily model allowance and usage (stage 4b). Without it an in-memory one is used. */
+  personQuota?: PersonQuota;
+  /** Releases every Bot computer one person holds, when they are suspended (stage 4b). Returns how many. */
+  releaseMachines?: (scope: Ownership) => Promise<number> }
 function matches(expected: string | undefined, received: string | undefined): boolean {
   if (!expected || !received) return false;
   const a = Buffer.from(`Bearer ${expected}`), b = Buffer.from(received);
@@ -200,21 +205,35 @@ export function buildApp(options: Options) {
   // Members and invites admit people too (stage 4a); the allow-list still wins.
   options.googleSignIn?.connectMembers(tenantMembers);
   const personName = (principalId: string, tenantId: string): Promise<string | undefined> => tenantMembers.label(principalId, tenantId);
+  // Stage 4b: whether a person may use AEEIS now. Every entry asks this, not only the HTTP session: see memberActive's users.
+  const memberActive = (scope: Ownership): Promise<boolean> => tenantMembers.active(scope);
+  const personQuota = options.personQuota ?? new PersonQuota(new InMemoryPersonUsageStore(), tenantMembers);
+  if (options.engine && !options.engine.personQuota) options.engine.personQuota = personQuota;
+  if (conversations) conversations.ownerActive = memberActive;
   const dialogues = conversations && options.conversationStore && options.domain && options.sessionEvents
     ? new BotDialogueService(options.botDialogues ?? new InMemoryBotDialogueStore(), conversations, options.conversationStore, options.domain, options.sessionEvents, options.ownedBots, personName) : undefined;
   const dialogueService = () => { if (!dialogues) throw new Conflict('Bot dialogue routing is not configured'); return dialogues; };
   // Stage 3c: Bots other people in this tenant opened to someone. One port for both conversation services.
   const openBots = options.ownedBots ? new OpenBots(options.ownedBots, options.openBotUsage ?? new InMemoryOpenBotUsageStore(), new Set(options.machineTools ?? []), personName) : undefined;
+  if (openBots) openBots.ownerActive = memberActive;
   if (conversations && openBots) conversations.openBots = openBots;
   if (dialogues && openBots) dialogues.openBots = openBots;
-  if (dialogues) {
-    conversations!.writeGate = (id, scope, work) => dialogues.conversationWrite(id, scope, work);
-    options.sessionEvents!.writeGate = (id, actor, tenant, work) => dialogues.roomWrite(id, actor, tenant, work);
-    options.domain!.roomMutationGate = (id, actor, tenant, work) => dialogues.roomWrite(id, actor, tenant, work);
-  }
+  if (dialogues) conversations!.writeGate = (id, scope, work) => dialogues.conversationWrite(id, scope, work);
+  // A group whose owner is suspended stays readable but takes no writes from anyone (stage 4b): 「群主已停用」.
+  const roomOwnerSuspended = async (roomId: string, actor: string, tenantId: string): Promise<boolean> => {
+    if (!options.domain) return false;
+    const room = await options.domain.getRoomForPrincipal(roomId, actor, tenantId);
+    return !await memberActive({ owner: room.owner ?? 'owner', tenantId: room.tenantId ?? tenantId });
+  };
+  const roomGate = async <T>(roomId: string, actor: string, tenantId: string, work: () => Promise<T>): Promise<T> => {
+    if (await roomOwnerSuspended(roomId, actor, tenantId)) throw new Conflict(ROOM_OWNER_SUSPENDED);
+    return dialogues ? dialogues.roomWrite(roomId, actor, tenantId, work) : work();
+  };
+  if (options.sessionEvents) options.sessionEvents.writeGate = roomGate;
+  if (options.domain) options.domain.roomMutationGate = roomGate;
 
   const feishuLife = options.feishuLife && conversations
-    ? new FeishuChannelIngress({ ...options.feishuLife, inbox: conversations, ...(options.channelIdentityResolver ? { channelIdentityResolver: options.channelIdentityResolver } : {}) })
+    ? new FeishuChannelIngress({ ...options.feishuLife, inbox: conversations, ownerActive: memberActive, ...(options.channelIdentityResolver ? { channelIdentityResolver: options.channelIdentityResolver } : {}) })
     : undefined;
   // Routine Runs start on the person's life thread. Origin, goal and materials are set here, never by the routine's options.
   const routines = options.routines && conversations
@@ -231,6 +250,7 @@ export function buildApp(options: Options) {
       return started;
     }, {
       webhooksEnabled: process.env.AEEIS_ROUTINE_WEBHOOKS_ENABLED === '1',
+      ownerActive: memberActive,
       runActive: async (runId, scope) => {
         try { return !['succeeded', 'failed', 'cancelled'].includes((await options.repository.get(runId, scope)).status); }
         catch (error) { if (error instanceof NotFound) return false; throw error; }
@@ -309,6 +329,7 @@ export function buildApp(options: Options) {
       notifyRun: async (runId, scope) => { const run = await options.repository.get(runId, scope); if (isBootRecoverableRun(run.status)) await notify(run.id); },
       ...(process.env.AEEIS_BOT_HANDOFF_MAX_TURNS ? { handoffMaxTurns: Number(process.env.AEEIS_BOT_HANDOFF_MAX_TURNS) } : {}),
       personName,
+      ownerActive: memberActive,
       log: (message, detail) => console.error(message, detail ?? ''),
     })
     : undefined;
@@ -318,11 +339,16 @@ export function buildApp(options: Options) {
   const tokenResolver = options.principalResolver ?? staticPrincipalResolver(options.principalTokens);
   // With Google sign-in, people use the signed session cookie. Machines (a metrics scraper, scripts) may use their own
   // principal tokens; a request that sends a bearer is judged by that bearer alone and never falls back to a cookie.
-  const resolvePrincipal: (authorization: string | undefined, cookie: string | undefined) => Principal | undefined | Promise<Principal | undefined> = googleSignIn
+  const resolveIdentity: (authorization: string | undefined, cookie: string | undefined) => Principal | undefined | Promise<Principal | undefined> = googleSignIn
     ? (authorization, cookie) => authorization !== undefined
       ? (options.principalTokens !== undefined ? tokenResolver(authorization) : undefined)
       : googleSignIn.session(cookie).then(session => session?.principal)
     : authorization => tokenResolver(authorization);
+  // Every way in (Google session, AEEIS_PRINCIPAL_TOKENS, OIDC) ends here: a suspended member reads as signed out.
+  const resolvePrincipal = async (authorization: string | undefined, cookie: string | undefined): Promise<Principal | undefined> => {
+    const principal = await resolveIdentity(authorization, cookie);
+    return principal && await memberActive({ owner: principal.id, tenantId: principal.tenantId }) ? principal : undefined;
+  };
   const trustedHosts = new Set((options.trustedHosts ?? []).map(host => host.trim().toLowerCase()).filter(Boolean));
   const publicHosts = new Set((options.publicHosts ?? []).map(host => host.trim().toLowerCase()).filter(Boolean));
   const trustedOrigins = new Set((options.trustedOrigins ?? []).map(origin => origin.trim()).filter(Boolean));
@@ -1101,7 +1127,7 @@ export function buildApp(options: Options) {
     const items = [];
     for (const bot of bots) {
       const open = openAccess(bot, scope);
-      if (open) items.push(openBotCard(bot, open, await openBots.ownerName(bot.owner, bot.tenantId)));
+      if (open && await memberActive({ owner: bot.owner, tenantId: bot.tenantId })) items.push(openBotCard(bot, open, await openBots.ownerName(bot.owner, bot.tenantId)));
     }
     return { items };
   });
@@ -1173,7 +1199,11 @@ export function buildApp(options: Options) {
   });
   app.get<{ Params: { id: string } }>('/api/rooms/:id', async request => {
     if (!options.domain) throw new Error('Goal service is not configured');
-    const principal = principalOf(request); return options.domain.getRoomForPrincipal(request.params.id, principal.id, principal.tenantId);
+    const principal = principalOf(request);
+    const room = await options.domain.getRoomForPrincipal(request.params.id, principal.id, principal.tenantId);
+    // Stage 4b: the page says 「群主已停用」 and offers no composer.
+    const ownerSuspended = !await memberActive({ owner: room.owner ?? 'owner', tenantId: room.tenantId ?? principal.tenantId });
+    return ownerSuspended ? { ...room, ownerSuspended: true, ownerSuspendedNote: ROOM_OWNER_SUSPENDED } : room;
   });
   app.get<{ Params: { id: string } }>('/api/rooms/:id/goals', async request => {
     if (!options.domain) throw new Error('Goal service is not configured');
@@ -1194,6 +1224,26 @@ export function buildApp(options: Options) {
       return { ...member, displayName: bot.name };
     }));
   });
+  /** What suspending someone stops at once: their unfinished Runs and their Bot computers. Nothing is deleted. */
+  async function suspendEffects(scope: Ownership): Promise<{ cancelledRuns: number; releasedMachines: number }> {
+    let cancelledRuns = 0;
+    for (const run of await options.repository.list(scope)) {
+      if (['succeeded', 'failed', 'cancelled'].includes(run.status)) continue;
+      try {
+        if (options.engine) { if (await options.engine.cancelForSuspension(run.id, scope)) cancelledRuns += 1; continue; }
+        let changed = false;
+        await options.repository.mutate(run.id, current => {
+          if (['succeeded', 'failed', 'cancelled'].includes(current.status)) return;
+          current.status = 'cancelled'; current.error = SUSPENDED_NOTE; changed = true;
+          event(current, 'run.cancelled'); event(current, 'run.member_suspended', { reason: SUSPENDED_NOTE });
+        }, scope);
+        if (changed) cancelledRuns += 1;
+      } catch (error) { console.error('AEEIS: could not cancel a Run of a suspended person', run.id, error instanceof Error ? error.message : error); }
+    }
+    const releasedMachines = await (options.releaseMachines?.(scope) ?? Promise.resolve(0))
+      .catch(error => { console.error('AEEIS: could not release machines of a suspended person', error instanceof Error ? error.message : error); return 0; });
+    return { cancelledRuns, releasedMachines };
+  }
   // The people of the viewer's tenant (stage 3a), and since stage 4a the invites: an administrator invites an address,
   // and the Google account that proves it owns that address joins. Invites need Google sign-in to prove the address.
   const memberProblem = (reply: FastifyReply, error: unknown) => {
@@ -1204,13 +1254,63 @@ export function buildApp(options: Options) {
   app.get('/api/members', async request => {
     const principal = principalOf(request);
     const admin = isTenantAdmin(principal);
+    const members = await tenantMembers.list(principal);
+    // Stage 4b: tokens and Runs today and this month (UTC), and each person's daily limit. No content, ever.
+    // An administrator sees everyone's; anyone else only their own.
+    const counted = await personQuota.usage(principal.tenantId, admin ? undefined : principal.id);
+    const defaultLimit = await tenantMembers.defaultDailyTokenLimit(principal.tenantId);
+    const empty = { tokens: 0, runs: 0 };
+    const usage = Object.fromEntries(members.filter(member => admin || member.isSelf).map(member => {
+      const line = counted.get(member.principalId);
+      return [member.principalId, { today: line?.today ?? empty, month: line?.month ?? empty, dailyTokenLimit: member.dailyTokenLimit ?? defaultLimit }];
+    }));
     return {
       canName: canNameMembers(principal), canInvite: admin && googleSignIn !== undefined, signIn: googleSignIn ? 'google' : 'token',
       // Whether an invite also sends a mail, so the page says the right thing.
       ...(admin && googleSignIn ? { inviteMail: options.mailer !== undefined } : {}),
       ...(admin && googleSignIn ? { address: googleSignIn.publicAddress() } : {}),
-      members: await tenantMembers.list(principal), invites: await tenantMembers.invites(principal),
+      canManage: admin, defaultDailyTokenLimit: defaultLimit, usage,
+      members, invites: await tenantMembers.invites(principal),
     };
+  });
+  /**
+   * Suspend someone or bring them back (stage 4b). Suspending also cancels the person's running and pending-approval
+   * Runs (recorded as 「成员已停用」) and releases their Bot computers. Their opened Bots read as closed and the groups
+   * they own as read-only while they are suspended; restoring brings both back as they were.
+   */
+  app.put<{ Params: { principalId: string } }>('/api/members/:principalId/status', async (request, reply) => {
+    const principal = principalOf(request);
+    if (!isTenantAdmin(principal)) return reply.code(403).send({ error: '只有管理员能停用或恢复成员' });
+    try {
+      const body = z.object({ status: z.enum(['active', 'suspended']) }).strict().parse(request.body);
+      const member = await tenantMembers.setStatus(principal, request.params.principalId, body.status);
+      if (body.status === 'active') return { member, cancelledRuns: 0, releasedMachines: 0 };
+      return { member, ...await suspendEffects({ owner: member.principalId, tenantId: principal.tenantId }) };
+    } catch (error) { return memberProblem(reply, error); }
+  });
+  /** One person's daily token limit; null goes back to the tenant default. Takes effect at the next model call. */
+  app.put<{ Params: { principalId: string } }>('/api/members/:principalId/limit', async (request, reply) => {
+    const principal = principalOf(request);
+    if (!isTenantAdmin(principal)) return reply.code(403).send({ error: '只有管理员能改额度' });
+    try {
+      const body = z.object({ dailyTokenLimit: z.union([dailyTokenLimitSchema, z.null()]) }).strict().parse(request.body);
+      return await tenantMembers.setDailyTokenLimit(principal, request.params.principalId, body.dailyTokenLimit ?? undefined);
+    } catch (error) {
+      if (error instanceof z.ZodError) return reply.code(400).send({ error: '上限要是 1 到 1 万亿之间的整数。' });
+      return memberProblem(reply, error);
+    }
+  });
+  /** The tenant's default daily token limit; null goes back to 300,000,000. */
+  app.put('/api/members-limit', async (request, reply) => {
+    const principal = principalOf(request);
+    if (!isTenantAdmin(principal)) return reply.code(403).send({ error: '只有管理员能改额度' });
+    try {
+      const body = z.object({ dailyTokenLimit: z.union([dailyTokenLimitSchema, z.null()]) }).strict().parse(request.body);
+      return { defaultDailyTokenLimit: await tenantMembers.setDefaultDailyTokenLimit(principal, body.dailyTokenLimit ?? undefined) };
+    } catch (error) {
+      if (error instanceof z.ZodError) return reply.code(400).send({ error: '上限要是 1 到 1 万亿之间的整数。' });
+      return memberProblem(reply, error);
+    }
   });
   app.post('/api/members/invites', async (request, reply) => {
     const principal = principalOf(request);
@@ -2215,6 +2315,8 @@ export function buildApp(options: Options) {
       let pending: Awaited<ReturnType<typeof readEvents>> | undefined = initialPage;
       for (;;) {
         if (closed) return;
+        // A stream opened before a suspension ends within the member cache's few seconds (stage 4b).
+        if (!await memberActive({ owner: principal.id, tenantId: principal.tenantId }).catch(() => true)) { yield `event: signed_out\ndata: ${JSON.stringify({ reason: SUSPENDED_NOTE })}\n\n`; return; }
         const page = pending;
         pending = undefined;
         const nextPage = page ?? await scrubPage(await readEvents.call(options.repository, request.params.id, runScope, query.limit, cursor));

@@ -1773,6 +1773,9 @@ body.gb.conversation-mode #conversation-status:empty, body.gb.conversation-mode 
 .member-tag[data-tone="pending"] { border-color: #e4d0a4; color: #8a5a12; background: #fbf6ea; }
 .member-tag[data-tone="admin"] { border-color: #b7d4c4; color: #1f6b45; background: #f3faf6; }
 .member-actions { grid-column: 2; display: flex; gap: 8px; flex-wrap: wrap; }
+.member-usage { grid-column: 2; color: var(--muted, #737373); font-size: 0.85rem; }
+.member-limit { grid-column: 2; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.member-limit input { width: 12em; }
 
 /* 消息: one list of Bots and group chats. The avatar opens the profile; a small corner mark says Bot. */
 .chat-avatar { position: relative; display: inline-grid; width: 28px; height: 28px; cursor: pointer; }

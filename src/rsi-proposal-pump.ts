@@ -22,7 +22,7 @@ export interface ImprovementSignal {
   runId: string; eventId: string; owner: string; tenantId: string; sourceRefs: string[];
   reason: string; occurredAt: string; proposal?: RsiProposal;
 }
-export interface RsiProposalPumpOptions { maxSignalsPerPass?: number; lowConfidenceThreshold?: number; claimLeaseMs?: number; claimStore?: RsiProposalClaimStore; synthesis?: DurableRsiProposalSynthesis; scanCursorStore?: RunScanCursorStore; scanCursorName?: string; scanPageSize?: number; scanIdle?: RunScanIdleGate; onError?: (error: unknown, run: AgentRun, event: Event) => void }
+export interface RsiProposalPumpOptions { maxSignalsPerPass?: number; lowConfidenceThreshold?: number; claimLeaseMs?: number; claimStore?: RsiProposalClaimStore; synthesis?: DurableRsiProposalSynthesis; scanCursorStore?: RunScanCursorStore; scanCursorName?: string; scanPageSize?: number; scanIdle?: RunScanIdleGate; onError?: (error: unknown, run: AgentRun, event: Event) => void; /** Stage 4b: a suspended person's signals are skipped. */ ownerActive?: (scope: { owner: string; tenantId: string }) => Promise<boolean> }
 export interface RsiProposalPumpResult { inspected: number; signalled: number; proposed: number; skipped: number; failed: number }
 
 function validRef(value: string): boolean { return value.length > 0 && value.length <= 200; }
@@ -75,6 +75,7 @@ export function improvementSignalsForRun(run: AgentRun, threshold = 0.5): Improv
 export class RsiProposalPump {
   private inFlight: Promise<RsiProposalPumpResult> | undefined;
   private cursor = 0;
+  private readonly ownerActive: RsiProposalPumpOptions['ownerActive'];
   private readonly maxSignalsPerPass: number;
   private readonly threshold: number;
   private readonly onError: NonNullable<RsiProposalPumpOptions['onError']>;
@@ -90,6 +91,7 @@ export class RsiProposalPump {
     this.claimLeaseMs = options.claimLeaseMs ?? 30_000;
     if (!Number.isInteger(this.claimLeaseMs) || this.claimLeaseMs < 1000 || this.claimLeaseMs > 86_400_000) throw new Error('claimLeaseMs must be between 1000 and 86400000');
     this.claimStore = options.claimStore;
+    this.ownerActive = options.ownerActive;
     this.synthesis = options.synthesis;
     this.scanner = options.scanCursorStore && this.repository.scanPage
       ? new RunEventScanner(this.repository, options.scanCursorStore, options.scanCursorName ?? 'rsi-proposal-pump', options.scanPageSize ?? 25, { useEventProjection: true, ...(options.scanIdle ? { idle: options.scanIdle } : {}) })
@@ -123,6 +125,7 @@ export class RsiProposalPump {
       const current = pending[(start + offset) % pending.length]!;
       result.signalled += 1;
       const scope = { owner: current.run.owner, tenantId: current.run.tenantId ?? 'local' };
+      if (this.ownerActive && !await this.ownerActive(scope).catch(() => true)) { result.skipped += 1; continue; }
       let claimToken: string | undefined;
       try {
         if (this.claimStore) {

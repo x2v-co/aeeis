@@ -7,8 +7,9 @@ import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { createPostgresPool, withSystemScope } from './adapters/postgres-pool.js';
 import { openAggregate, pick, sealAggregate } from './content-encryption.js';
 import { addressKey, InMemoryMemberIndex, liveInvite, memberStatusSchema, tenantRoleSchema, type AccountRow, type MemberIndex, type MemberStatus, type TenantRole } from './member-index.js';
-import type { Principal } from './security/principal.js';
+import type { Ownership, Principal } from './security/principal.js';
 import type { PrincipalDirectory, PrincipalDirectoryEntry } from './security/principal-directory.js';
+import { DEFAULT_DAILY_TOKEN_LIMIT, dailyTokenLimitSchema, type PersonLimits } from './person-quota.js';
 
 /**
  * The people of a tenant. Stage 3a remembered what AEEIS learns about the people configuration lets in. Stage 4a
@@ -37,6 +38,11 @@ const recordSchema = z.object({
   inviteId: inviteIdSchema.optional(),
   /** The Google account this person signs in with, to keep the sign-in index in step with this record. */
   sub: z.string().min(1).max(500).optional(),
+  /** This person's own daily model token limit (stage 4b). Without it the tenant default applies. */
+  dailyTokenLimit: dailyTokenLimitSchema.optional(),
+  /** When and by whom this person was last suspended (stage 4b). Kept after a restore, for the record. */
+  suspendedAt: z.string().optional(),
+  suspendedBy: identity.optional(),
   firstSignInAt: z.string().optional(),
   lastSignInAt: z.string().optional(),
   updatedAt: z.string(),
@@ -57,6 +63,14 @@ const inviteSchema = z.object({
   updatedAt: z.string(),
 }).strict();
 export type TenantInvite = z.infer<typeof inviteSchema>;
+/** Settings an administrator sets for the whole tenant (stage 4b). */
+const settingsSchema = z.object({
+  tenantId: identity,
+  /** Each person's daily model token limit when they have none of their own. Default 300,000,000. */
+  dailyTokenLimit: dailyTokenLimitSchema.optional(),
+  updatedAt: z.string(),
+}).strict();
+export type TenantSettings = z.infer<typeof settingsSchema>;
 export interface SignInFacts { email: string; googleName?: string | undefined; via: 'listed' | 'domain' | 'invite'; sub?: string | undefined }
 
 export interface TenantMemberStore {
@@ -70,6 +84,9 @@ export interface TenantMemberStore {
   listInvites(tenantId: string): Promise<TenantInvite[]>;
   getInvite(tenantId: string, inviteId: string): Promise<TenantInvite | undefined>;
   updateInvite(tenantId: string, inviteId: string, change: (current: TenantInvite | undefined) => TenantInvite): Promise<TenantInvite>;
+  /** The tenant's own settings, or undefined when none were ever set. */
+  getSettings(tenantId: string): Promise<TenantSettings | undefined>;
+  updateSettings(tenantId: string, change: (current: TenantSettings | undefined) => TenantSettings): Promise<TenantSettings>;
   /** Runs `work` while no other holder of the same tenant's lock runs, across every process sharing this store. */
   lockTenant?<T>(tenantId: string, work: () => Promise<T>): Promise<T>;
   close?(): Promise<void>;
@@ -94,6 +111,11 @@ function checked(next: TenantMemberRecord, tenantId: string, principalId: string
   if (!sameRow(parsed, tenantId, principalId)) throw new Error('A tenant member record cannot move to another tenant or person');
   return parsed;
 }
+function checkedSettings(next: TenantSettings, tenantId: string): TenantSettings {
+  const parsed = settingsSchema.parse(next);
+  if (parsed.tenantId !== tenantId) throw new Error('Tenant settings cannot move to another tenant');
+  return parsed;
+}
 function checkedInvite(next: TenantInvite, tenantId: string, inviteId: string): TenantInvite {
   const parsed = inviteSchema.parse(next);
   if (!sameInvite(parsed, tenantId, inviteId)) throw new Error('An invite cannot move to another tenant');
@@ -103,7 +125,14 @@ function checkedInvite(next: TenantInvite, tenantId: string, inviteId: string): 
 export class InMemoryTenantMemberStore implements TenantMemberStore {
   protected rows: TenantMemberRecord[] = [];
   protected invites: TenantInvite[] = [];
+  protected settings: TenantSettings[] = [];
   private readonly locks = new TenantQueue();
+  async getSettings(tenantId: string): Promise<TenantSettings | undefined> { const row = this.settings.find(item => item.tenantId === tenantId); return row ? structuredClone(row) : undefined; }
+  async updateSettings(tenantId: string, change: (current: TenantSettings | undefined) => TenantSettings): Promise<TenantSettings> {
+    const next = checkedSettings(change(await this.getSettings(tenantId)), tenantId);
+    this.settings = [...this.settings.filter(row => row.tenantId !== tenantId), next];
+    return structuredClone(next);
+  }
   lockTenant<T>(tenantId: string, work: () => Promise<T>): Promise<T> { return this.locks.run(tenantId, work); }
   async list(tenantId: string): Promise<TenantMemberRecord[]> { return structuredClone(this.rows.filter(row => row.tenantId === tenantId)); }
   async get(tenantId: string, principalId: string): Promise<TenantMemberRecord | undefined> { const row = this.rows.find(item => sameRow(item, tenantId, principalId)); return row ? structuredClone(row) : undefined; }
@@ -124,6 +153,7 @@ export class InMemoryTenantMemberStore implements TenantMemberStore {
 export class JsonTenantMemberStore implements TenantMemberStore {
   private rows: TenantMemberRecord[] = [];
   private invites: TenantInvite[] = [];
+  private settings: TenantSettings[] = [];
   private loaded = false;
   private queue: Promise<unknown> = Promise.resolve();
   private readonly locks = new TenantQueue();
@@ -139,7 +169,7 @@ export class JsonTenantMemberStore implements TenantMemberStore {
       await this.load();
       const current = this.rows.find(item => sameRow(item, tenantId, principalId));
       const next = checked(change(current ? structuredClone(current) : undefined), tenantId, principalId);
-      await this.save([...this.rows.filter(row => !sameRow(row, tenantId, principalId)), next], this.invites);
+      await this.save([...this.rows.filter(row => !sameRow(row, tenantId, principalId)), next], this.invites, this.settings);
       return structuredClone(next);
     });
   }
@@ -150,7 +180,17 @@ export class JsonTenantMemberStore implements TenantMemberStore {
       await this.load();
       const current = this.invites.find(item => sameInvite(item, tenantId, inviteId));
       const next = checkedInvite(change(current ? structuredClone(current) : undefined), tenantId, inviteId);
-      await this.save(this.rows, [...this.invites.filter(row => !sameInvite(row, tenantId, inviteId)), next]);
+      await this.save(this.rows, [...this.invites.filter(row => !sameInvite(row, tenantId, inviteId)), next], this.settings);
+      return structuredClone(next);
+    });
+  }
+  async getSettings(tenantId: string): Promise<TenantSettings | undefined> { await this.init(); const row = this.settings.find(item => item.tenantId === tenantId); return row ? structuredClone(row) : undefined; }
+  async updateSettings(tenantId: string, change: (current: TenantSettings | undefined) => TenantSettings): Promise<TenantSettings> {
+    return this.serial(async () => {
+      await this.load();
+      const current = this.settings.find(item => item.tenantId === tenantId);
+      const next = checkedSettings(change(current ? structuredClone(current) : undefined), tenantId);
+      await this.save(this.rows, this.invites, [...this.settings.filter(row => row.tenantId !== tenantId), next]);
       return structuredClone(next);
     });
   }
@@ -158,19 +198,20 @@ export class JsonTenantMemberStore implements TenantMemberStore {
   private async load(): Promise<void> {
     if (this.loaded) return;
     try {
-      const raw = JSON.parse(await readFile(this.path, 'utf8')) as { members?: unknown; invites?: unknown };
+      const raw = JSON.parse(await readFile(this.path, 'utf8')) as { members?: unknown; invites?: unknown; settings?: unknown };
       this.rows = z.array(recordSchema).parse(raw.members ?? []);
       this.invites = z.array(inviteSchema).parse(raw.invites ?? []);
+      this.settings = z.array(settingsSchema).parse(raw.settings ?? []);
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     this.loaded = true;
   }
-  private async save(rows: TenantMemberRecord[], invites: TenantInvite[]): Promise<void> {
+  private async save(rows: TenantMemberRecord[], invites: TenantInvite[], settings: TenantSettings[]): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
     const temp = `${this.path}.${randomUUID()}.tmp`;
     try {
       const file = await open(temp, 'wx', 0o600);
-      try { await file.writeFile(`${JSON.stringify({ members: rows, invites })}\n`); await file.sync(); } finally { await file.close(); }
-      await rename(temp, this.path); this.rows = rows; this.invites = invites;
+      try { await file.writeFile(`${JSON.stringify({ members: rows, invites, ...(settings.length ? { settings } : {}) })}\n`); await file.sync(); } finally { await file.close(); }
+      await rename(temp, this.path); this.rows = rows; this.invites = invites; this.settings = settings;
     } finally { await unlink(temp).catch(() => undefined); }
   }
 }
@@ -188,6 +229,8 @@ export class PostgresTenantMemberStore implements TenantMemberStore {
     await withPostgresMigrationLock(this.pool, 'tenant-members', async client => {
       await client.query('CREATE TABLE IF NOT EXISTS aeeis_tenant_members (tenant_id text NOT NULL, principal_id text NOT NULL, state jsonb NOT NULL, updated_at timestamptz NOT NULL, PRIMARY KEY (tenant_id, principal_id))');
       await client.query('CREATE TABLE IF NOT EXISTS aeeis_tenant_invites (tenant_id text NOT NULL, invite_id text NOT NULL, state jsonb NOT NULL, updated_at timestamptz NOT NULL, PRIMARY KEY (tenant_id, invite_id))');
+      // Numbers only (stage 4b): not sealed.
+      await client.query('CREATE TABLE IF NOT EXISTS aeeis_tenant_settings (tenant_id text PRIMARY KEY, state jsonb NOT NULL, updated_at timestamptz NOT NULL)');
     });
   }
   async list(tenantId: string): Promise<TenantMemberRecord[]> {
@@ -223,6 +266,18 @@ export class PostgresTenantMemberStore implements TenantMemberStore {
       const next = checkedInvite(change(current), tenantId, inviteId);
       await client.query('INSERT INTO aeeis_tenant_invites(tenant_id, invite_id, state, updated_at) VALUES($1,$2,$3,$4) ON CONFLICT (tenant_id, invite_id) DO UPDATE SET state=EXCLUDED.state, updated_at=EXCLUDED.updated_at',
         [tenantId, inviteId, await sealInvite(next), next.updatedAt]);
+      return next;
+    });
+  }
+  async getSettings(tenantId: string): Promise<TenantSettings | undefined> {
+    const result = await this.pool.query<{ state: unknown }>('SELECT state FROM aeeis_tenant_settings WHERE tenant_id=$1', [tenantId]);
+    return result.rows[0] ? settingsSchema.parse(result.rows[0].state) : undefined;
+  }
+  async updateSettings(tenantId: string, change: (current: TenantSettings | undefined) => TenantSettings): Promise<TenantSettings> {
+    return this.transaction(async client => {
+      const result = await client.query<{ state: unknown }>('SELECT state FROM aeeis_tenant_settings WHERE tenant_id=$1 FOR UPDATE', [tenantId]);
+      const next = checkedSettings(change(result.rows[0] ? settingsSchema.parse(result.rows[0].state) : undefined), tenantId);
+      await client.query('INSERT INTO aeeis_tenant_settings(tenant_id, state, updated_at) VALUES($1,$2,$3) ON CONFLICT (tenant_id) DO UPDATE SET state=EXCLUDED.state, updated_at=EXCLUDED.updated_at', [tenantId, next, next.updatedAt]);
       return next;
     });
   }
@@ -269,6 +324,8 @@ export interface MemberView {
   configured: boolean;
   lastSignInAt?: string;
   isSelf: boolean;
+  /** This person's own daily token limit, when one was set. Only administrators and the person see it. */
+  dailyTokenLimit?: number;
 }
 export interface InviteView {
   inviteId: string;
@@ -287,7 +344,12 @@ export class MemberProblem extends Error {
 }
 
 export const INVITE_TTL_MS = 14 * 86_400_000;
-const ACCOUNT_CACHE_TTL_MS = 5_000;
+/**
+ * How long a member's sign-in row and status are cached in one process: 5 seconds. A suspension made in this process
+ * clears the cache at once; another API process sees it within these 5 seconds.
+ */
+export const MEMBER_CACHE_TTL_MS = 5_000;
+const ACCOUNT_CACHE_TTL_MS = MEMBER_CACHE_TTL_MS;
 
 /** Member names only: what a page or a model prompt may call someone. Never the address. */
 export function memberLabel(record: Pick<TenantMemberRecord, 'displayName' | 'googleName'> | undefined): string | undefined {
@@ -313,10 +375,11 @@ export interface SignInMembers {
  * and the viewer; administrators also see the open invites. Every read takes the tenant from the viewer; there is no
  * way to ask about another tenant. Only sign-in crosses tenants, through the index, as the system.
  */
-export class TenantMembers implements SignInMembers {
+export class TenantMembers implements SignInMembers, PersonLimits {
   readonly index: MemberIndex;
   private readonly cacheTtlMs: number;
   private readonly accounts = new Map<string, { until: number; row: AccountRow | undefined }>();
+  private readonly statuses = new Map<string, { until: number; active: boolean }>();
   private readonly tenantQueue = new TenantQueue();
   private readonly domain: { domains: readonly string[]; tenantId: string } | undefined;
   /** `domain`: the allowed Workspace domains and the tenant their people sign in to. */
@@ -427,6 +490,90 @@ export class TenantMembers implements SignInMembers {
     }));
     if (replaced) await this.closeInvite(viewer.tenantId, replaced, 'revoked', at);
     return this.inviteView(invite, now.getTime());
+  }
+
+  /**
+   * Whether this person may use AEEIS now: every entry asks this before it starts (stage 4b). A person on the
+   * configured list is always in. A suspended or removed member is not. An id with no member record (a machine
+   * token, an agent, a deployment with no member list) is not a member this tenant can suspend, so it stays in.
+   * Cached for a few seconds (MEMBER_CACHE_TTL_MS).
+   */
+  async active(scope: Ownership): Promise<boolean> {
+    if (this.listedEntry(scope.tenantId, scope.owner)) return true;
+    const key = `${scope.tenantId}\u0000${scope.owner}`;
+    const cached = this.statuses.get(key);
+    if (cached && cached.until > Date.now()) return cached.active;
+    const record = identity.safeParse(scope.owner).success ? await this.store.get(scope.tenantId, scope.owner) : undefined;
+    const active = !record || statusOf(record) === 'active';
+    if (this.cacheTtlMs > 0) {
+      this.statuses.set(key, { until: Date.now() + this.cacheTtlMs, active });
+      if (this.statuses.size > 10_000) this.statuses.delete(this.statuses.keys().next().value as string);
+    }
+    return active;
+  }
+
+  /** The person's daily model token limit: their own, else the tenant's default, else 300,000,000. Never cached. */
+  async dailyTokenLimit(tenantId: string, principalId: string): Promise<number> {
+    const own = identity.safeParse(principalId).success ? (await this.store.get(tenantId, principalId))?.dailyTokenLimit : undefined;
+    return own ?? await this.defaultDailyTokenLimit(tenantId);
+  }
+  async defaultDailyTokenLimit(tenantId: string): Promise<number> {
+    return (await this.store.getSettings(tenantId))?.dailyTokenLimit ?? DEFAULT_DAILY_TOKEN_LIMIT;
+  }
+
+  /** The tenant's default daily limit; `undefined` goes back to 300,000,000. Administrators only. */
+  async setDefaultDailyTokenLimit(viewer: Principal, limit: number | undefined, now = new Date().toISOString()): Promise<number> {
+    if (!isTenantAdmin(viewer)) throw new MemberProblem(403, '只有管理员能改额度');
+    const value = limit === undefined ? undefined : dailyTokenLimitSchema.parse(limit);
+    const settings = await this.store.updateSettings(viewer.tenantId, current => {
+      const { dailyTokenLimit: _old, ...rest } = current ?? { tenantId: viewer.tenantId, updatedAt: now };
+      return { ...rest, ...(value === undefined ? {} : { dailyTokenLimit: value }), updatedAt: now };
+    });
+    return settings.dailyTokenLimit ?? DEFAULT_DAILY_TOKEN_LIMIT;
+  }
+
+  /** One person's own daily limit; `undefined` goes back to the tenant default. Administrators only. */
+  async setDailyTokenLimit(viewer: Principal, principalId: string, limit: number | undefined, now = new Date().toISOString()): Promise<MemberView> {
+    if (!isTenantAdmin(viewer)) throw new MemberProblem(403, '只有管理员能改额度');
+    const person = await this.find(viewer, principalId);
+    if (!person) throw new MemberProblem(404, '这个租户里没有这个人');
+    const value = limit === undefined ? undefined : dailyTokenLimitSchema.parse(limit);
+    const record = await this.store.update(viewer.tenantId, principalId, current => {
+      const { dailyTokenLimit: _old, ...rest } = current ?? { tenantId: viewer.tenantId, principalId, updatedAt: now };
+      return { ...rest, ...(value === undefined ? {} : { dailyTokenLimit: value }), updatedAt: now };
+    });
+    return this.view(viewer, principalId, record, this.listedEntry(viewer.tenantId, principalId));
+  }
+
+  /**
+   * Suspend someone, or bring them back (stage 4b). A suspended person is signed out at their next request and every
+   * background entry refuses to start for them; nothing of theirs is deleted. People on the configured list, yourself
+   * and the tenant's last administrator cannot be suspended. The caller cancels Runs and releases machines.
+   */
+  async setStatus(viewer: Principal, principalId: string, status: 'active' | 'suspended', now = new Date().toISOString()): Promise<MemberView> {
+    if (!isTenantAdmin(viewer)) throw new MemberProblem(403, '只有管理员能停用或恢复成员');
+    return this.serialTenant(viewer.tenantId, async () => {
+      const person = await this.find(viewer, principalId);
+      if (!person) throw new MemberProblem(404, '这个租户里没有这个人');
+      if (person.configured) throw new MemberProblem(409, '这个人在配置的登录名单（AEEIS_GOOGLE_USERS）里，不能在这里停用。要让这个人进不来，请改配置。');
+      if (status === 'suspended') {
+        if (principalId === viewer.id) throw new MemberProblem(409, '不能停用自己。');
+        if (person.status !== 'active' && person.status !== 'suspended') throw new MemberProblem(409, '只有已加入的成员能停用');
+        if (person.admin && (await this.list(viewer)).filter(item => item.admin && item.status === 'active' && item.principalId !== principalId).length === 0) throw new MemberProblem(409, '一个租户至少要留一位管理员，最后一位管理员不能停用。');
+      } else if (person.status !== 'suspended' && person.status !== 'active') throw new MemberProblem(409, '只有已停用的成员能恢复');
+      // The record is the truth; the index follows it, and a retry repairs a failed index write.
+      const record = await this.store.update(viewer.tenantId, principalId, current => ({
+        ...(current ?? { tenantId: viewer.tenantId, principalId }), status,
+        ...(status === 'suspended' && current?.status !== 'suspended' ? { suspendedAt: now, suspendedBy: viewer.id } : {}), updatedAt: now,
+      }));
+      const sub = record.sub ?? googleSub(principalId);
+      if (sub) {
+        await withSystemScope(() => this.index.updateAccount(sub, current => current && current.tenantId === viewer.tenantId && current.principalId === principalId ? { ...current, status, updatedAt: now } : current));
+        this.accounts.delete(sub);
+      }
+      this.statuses.delete(`${viewer.tenantId}\u0000${principalId}`);
+      return this.view(viewer, principalId, record, undefined);
+    });
   }
 
   /** Take an open invite back. The address can be invited again later. */
@@ -576,6 +723,7 @@ export class TenantMembers implements SignInMembers {
       configured: Boolean(entry),
       ...(record?.lastSignInAt ? { lastSignInAt: record.lastSignInAt } : {}),
       isSelf,
+      ...(record?.dailyTokenLimit !== undefined && (isSelf || isTenantAdmin(viewer)) ? { dailyTokenLimit: record.dailyTokenLimit } : {}),
     };
   }
 }

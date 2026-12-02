@@ -96,6 +96,8 @@ export interface CollaborationTriggerPumpOptions {
   scanIdle?: RunScanIdleGate;
   scanPageSize?: number;
   onError?: (error: unknown, run: AgentRun, event: Event) => void;
+  /** Stage 4b: a suspended person's Run events start no competition or debate. */
+  ownerActive?: (scope: { owner: string; tenantId: string }) => Promise<boolean>;
 }
 
 export class CollaborationTriggerPump {
@@ -103,6 +105,7 @@ export class CollaborationTriggerPump {
   private cursor = 0;
   private readonly maxEventsPerPass: number;
   private readonly onError: (error: unknown, run: AgentRun, event: Event) => void;
+  private readonly ownerActive: CollaborationTriggerPumpOptions['ownerActive'];
   private readonly scanner: RunEventScanner | undefined;
   private inFlight: Promise<{ evaluated: number; failed: number }> | undefined;
 
@@ -114,6 +117,7 @@ export class CollaborationTriggerPump {
     this.maxEventsPerPass = options.maxEventsPerPass ?? 500;
     if (!Number.isInteger(this.maxEventsPerPass) || this.maxEventsPerPass < 1 || this.maxEventsPerPass > 1000) throw new Error('maxEventsPerPass must be between 1 and 1000');
     this.onError = options.onError ?? (() => undefined);
+    this.ownerActive = options.ownerActive;
     this.scanner = options.scanCursorStore && this.repository.scanPage
       ? new RunEventScanner(this.repository, options.scanCursorStore, options.scanCursorName ?? 'collaboration-trigger-pump', options.scanPageSize ?? 25, { useEventProjection: true, ...(options.scanIdle ? { idle: options.scanIdle } : {}) })
       : undefined;
@@ -167,6 +171,7 @@ export class CollaborationTriggerPump {
       for (let offset = 0; offset < count; offset += 1) {
         const current = pending[(start + offset) % pending.length]!;
         try {
+          if (this.ownerActive && !await this.ownerActive({ owner: current.run.owner, tenantId: current.run.tenantId ?? 'local' })) continue;
           const results = await this.triggers.evaluateDerived(current.event, { owner: current.run.owner, tenantId: current.run.tenantId ?? 'local' });
           evaluated += 1;
           for (const result of results) if (result.decision.state === 'blocked_depth') await this.recordBlock(current.run, result.decision, result.policyId);

@@ -30,7 +30,7 @@ export interface LifeThreadInbox {
 export type ChannelIngressResult =
   | { status: 'challenge'; challenge: string }
   | { status: 'accepted' | 'duplicate'; conversationId: string; messageId: string; externalEventId: string }
-  | { status: 'ignored'; reason: 'unsupported_event' | 'unmapped_chat' | 'unmapped_sender' | 'sender_not_owner' | 'empty_message' };
+  | { status: 'ignored'; reason: 'unsupported_event' | 'unmapped_chat' | 'unmapped_sender' | 'sender_not_owner' | 'empty_message' | 'owner_suspended' };
 
 export interface ChannelIngress {
   readonly channel: string;
@@ -50,6 +50,9 @@ export type FeishuLifeRoute = z.infer<typeof feishuLifeRouteSchema>;
 export interface FeishuChannelIngressOptions {
   routes: FeishuLifeRoute[];
   inbox: LifeThreadInbox;
+  /** Whether the route's owner may use AEEIS now (stage 4b). A suspended owner's messages are refused and logged. */
+  ownerActive?: (scope: Ownership) => Promise<boolean>;
+  log?: (message: string, detail?: unknown) => void;
   encryptKey: string;
   verificationToken?: string;
   channelIdentityResolver?: ChannelIdentityResolver;
@@ -93,6 +96,10 @@ export class FeishuChannelIngress implements ChannelIngress {
     if (!senderRef) return { status: 'ignored', reason: 'unmapped_sender' };
     const sender = await this.resolveOwner(senderRef, route);
     if (sender !== 'owner') return { status: 'ignored', reason: sender };
+    if (this.options.ownerActive && !await this.options.ownerActive({ owner: route.owner, tenantId: route.tenantId })) {
+      (this.options.log ?? console.error)('AEEIS channel message refused: 成员已停用', { channel: 'feishu', chatId: route.chatId, eventId: body.header?.event_id ?? body.event.message.message_id });
+      return { status: 'ignored', reason: 'owner_suspended' };
+    }
     const text = parseFeishuContent(body.event.message.content).slice(0, 7000).trim();
     if (!text) return { status: 'ignored', reason: 'empty_message' };
     const externalEventId = body.header?.event_id ?? body.event.message.message_id;

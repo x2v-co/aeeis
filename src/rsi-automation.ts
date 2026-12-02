@@ -14,6 +14,8 @@ export interface RsiAutomationOptions {
   suiteVersion: string;
   minimumScore?: number;
   onError?: (candidate: EvolutionCandidate, error: unknown) => void;
+  /** Whether the candidate's owner may use AEEIS now (stage 4b). A suspended owner's candidates are skipped. */
+  ownerActive?: (scope: { owner: string; tenantId: string }) => Promise<boolean>;
 }
 
 export interface RsiAutomationStatus {
@@ -128,6 +130,7 @@ export class RsiAutomationPump {
       return;
     }
     const scope: EvolutionScope = { owner: initial.owner, tenantId: initial.tenantId };
+    if (this.options.ownerActive && !await this.options.ownerActive(scope)) { result.skipped += 1; return; }
     let candidate = initial;
     // A single pass may finish several cheap, deterministic transitions. The
     // cap prevents a malformed evaluator from causing an unbounded loop.

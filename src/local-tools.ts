@@ -217,6 +217,21 @@ export class LocalToolGateway implements ToolGateway {
   release(runId: string): Promise<void> {
     return this.enqueue(runId, sandbox => sandbox.release(runId, files => this.saveArtifacts(runId, files)));
   }
+  /**
+   * Releases every machine one person holds, kept ones included (stage 4b, suspending someone). Artifacts are saved
+   * as on any release. Returns how many were released.
+   */
+  async releasePrincipal(owner: string, tenantId: string): Promise<number> {
+    const hash = sha(`${tenantId}/${owner}`).slice(0, 16);
+    const runs = new Set<string>();
+    for (const sandbox of this.sandboxes.values()) for (const runId of await sandbox.machinesOf(hash)) runs.add(runId);
+    let released = 0;
+    for (const runId of runs) {
+      try { await this.release(runId); released += 1; }
+      catch (error) { console.error('AEEIS: could not release machine of a suspended person', runId, error instanceof Error ? error.message : error); }
+    }
+    return released;
+  }
   /** When each kept machine was last woken; a machine's own idle timer would otherwise end it before its keep does. */
   private readonly touched = new Map<string, number>();
   async reap(status: (runId: string) => Promise<string>) {
