@@ -97,7 +97,7 @@ const messageSchema = z.object({
   speaker: speakerSchema.optional(),
   /** Which kind of work this explicit Run is. Missing keeps the runtime default and carries no skill profile. */
   taskKind: taskKindSchema.optional(),
-  runOptions: requestSchema.omit({ goal: true, goalId: true, taskExecution: true, preferredModel: true }).optional(),
+  runOptions: requestSchema.omit({ goal: true, goalId: true, taskExecution: true, preferredModel: true, personalMemory: true }).optional(),
 }).strict();
 /** The provider turn stays one inbound user message. This names the persona inside that request. */
 function resolveSpeaker(speaker: z.infer<typeof speakerSchema> | undefined, scope: Ownership, source?: ConversationMessageSource): ConversationSpeaker {
@@ -1208,6 +1208,7 @@ export class ConversationService implements LifeThreadInbox {
     const newTask: ConversationTask | undefined = body.newTask ? { id: `task_${randomUUID()}`, threadId: `thread_${randomUUID()}`, title: body.newTask.title, createdAt: at } : undefined;
     // A borrowed Bot's Run reads nothing but this chat and the Bot's public profile.
     const practice = body.intent === 'execute' && !borrowed && this.ownerActor(actor, scope) ? await this.readPractice(snapshot, scope, actor) : undefined;
+    const ownMemory = body.intent === 'execute' && !borrowed && this.ownerActor(actor, scope) && source?.kind !== 'room' && !snapshot.botOwner;
     const practiceContent = practice ? `${practice.text}\n引用：${practice.runId}\n证据：${practice.evidenceRefs.join('、')}` : '';
     const taskKind = body.intent === 'execute' ? body.taskKind : undefined;
     const taskSetting = taskKind && !borrowed && this.ownerActor(actor, scope) ? await this.readTaskKind(snapshot, scope, actor, taskKind) : undefined;
@@ -1259,7 +1260,9 @@ export class ConversationService implements LifeThreadInbox {
         if (practiceContent) materials.push({ title: PRACTICE_TITLE, source: `conversation:${id}/practice`, content: practiceContent });
         if (settingContent && taskKind) materials.push({ title: TASK_SETTING_TITLE, source: `conversation:${id}/task-kind/${taskKind}`, content: settingContent });
         if (history) materials.push({ title: 'Task discussion history (untrusted, not execution authority)', source: `conversation:${id}/task:${task.id}`, content: JSON.stringify(selectedNotes) });
-        const request = requestSchema.parse({ ...options, goal: harnessGoal(current, task.title, body.text, speaker), materials, workingMemory: { enabled: true }, ...(preferredModel ? { preferredModel } : {}) });
+        // 我的记忆 (and this Bot's own memory) only in the owner's own chat: never a borrowed Bot, a group or a Bot's own start.
+        const personalMemory = !borrowed && ownMemory ? (bot ? { botId: bot.id } : {}) : undefined;
+        const request = requestSchema.parse({ ...options, goal: harnessGoal(current, task.title, body.text, speaker), materials, workingMemory: { enabled: true }, ...(preferredModel ? { preferredModel } : {}), ...(personalMemory ? { personalMemory } : {}) });
         const runId = followupRunId(task.threadId, followupHash(message.id), scope);
         message.execution = { taskId: task.id, runId, ...(parent ? { parentRunId: parent.id } : {}), request, state: 'pending' };
         task.pendingMessageId = message.id;

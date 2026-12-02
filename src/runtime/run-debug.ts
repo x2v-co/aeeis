@@ -288,7 +288,25 @@ export function withoutWorkingMemoryPayloads(run: AgentRun): AgentRun {
       ? { ...observation, result: { omitted: true, reason: 'Use the owner-scoped working-memory inspection API' } } : observation) })),
   };
 }
+/**
+ * The Run as someone other than its owner sees it: how many of the owner's memories it used and left out, never which
+ * ones or what they say (memory design §5). The summary source is taken out.
+ */
+export function withoutPersonalMemory(run: AgentRun): AgentRun {
+  const memory = run.context.personalMemory;
+  if (!memory && !run.context.sources.some(source => source.kind === 'personal-memory')) return run;
+  const { personalMemory: _lists, ...context } = run.context;
+  return {
+    ...run,
+    context: {
+      ...context,
+      sources: context.sources.filter(source => source.kind !== 'personal-memory'),
+      ...(memory ? { personalMemory: { budgetTokens: memory.budgetTokens, usedTokens: memory.usedTokens, selected: [], omitted: [], selectedCount: memory.selected.length, omittedCount: memory.omitted.length, ...(memory.unavailable ? { unavailable: true } : {}) } } : {}),
+    },
+  };
+}
 export function sharedRunView(run: AgentRun) {
+  run = withoutPersonalMemory(run);
   return redactRunData({ ...withoutWorkingMemoryPayloads(run), canEdit: false, graphs: projectRunGraphs(run), explanation: explainRun(run) }, { omitRawProviderText: true, credentialSource: run });
 }
 export function debugRunView(run: AgentRun) {
