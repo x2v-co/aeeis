@@ -7,6 +7,7 @@ import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { postgresAdvisoryXactLock } from './adapters/postgres-lock.js';
 import type { Ownership } from './security/principal.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropMatching, type PersonScope } from './person-purge.js';
 
 export const OWNED_BOT_CAP = 30;
 export const OWNED_BOT_MARKS = ['letter', 'round', 'square', 'diamond', 'drop'] as const;
@@ -81,6 +82,10 @@ export interface OwnedBotStore {
   /** Open the Bot to others, change what is open, or close it again (`undefined`). Owner only. */
   setOpen(id: string, open: BotOpenInput | undefined, scope: Ownership, now?: string): Promise<OwnedBot>;
   remove(id: string, scope: Ownership, now?: string): Promise<void>;
+  /** Every Bot id one person ever had, retired ones too (stage 4c: removal names them 「已移出成员的 Bot」). */
+  botIds?(scope: Ownership): Promise<string[]>;
+  /** Stage 4c: deletes up to `limit` of one person's Bots, retired ones too. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -229,6 +234,14 @@ export class InMemoryOwnedBotStore implements OwnedBotStore {
   async remove(id: string, scope: Ownership, now = new Date().toISOString()): Promise<void> {
     return this.queue.run(() => { this.bots.splice(0, this.bots.length, ...retireOwnedBot(this.bots, id, scope, now).map(bot => structuredClone(bot))); });
   }
+  async botIds(scope: Ownership): Promise<string[]> { return this.queue.run(() => this.bots.filter(bot => bot.owner === scope.owner && bot.tenantId === scope.tenantId).map(bot => bot.id)); }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.queue.run(() => {
+      const { kept, dropped } = dropMatching(this.bots, bot => bot.owner === scope.owner && bot.tenantId === scope.tenantId, limit);
+      this.bots.splice(0, this.bots.length, ...kept);
+      return dropped;
+    });
+  }
   async close(): Promise<void> {}
 }
 
@@ -304,6 +317,15 @@ export class JsonOwnedBotStore implements OwnedBotStore {
     return this.queue.run(() => {
       if (!this.loaded || !this.lockOwned) throw new Error('Owned Bot store is not open');
       this.persist({ bots: retireOwnedBot(this.state.bots, id, scope, now) });
+    });
+  }
+  async botIds(scope: Ownership): Promise<string[]> { return this.queue.run(() => this.state.bots.filter(bot => bot.owner === scope.owner && bot.tenantId === scope.tenantId).map(bot => bot.id)); }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.queue.run(() => {
+      if (!this.loaded || !this.lockOwned) throw new Error('Owned Bot store is not open');
+      const { kept, dropped } = dropMatching(this.state.bots, bot => bot.owner === scope.owner && bot.tenantId === scope.tenantId, limit);
+      if (dropped) this.persist({ bots: kept });
+      return dropped;
     });
   }
   async close(): Promise<void> {
@@ -423,5 +445,10 @@ export class PostgresOwnedBotStore implements OwnedBotStore {
       throw error;
     } finally { client.release(); }
   }
+  async botIds(scope: Ownership): Promise<string[]> {
+    return (await this.pool.query<{ id: string }>('SELECT id FROM aeeis_owned_bots WHERE tenant_id=$1 AND owner=$2', [scope.tenantId, scope.owner])).rows.map(row => row.id);
+  }
+  /** Deleted by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_owned_bots', scope, limit); }
   async close(): Promise<void> { await this.pool.end(); }
 }

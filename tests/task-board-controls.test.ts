@@ -19,7 +19,7 @@ describe('task board controls', () => {
   it('keeps migration and embedded SQL identical and installs exactly 39 RLS policies',async () => {
     expect(await readFile('src/adapters/migrations/008-task-board-controls.sql','utf8')).toBe(taskBoardMigration);
     expect(await readFile('src/adapters/migrations/010-room-tasks-by-room.sql','utf8')).toBe(roomTasksByRoomMigration);
-    expect(TENANT_POLICIES).toHaveLength(49);
+    expect(TENANT_POLICIES).toHaveLength(50);
     expect(TENANT_POLICIES.map(item => item.table)).toEqual(expect.arrayContaining(['aeeis_room_tasks','aeeis_task_board_controls']));
   });
   for (const [status,auto] of Object.entries(mappings)) {

@@ -5,6 +5,7 @@ import pg from 'pg';
 import { z } from 'zod';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropMatching, type PersonScope } from './person-purge.js';
 import type { BotOpen, OwnedBot, OwnedBotStore } from './owned-bots.js';
 import type { Ownership } from './security/principal.js';
 
@@ -137,6 +138,11 @@ export interface OpenBotUsageStore {
   release(tenantId: string, reservationId: string): Promise<void>;
   /** The owner's view: per person, in this month. Filtered by the Bot's owner as well as the Bot. */
   summary(tenantId: string, botId: string, botOwner: string, month: string): Promise<OpenBotUsageLine[]>;
+  /**
+   * Stage 4c: deletes up to `limit` rows about the removed person's own Bots (`botOwner`). Rows where they were the
+   * requester stay: they are the other owners' counts, and the page names them 「已移出的成员」.
+   */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
 }
 function summarize(rows: readonly OpenBotUsageRow[]): OpenBotUsageLine[] {
   const lines = new Map<string, OpenBotUsageLine>();
@@ -188,6 +194,11 @@ export class InMemoryOpenBotUsageStore implements OpenBotUsageStore {
   async summary(tenantId: string, botId: string, botOwner: string, month: string): Promise<OpenBotUsageLine[]> {
     return summarize(this.rows.filter(row => row.tenantId === tenantId && row.botId === botId && row.botOwner === botOwner && row.month === month));
   }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    const { kept, dropped } = dropMatching(this.rows, row => row.tenantId === scope.tenantId && row.botOwner === scope.owner, limit);
+    this.rows = kept;
+    return dropped;
+  }
 }
 
 export class JsonOpenBotUsageStore extends InMemoryOpenBotUsageStore {
@@ -203,6 +214,9 @@ export class JsonOpenBotUsageStore extends InMemoryOpenBotUsageStore {
   override async release(tenantId: string, reservationId: string): Promise<void> { await this.serial(async () => { await this.load(); const before = this.rows.length; await super.release(tenantId, reservationId); if (this.rows.length !== before) await this.save(); }); }
   override async runsThisMonth(...args: Parameters<InMemoryOpenBotUsageStore['runsThisMonth']>): Promise<number> { await this.init(); return super.runsThisMonth(...args); }
   override async summary(...args: Parameters<InMemoryOpenBotUsageStore['summary']>): Promise<OpenBotUsageLine[]> { await this.init(); return super.summary(...args); }
+  override async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.serial(async () => { await this.load(); const dropped = await super.purgePerson(scope, limit); if (dropped) await this.save(); return dropped; });
+  }
   async close(): Promise<void> { await this.queue; }
   private async load(): Promise<void> {
     if (this.loaded) return;
@@ -284,6 +298,8 @@ export class PostgresOpenBotUsageStore implements OpenBotUsageStore {
       [tenantId, botId, botOwner, month]);
     return result.rows.map(row => ({ requester: row.requester, lastAt: new Date(row.last_at).toISOString(), runs: Number(row.runs), tokens: Number(row.tokens) }));
   }
+  /** Deleted by tenant_id and bot_owner; rows with the person as requester stay. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_open_bot_usage', scope, limit, { owner: 'bot_owner' }); }
   async close(): Promise<void> { await this.pool.end(); }
 }
 

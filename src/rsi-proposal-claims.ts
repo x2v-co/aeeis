@@ -5,6 +5,7 @@ import pg from 'pg';
 import { z } from 'zod';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropFromMap, type PersonScope } from './person-purge.js';
 
 export interface RsiProposalClaimScope {
   owner: string;
@@ -20,6 +21,8 @@ export interface RsiProposalClaimStore {
   init?(): Promise<void>;
   claim(signalId: string, scope: RsiProposalClaimScope, leaseMs: number): Promise<RsiProposalClaim>;
   release(signalId: string, scope: RsiProposalClaimScope, token: string): Promise<void>;
+  /** Stage 4c: deletes up to `limit` of one person's claims. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close?(): Promise<void>;
 }
 
@@ -53,6 +56,7 @@ export class InMemoryRsiProposalClaimStore implements RsiProposalClaimStore {
     const record = this.claims.get(key(signalId, scope));
     if (record?.token === token) this.claims.delete(key(signalId, scope));
   }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return dropFromMap(this.claims, record => record.owner === scope.owner && record.tenantId === scope.tenantId, limit); }
 }
 
 /** Durable claim store for the local JSON deployment. The application already
@@ -115,6 +119,15 @@ export class FileRsiProposalClaimStore implements RsiProposalClaimStore {
       if (existing?.token === token) { const next = new Map(this.records); next.delete(id); await this.save(next); }
     });
   }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.serial(async () => {
+      await this.load();
+      const next = new Map(this.records);
+      const dropped = dropFromMap(next, record => record.owner === scope.owner && record.tenantId === scope.tenantId, limit);
+      if (dropped) await this.save(next);
+      return dropped;
+    });
+  }
   async close(): Promise<void> { await this.queue; }
 }
 
@@ -146,5 +159,7 @@ export class PostgresRsiProposalClaimStore implements RsiProposalClaimStore {
   async release(signalId: string, scope: RsiProposalClaimScope, token: string): Promise<void> {
     await this.pool.query('DELETE FROM aeeis_rsi_proposal_claims WHERE signal_id=$1 AND owner=$2 AND tenant_id=$3 AND token=$4', [signalId, scope.owner, scope.tenantId, token]);
   }
+  /** Deleted by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_rsi_proposal_claims', scope, limit); }
   async close(): Promise<void> { await this.pool.end(); }
 }

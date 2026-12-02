@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { postgresAdvisoryXactLock } from './adapters/postgres-lock.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropMatching, type PersonScope } from './person-purge.js';
 import type { Ownership } from './security/principal.js';
 
 /**
@@ -71,6 +72,8 @@ export interface PersonUsageStore {
   countRun(row: { tenantId: string; id: string; principalId: string; day: string; at: string }): Promise<void>;
   /** Tokens and Runs per person per day in [fromDay, toDay], for one tenant. */
   usage(tenantId: string, fromDay: string, toDay: string, principalId?: string): Promise<PersonUsageDay[]>;
+  /** Stage 4c: deletes up to `limit` of one person's usage rows. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close?(): Promise<void>;
 }
 
@@ -111,6 +114,11 @@ export class InMemoryPersonUsageStore implements PersonUsageStore {
   async usage(tenantId: string, fromDay: string, toDay: string, principalId?: string): Promise<PersonUsageDay[]> {
     return summarize(this.rows.filter(row => row.tenantId === tenantId && row.day >= fromDay && row.day <= toDay && (!principalId || row.principalId === principalId)));
   }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    const { kept, dropped } = dropMatching(this.rows, row => row.tenantId === scope.tenantId && row.principalId === scope.owner, limit);
+    this.rows = kept;
+    return dropped;
+  }
 }
 
 /** One process owns the file. Rows older than about three months are dropped on write: the page shows this month. */
@@ -133,6 +141,9 @@ export class JsonPersonUsageStore extends InMemoryPersonUsageStore {
     await this.serial(async () => { await this.load(); const before = this.rows.length; await super.countRun(row); if (this.rows.length !== before) await this.save(); });
   }
   override async usage(...args: Parameters<InMemoryPersonUsageStore['usage']>): Promise<PersonUsageDay[]> { await this.init(); return super.usage(...args); }
+  override async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.serial(async () => { await this.load(); const dropped = await super.purgePerson(scope, limit); if (dropped) await this.save(); return dropped; });
+  }
   async close(): Promise<void> { await this.queue; }
   private async load(): Promise<void> {
     if (this.loaded) return;
@@ -189,6 +200,8 @@ export class PostgresPersonUsageStore implements PersonUsageStore {
       principalId ? [tenantId, fromDay, toDay, principalId] : [tenantId, fromDay, toDay]);
     return result.rows.map(row => ({ principalId: row.principal_id, day: row.day, tokens: Number(row.tokens), runs: Number(row.runs) }));
   }
+  /** Deleted by tenant_id and principal_id. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_person_usage', scope, limit, { owner: 'principal_id' }); }
   async close(): Promise<void> { await this.pool.end(); }
   private async transaction<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();

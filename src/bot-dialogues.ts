@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import type { Ownership } from './security/principal.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { batchLimit, deleteOwned, type PersonScope } from './person-purge.js';
 import { postgresAdvisoryXactLock } from './adapters/postgres-lock.js';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { Conflict } from './runtime/engine.js';
@@ -30,6 +31,8 @@ export interface BotDialogueStore {
   alias(value: DialogueAlias): Promise<void>;
   operations(scope: Ownership): Promise<DialogueOperation[]>;
   operation(value: DialogueOperation): Promise<void>;
+  /** Stage 4c: deletes up to `limit` of one person's operations, aliases, then bindings (owner = the Bots' owner). */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
 }
 const owned = (a: Ownership, b: Ownership) => a.owner === b.owner && a.tenantId === b.tenantId;
 const key = (scope: Ownership, id: string) => JSON.stringify([scope.tenantId, scope.owner, id]);
@@ -64,6 +67,17 @@ export class InMemoryBotDialogueStore implements BotDialogueStore {
     if (previous && (previous.botId !== value.botId || previous.kind !== value.kind || previous.sourceId !== value.sourceId)) throw new Conflict('Dialogue operation identity is immutable');
     if (Object.values(this.rows.operations).some(v => owned(v, value) && v.operationKey !== value.operationKey && v.botId === value.botId && v.kind === value.kind && v.sourceId === value.sourceId)) throw new Conflict('Duplicate dialogue source');
     await this.save({ ...this.rows, operations: { ...this.rows.operations, [key(value, value.operationKey)]: structuredClone(value) } });
+  }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.withOwner(scope, async () => {
+      for (const table of ['operations', 'aliases', 'bindings'] as const) {
+        const doomed = Object.entries(this.rows[table]).filter(([, value]) => owned(value, scope)).slice(0, batchLimit(limit)).map(([id]) => id);
+        if (!doomed.length) continue;
+        await this.save({ ...this.rows, [table]: Object.fromEntries(Object.entries(this.rows[table]).filter(([id]) => !doomed.includes(id))) });
+        return doomed.length;
+      }
+      return 0;
+    });
   }
   protected async save(rows: Rows): Promise<void> { this.rows = rows; }
 }
@@ -182,6 +196,14 @@ export class PostgresBotDialogueStore implements BotDialogueStore {
   private readonly lockPool: pg.Pool;
   constructor(url: string) { this.pool = createPostgresPool(url); this.lockPool = createPostgresPool(url, { max: 4 }); }
   async init(): Promise<void> { await withPostgresMigrationLock(this.pool, 'bot-dialogues', async c => { await c.query(botDialoguesMigration); }); }
+  /** Operations, aliases, then bindings; each by tenant_id and owner (the Bots' owner). */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    for (const table of ['aeeis_bot_dialogue_operations', 'aeeis_bot_dialogue_room_aliases', 'aeeis_bot_dialogues']) {
+      const dropped = await deleteOwned(this.pool, table, scope, limit);
+      if (dropped) return dropped;
+    }
+    return 0;
+  }
   async close(): Promise<void> { await Promise.all([this.pool.end(), this.lockPool.end()]); }
   async withOwner<T>(scope: Ownership, work: () => Promise<T>): Promise<T> {
     const ownerKey = key(scope, 'owner');

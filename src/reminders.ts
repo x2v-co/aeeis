@@ -9,6 +9,7 @@ import type { Ownership } from './security/principal.js';
 import { afterCollectionCursor, decodeCollectionCursor, encodeCollectionCursor, recentFirst, validateCollectionLimit } from './adapters/collection-query.js';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropFromMap, dropMatching, type PersonScope } from './person-purge.js';
 
 const identity = z.string().trim().min(1).max(200);
 const reminderId = z.string().regex(/^reminder_[a-f0-9-]{36}$/);
@@ -131,6 +132,8 @@ export interface ReminderStore {
   markFailed(id: string, error: string, nextAttemptAt: string, scope?: Ownership, expected?: ReminderClaim): Promise<Reminder>;
   cancel(id: string, scope?: Ownership): Promise<Reminder>;
   retry(id: string, scope?: Ownership): Promise<Reminder>;
+  /** Stage 4c: deletes up to `limit` of one person's reminders. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -182,6 +185,7 @@ export class InMemoryReminderStore implements ReminderStore {
   async markFailed(id: string, error: string, nextAttemptAt: string, scope?: Ownership, expected?: ReminderClaim): Promise<Reminder> { const item = await this.get(id, scope); assertClaim(item, expected); if (item.status !== 'firing') throw new ReminderConflict(`Reminder is ${item.status}; only firing reminders can fail`); item.status = 'failed'; item.lastError = error.slice(0, 4000); item.nextAttemptAt = isoDate.parse(nextAttemptAt); item.updatedAt = new Date().toISOString(); delete item.leaseUntil; this.items.set(id, item); return clone(item); }
   async cancel(id: string, scope?: Ownership): Promise<Reminder> { const item = await this.get(id, scope); if (!['scheduled', 'failed'].includes(item.status)) throw new ReminderConflict(`Reminder is ${item.status}; only scheduled or failed reminders can be cancelled`); item.status = 'cancelled'; item.cancelledAt = new Date().toISOString(); item.updatedAt = item.cancelledAt; this.items.set(id, item); return clone(item); }
   async retry(id: string, scope?: Ownership): Promise<Reminder> { const item = await this.get(id, scope); if (!['failed', 'cancelled'].includes(item.status)) throw new ReminderConflict(`Reminder is ${item.status}; only failed or cancelled reminders can be retried`); item.status = 'scheduled'; item.attempts = 0; item.nextAttemptAt = new Date().toISOString(); item.updatedAt = item.nextAttemptAt; delete item.lastError; delete item.cancelledAt; this.items.set(id, item); return clone(item); }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return dropFromMap(this.items, item => item.owner === scope.owner && item.tenantId === scope.tenantId, limit); }
   async close(): Promise<void> {}
 }
 
@@ -229,6 +233,7 @@ export class FileReminderStore implements ReminderStore {
   async markFailed(id: string, error: string, nextAttemptAt: string, scope?: Ownership, expected?: ReminderClaim): Promise<Reminder> { return this.update(id, scope, item => { assertClaim(item, expected); if (item.status !== 'firing') throw new ReminderConflict(`Reminder is ${item.status}; only firing reminders can fail`); const at = new Date().toISOString(); delete item.leaseUntil; return { ...item, status: 'failed', lastError: error.slice(0, 4000), nextAttemptAt: isoDate.parse(nextAttemptAt), updatedAt: at }; }); }
   async cancel(id: string, scope?: Ownership): Promise<Reminder> { return this.update(id, scope, item => { if (!['scheduled', 'failed'].includes(item.status)) throw new ReminderConflict(`Reminder is ${item.status}; only scheduled or failed reminders can be cancelled`); const at = new Date().toISOString(); return { ...item, status: 'cancelled', cancelledAt: at, updatedAt: at }; }); }
   async retry(id: string, scope?: Ownership): Promise<Reminder> { return this.update(id, scope, item => { if (!['failed', 'cancelled'].includes(item.status)) throw new ReminderConflict(`Reminder is ${item.status}; only failed or cancelled reminders can be retried`); const at = new Date().toISOString(); delete item.lastError; delete item.cancelledAt; return { ...item, status: 'scheduled', attempts: 0, nextAttemptAt: at, updatedAt: at }; }); }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return this.serial(async () => { await this.ensure(); const { kept, dropped } = dropMatching(this.state.reminders, item => item.owner === scope.owner && item.tenantId === scope.tenantId, limit); if (dropped) { this.state.reminders = kept; await this.save(); } return dropped; }); }
   async close(): Promise<void> { await this.queue; if (this.lockOwned) { await unlink(`${this.path}.lock`).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); this.lockOwned = false; } this.loaded = false; }
 }
 
@@ -279,6 +284,8 @@ export class PostgresReminderStore implements ReminderStore {
   async markFailed(id: string, error: string, nextAttemptAt: string, scope?: Ownership, expected?: ReminderClaim): Promise<Reminder> { return this.mutate(id, scope, item => { assertClaim(item, expected); if (item.status !== 'firing') throw new ReminderConflict(`Reminder is ${item.status}; only firing reminders can fail`); const at = new Date().toISOString(); delete item.leaseUntil; return { ...item, status: 'failed', lastError: error.slice(0, 4000), nextAttemptAt: isoDate.parse(nextAttemptAt), updatedAt: at }; }); }
   async cancel(id: string, scope?: Ownership): Promise<Reminder> { return this.mutate(id, scope, item => { if (!['scheduled', 'failed'].includes(item.status)) throw new ReminderConflict(`Reminder is ${item.status}; only scheduled or failed reminders can be cancelled`); const at = new Date().toISOString(); return { ...item, status: 'cancelled', cancelledAt: at, updatedAt: at }; }); }
   async retry(id: string, scope?: Ownership): Promise<Reminder> { return this.mutate(id, scope, item => { if (!['failed', 'cancelled'].includes(item.status)) throw new ReminderConflict(`Reminder is ${item.status}; only failed or cancelled reminders can be retried`); const at = new Date().toISOString(); delete item.lastError; delete item.cancelledAt; return { ...item, status: 'scheduled', attempts: 0, nextAttemptAt: at, updatedAt: at }; }); }
+  /** Deleted by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_reminders', scope, limit); }
   async close(): Promise<void> { await this.pool.end(); }
 }
 

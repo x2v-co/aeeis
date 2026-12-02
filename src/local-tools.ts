@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { savedSiteFile } from './saved-site.js';
-import { lstat, mkdir, open, readFile, readdir, realpath, rename } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { DEFAULT_HOST, DockerSandbox, SandboxError, sandboxConfigSchema, type HostWait, type MachineView, type RunMachineRecord, type SandboxConfig } from './docker-sandbox.js';
 import { readSnapshot, commitSnapshot } from './sandbox-workspace.js';
@@ -231,6 +231,16 @@ export class LocalToolGateway implements ToolGateway {
       catch (error) { console.error('AEEIS: could not release machine of a suspended person', runId, error instanceof Error ? error.message : error); }
     }
     return released;
+  }
+  /**
+   * Stage 4c, removing a member: deletes what these Runs left on this host (exported artifacts, screenshots, saved
+   * sites, source archives). Release their machines first; a released machine leaves nothing else here.
+   */
+  async forgetRuns(runIds: readonly string[]): Promise<void> {
+    for (const runId of runIds) {
+      if (!/^run_[a-f0-9-]{36}$/.test(runId)) throw new ToolError('Invalid Run identity');
+      await rm(join(this.config.workspaceRoot, runId), { recursive: true, force: true });
+    }
   }
   /** When each kept machine was last woken; a machine's own idle timer would otherwise end it before its keep does. */
   private readonly touched = new Map<string, number>();

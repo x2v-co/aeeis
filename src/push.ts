@@ -7,6 +7,7 @@ import pg from 'pg';
 import { z } from 'zod';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropMatching, type PersonScope } from './person-purge.js';
 import type { Ownership } from './security/principal.js';
 
 /**
@@ -44,6 +45,8 @@ export interface PushStore {
   /** S1 keys already announced for a scope; undefined until the first scan, which announces nothing. */
   seen(scope: Ownership): Promise<string[] | undefined>;
   setSeen(scope: Ownership, keys: string[]): Promise<void>;
+  /** Stage 4c: deletes up to `limit` of one person's devices, then their seen keys. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close?(): Promise<void>;
 }
 const owned = (scope: Ownership) => (item: { owner: string; tenantId: string }) => item.owner === scope.owner && item.tenantId === scope.tenantId;
@@ -84,6 +87,18 @@ abstract class StatePushStore implements PushStore {
   async seen(scope: Ownership) { return (await this.read()).seen.find(owned(scope))?.keys; }
   async setSeen(scope: Ownership, keys: string[]) {
     await this.change(state => ({ ...state, seen: [...state.seen.filter(item => !owned(scope)(item)), { owner: scope.owner, tenantId: scope.tenantId, keys: keys.slice(0, 500) }] }));
+  }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    let dropped = 0;
+    // Devices first; their seen keys once no device is left.
+    await this.change(state => {
+      const devices = dropMatching(state.subscriptions, owned(scope), limit);
+      if (devices.dropped) { dropped = devices.dropped; return { ...state, subscriptions: devices.kept }; }
+      const seen = dropMatching(state.seen, owned(scope), limit);
+      dropped = seen.dropped;
+      return { ...state, seen: seen.kept };
+    });
+    return dropped;
   }
 }
 
@@ -159,6 +174,10 @@ export class PostgresPushStore implements PushStore {
   }
   async setSeen(scope: Ownership, keys: string[]) {
     await this.pool.query('INSERT INTO aeeis_push_seen(tenant_id, owner, keys) VALUES($1,$2,$3) ON CONFLICT (tenant_id, owner) DO UPDATE SET keys=EXCLUDED.keys', [scope.tenantId, scope.owner, JSON.stringify(keys.slice(0, 500))]);
+  }
+  /** Subscriptions, then seen keys; both by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return await deleteOwned(this.pool, 'aeeis_push_subscriptions', scope, limit) || deleteOwned(this.pool, 'aeeis_push_seen', scope, limit);
   }
   async close() { await this.pool.end(); }
 }

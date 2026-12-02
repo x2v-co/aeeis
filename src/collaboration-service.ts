@@ -31,6 +31,7 @@ import type { GlobalBudgetLedger, GlobalBudgetReservation, GlobalBudgetSelector,
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { afterCollectionCursor, decodeCollectionCursor, encodeCollectionCursor, scopedRecent, validateCollectionLimit, type CollectionCursor } from './adapters/collection-query.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { batchLimit, deleteOwned, type PersonScope } from './person-purge.js';
 
 /** Model-facing and blind views never name the external sender: it is usually
  * a participant, and its ID would tell candidates or the evaluator who is who. */
@@ -135,6 +136,8 @@ export interface CollaborationRepository {
   listDebates(scope?: Ownership, limit?: number): Promise<DebateRecord[]>;
   pageDebates?(scope: Ownership | undefined, limit: number, cursor?: string): Promise<CollaborationPage<DebateRecord>>;
   mutateDebate(id: string, change: (record: DebateRecord) => DebateRecord, scope?: Ownership): Promise<DebateRecord>;
+  /** Stage 4c: deletes up to `limit` of one person's competitions, then debates. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -418,6 +421,27 @@ export class FileCollaborationRepository implements CollaborationRepository {
     });
   }
 
+  purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.serial(async () => {
+      for (const kind of ['competition', 'debate'] as const) {
+        if (!this.recordsMode) {
+          const state = await this.load(), key = kind === 'competition' ? 'competitions' : 'debates';
+          const doomed = new Set((state[key] as Array<CompetitionRecord | DebateRecord>).filter(item => matchesScope(item, scope)).slice(0, batchLimit(limit)).map(item => item.id));
+          if (!doomed.size) continue;
+          await this.save({ ...state, [key]: (state[key] as Array<CompetitionRecord | DebateRecord>).filter(item => !doomed.has(item.id)) });
+          return doomed.size;
+        }
+        const items = this.summaries(kind), doomed = items.filter(item => item.owner === scope.owner && item.tenantId === scope.tenantId).slice(0, batchLimit(limit));
+        if (!doomed.length) continue;
+        for (const item of doomed) await unlink(this.recordPath(kind, item.id)).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
+        const gone = new Set(doomed.map(item => item.id));
+        items.splice(0, items.length, ...items.filter(item => !gone.has(item.id)));
+        try { await this.saveIndex(); } catch { /* the index is rebuilt from the files */ }
+        return doomed.length;
+      }
+      return 0;
+    });
+  }
   async close(): Promise<void> { await this.queue; this.state = undefined; this.index = undefined; this.recordsMode = false; await unlink(this.lockPath).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
 }
 
@@ -524,6 +548,10 @@ export class PostgresCollaborationRepository implements CollaborationRepository 
       await client.query('COMMIT'); return next;
     } catch (error) { await client.query('ROLLBACK'); throw error; }
     finally { client.release(); }
+  }
+  /** Competitions, then debates; both by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return await deleteOwned(this.pool, 'aeeis_competitions', scope, limit) || deleteOwned(this.pool, 'aeeis_debates', scope, limit);
   }
   async close(): Promise<void> { await this.pool.end(); }
 }

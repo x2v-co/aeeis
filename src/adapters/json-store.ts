@@ -10,6 +10,8 @@ import { basename, dirname } from 'node:path';
 import type { ContextManifest, Goal, Id, MemoryEntry, Plan, ProjectionIntent, RunReceipt, Room } from '../contracts.js';
 import type { AeeisStore, RoomPage } from './in-memory-store.js';
 import { assertMemoryCommit, assertRoomCommit, assertTaskCommit, RoomWriteConflict } from './task-commit.js';
+import { domainHandover, domainPurgeBatch, handoverSize, type DomainHandoverChanges, type DomainPurgeKind } from '../domain-purge.js';
+import type { PersonScope, RoomHandover } from '../person-purge.js';
 
 interface StoreState {
   changeAudit?: ChangeAuditEntry[];
@@ -46,7 +48,10 @@ type JournalOperation =
   | { kind: 'memory.upsert'; memory: MemoryEntry }
   | { kind: 'memory.revision'; previous: MemoryEntry; next: MemoryEntry }
   | { kind: 'manifest.upsert'; manifest: ContextManifest }
-  | { kind: 'intent.dispatch'; id: Id; dispatchedAt: string };
+  | { kind: 'intent.dispatch'; id: Id; dispatchedAt: string }
+  /** Stage 4c: one batch of a removed person's rows, and a group handed to an administrator. */
+  | { kind: 'person.purge'; collection: DomainPurgeKind; ids: Id[] }
+  | { kind: 'person.handover'; changes: DomainHandoverChanges };
 
 interface JournalRecord {
   schemaVersion: 1;
@@ -300,6 +305,22 @@ export class JsonFileStore implements AeeisStore {
     this.commit({ kind: 'intent.dispatch', id, dispatchedAt });
   }
 
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    this.loadReceiptsHistory();
+    this.loadMemoriesHistory();
+    const batch = domainPurgeBatch(this.state, scope, limit);
+    if (!batch.kind) return 0;
+    this.commit({ kind: 'person.purge', collection: batch.kind, ids: batch.ids });
+    return batch.ids.length;
+  }
+  async handOverRoom(handover: RoomHandover, _limit: number): Promise<number> {
+    this.loadMemoriesHistory();
+    const changes = domainHandover(this.state, handover, new Date().toISOString());
+    if (!handoverSize(changes)) return 0;
+    this.commit({ kind: 'person.handover', changes });
+    return handoverSize(changes);
+  }
+
   async close(): Promise<void> {
     let error: unknown;
     try { if (this.loaded && this.journalEntriesSinceSnapshot > 0) this.compactSnapshot(); }
@@ -375,7 +396,7 @@ export class JsonFileStore implements AeeisStore {
       firstAppliedSeq ??= record.seq;
       // A rollback can delete archived records. Materialize them before applying
       // the deletion so a later lazy history read cannot resurrect them.
-      if (record.operation.kind === 'memory.audited') this.loadMemoriesHistory();
+      if (record.operation.kind === 'memory.audited' || record.operation.kind === 'person.purge' || record.operation.kind === 'person.handover') { this.loadMemoriesHistory(); this.loadReceiptsHistory(); }
       this.state = applyOperation(this.state, record.operation);
       this.journalSeq = record.seq;
       entries += 1;
@@ -574,6 +595,19 @@ function applyOperation(state: StoreState, operation: JournalOperation): StoreSt
       return { ...state, manifests: replace(state.manifests, operation.manifest) };
     case 'intent.dispatch':
       return { ...state, projectionIntents: state.projectionIntents.map(item => item.id === operation.id ? { ...item, status: 'dispatched', dispatchedAt: operation.dispatchedAt } : item) };
+    case 'person.purge': {
+      const ids = new Set(operation.ids);
+      const keep = <T extends { id: Id }>(items: T[]) => items.filter(item => !ids.has(item.id));
+      return { ...state, [operation.collection]: keep(state[operation.collection] as Array<{ id: Id }>) };
+    }
+    case 'person.handover': {
+      let next = state;
+      for (const room of operation.changes.rooms) next = { ...next, rooms: replace(next.rooms, room) };
+      for (const goal of operation.changes.goals) next = { ...next, goals: replace(next.goals, goal) };
+      for (const manifest of operation.changes.manifests) next = { ...next, manifests: replace(next.manifests, manifest) };
+      for (const memory of operation.changes.memories) next = { ...next, memories: replace(next.memories, memory) };
+      return next;
+    }
   }
 }
 

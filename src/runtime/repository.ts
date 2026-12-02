@@ -14,6 +14,7 @@ import { assertWorkingMemoryUnchanged } from './working-memory.js';
 import { assertThreadHistoryUnchanged } from './thread-history.js';
 import { assertFollowupCheckpoint, assertFollowupCommit, assertSameFollowup, FollowupLocks, threadFollowupsMigration, type ThreadFollowup } from './thread-followups.js';
 import { createPostgresPool } from '../adapters/postgres-pool.js';
+import { batchLimit, deleteOwned } from '../person-purge.js';
 import { openAggregate, pick, sealAggregate } from '../content-encryption.js';
 
 export interface RunRepository extends ThreadRepository {
@@ -45,6 +46,11 @@ export interface RunRepository extends ThreadRepository {
   /** Holds the Run lock through the callback and commit. Async callbacks must
    * not re-enter this repository; external ledger writes remain recoverable. */
   mutate(id: string, change: (run: AgentRun) => void | Promise<void>, scope?: Ownership): Promise<AgentRun>;
+  /**
+   * Stage 4c: deletes a batch of one person's Runs (with their events, shares and follow-ups), then their threads.
+   * `forget` gets each batch's Run ids before they go, for files kept outside the store (uploads and outputs).
+   */
+  purgePerson?(scope: Ownership, limit: number, forget?: (runIds: string[]) => Promise<void>): Promise<number>;
   close(): Promise<void>;
 }
 export interface RunChange { runId: string; owner: string; tenantId: string; lastEventSeq: number; updatedAt: string }
@@ -604,6 +610,38 @@ export class FileRunRepository implements RunRepository {
       await this.save(run); return run;
     });
   }
+  purgePerson(scope: Ownership, limit: number, forget?: (runIds: string[]) => Promise<void>): Promise<number> {
+    return this.serial(async () => {
+      await this.ensureSummaries();
+      const batch = [...this.summaries!.values()].filter(run => run.owner === scope.owner && run.tenantId === scope.tenantId).slice(0, batchLimit(limit)).map(run => run.id);
+      const ignoreMissing = (error: unknown) => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; };
+      if (batch.length) {
+        await forget?.(batch);
+        await (this.shares as FileRunShareStore).purgeFor(batch);
+        for (const id of batch) {
+          await unlink(this.path(id)).catch(ignoreMissing);
+          await unlink(this.eventPath(id)).catch(ignoreMissing);
+          this.summaries!.delete(id);
+        }
+        try { await this.saveIndex(); } catch { /* rebuilt from the files */ }
+        await this.syncDirectory();
+        return batch.length;
+      }
+      // Then the person's threads and what hangs off them.
+      const threads: string[] = [];
+      for (const name of (await readdir(this.directory)).filter(file => /^thread_[a-f0-9-]{36}\.json$/.test(file))) {
+        if (threads.length >= batchLimit(limit)) break;
+        const thread = JSON.parse(await readFile(join(this.directory, name), 'utf8')) as Thread;
+        if (isOwnedBy(thread, scope)) threads.push(thread.id);
+      }
+      if (!threads.length) return 0;
+      await (this.threadShares as FileThreadShareStore).purgeFor(threads);
+      for (const name of await readdir(this.directory)) if (threads.some(id => name.startsWith(`.thread-followup-${id}-`))) await unlink(join(this.directory, name)).catch(ignoreMissing);
+      for (const id of threads) await unlink(this.threadPath(id)).catch(ignoreMissing);
+      await this.syncDirectory();
+      return threads.length;
+    });
+  }
   async close(): Promise<void> { await this.queue; this.changeSubscribers.clear(); this.summaries = undefined; await unlink(this.lockPath); }
 }
 
@@ -1065,6 +1103,39 @@ export class PostgresRunRepository implements RunRepository {
       await this.notifyChange(client, run); return run;
     } catch(e) { await client.query('ROLLBACK'); throw e; }
     finally { client.release(); }
+  }
+  /**
+   * Follow-ups and shares of the person's threads, then their Runs a batch at a time (leaves first: a child Run
+   * points at its parent), their Run events and shares going with them, then their threads. Runs are matched by
+   * scan_tenant_id and scan_owner (generated from the Run's own tenantId and owner); everything else by tenant_id and
+   * owner, or through a Run or thread that is.
+   */
+  async purgePerson(scope: Ownership, limit: number, forget?: (runIds: string[]) => Promise<void>): Promise<number> {
+    const n = batchLimit(limit);
+    const followups = await this.pool.query(`DELETE FROM aeeis_thread_followups WHERE ctid IN (SELECT f.ctid FROM aeeis_thread_followups f JOIN aeeis_threads t ON t.id=f.thread_id
+      WHERE t.tenant_id=$1 AND t.owner=$2 LIMIT $3)`, [scope.tenantId, scope.owner, n]);
+    if (followups.rowCount) return followups.rowCount;
+    const runs = await this.pool.query<{ id: string }>(`SELECT r.id FROM aeeis_runs r WHERE r.scan_tenant_id=$1 AND r.scan_owner=$2
+      AND NOT EXISTS (SELECT 1 FROM aeeis_runs c WHERE c.parent_run_id=r.id) ORDER BY r.id LIMIT $3`, [scope.tenantId, scope.owner, n]);
+    const ids = runs.rows.map(row => row.id);
+    if (ids.length) {
+      await forget?.(ids);
+      const client = await this.pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('DELETE FROM aeeis_run_shares WHERE run_id=ANY($1::text[])', [ids]);
+        await client.query('DELETE FROM aeeis_run_events WHERE run_id=ANY($1::text[]) AND tenant_id=$2 AND owner=$3', [ids, scope.tenantId, scope.owner]);
+        const deleted = await client.query('DELETE FROM aeeis_runs WHERE id=ANY($1::text[]) AND scan_tenant_id=$2 AND scan_owner=$3', [ids, scope.tenantId, scope.owner]);
+        await client.query('COMMIT');
+        return deleted.rowCount ?? 0;
+      } catch (error) { await client.query('ROLLBACK').catch(() => undefined); throw error; }
+      finally { client.release(); }
+    }
+    // Events whose Run is already gone (or never had a row).
+    const events = await deleteOwned(this.pool, 'aeeis_run_events', scope, n);
+    if (events) return events;
+    await this.pool.query(`DELETE FROM aeeis_thread_shares WHERE thread_id IN (SELECT id FROM aeeis_threads WHERE tenant_id=$1 AND owner=$2)`, [scope.tenantId, scope.owner]);
+    return deleteOwned(this.pool, 'aeeis_threads', scope, n);
   }
   async close(): Promise<void> { if (this.closed) return; this.closed = true; const entries = [...this.changeSubscribers.entries()]; await Promise.all(entries.map(([handler, subscription]) => this.stopChangeSubscription(handler, subscription))); await Promise.all([this.pool.end(), this.followupLockPool.end()]); }
 }

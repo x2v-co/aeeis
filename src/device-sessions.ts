@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import type { Ownership } from './security/principal.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropFromMap, dropMatching, type PersonScope } from './person-purge.js';
 
 export const deviceIdSchema = z.string().regex(/^device_[0-9a-f-]{36}$/);
 export const deviceCapabilitySchema = z.enum(['read', 'approve', 'execute', 'local_access']);
@@ -30,6 +31,8 @@ export interface DeviceSessionRepository {
   list(scope: Ownership): Promise<DeviceSession[]>;
   touch(id: string, scope: Ownership, now?: string): Promise<DeviceSession>;
   revoke(id: string, scope: Ownership, now?: string): Promise<DeviceSession>;
+  /** Stage 4c: deletes up to `limit` of one person's device sessions. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close?(): Promise<void>;
 }
 
@@ -64,6 +67,7 @@ export class InMemoryDeviceSessionRepository implements DeviceSessionRepository 
     if (current.revokedAt) return current;
     const next = deviceSessionSchema.parse({ ...current, revokedAt: now }); this.sessions.set(id, next); return clone(next);
   }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return dropFromMap(this.sessions, item => owned(item, scope), limit); }
   async close(): Promise<void> {}
 }
 
@@ -80,6 +84,7 @@ export class JsonDeviceSessionRepository implements DeviceSessionRepository {
   async list(scope: Ownership): Promise<DeviceSession[]> { await this.init(); return this.state.sessions.filter(session => owned(session, scope)).sort((a, b) => a.createdAt.localeCompare(b.createdAt)).map(clone); }
   async touch(id: string, scope: Ownership, now = new Date().toISOString()): Promise<DeviceSession> { return this.mutate(id, scope, current => ({ ...current, lastSeenAt: now })); }
   async revoke(id: string, scope: Ownership, now = new Date().toISOString()): Promise<DeviceSession> { return this.mutate(id, scope, current => ({ ...current, revokedAt: current.revokedAt ?? now })); }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return this.serial(async () => { await this.load(); const { kept, dropped } = dropMatching(this.state.sessions, item => owned(item, scope), limit); if (dropped) await this.save({ sessions: kept }); return dropped; }); }
   async close(): Promise<void> { await this.queue; }
   private async mutate(id: string, scope: Ownership, change: (current: DeviceSession) => DeviceSession): Promise<DeviceSession> { return this.serial(async () => { await this.load(); const index = this.state.sessions.findIndex(item => item.id === id && owned(item, scope)); if (index < 0) throw new DeviceSessionNotFound('Unknown device session'); const next = deviceSessionSchema.parse(change(this.state.sessions[index]!)); const sessions = [...this.state.sessions]; sessions[index] = next; await this.save({ sessions }); return clone(next); }); }
   private async load(): Promise<void> { if (this.loaded) return; try { const parsed = JSON.parse(await readFile(this.path, 'utf8')) as FileState; this.state = { sessions: z.array(deviceSessionSchema).parse(parsed.sessions) }; } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; } this.loaded = true; }
@@ -95,6 +100,8 @@ export class PostgresDeviceSessionRepository implements DeviceSessionRepository 
   async list(scope: Ownership): Promise<DeviceSession[]> { const result = await this.pool.query<{ state: DeviceSession }>('SELECT state FROM aeeis_device_sessions WHERE owner=$1 AND tenant_id=$2 ORDER BY created_at, id', [scope.owner, scope.tenantId]); return result.rows.map(row => deviceSessionSchema.parse(row.state)); }
   async touch(id: string, scope: Ownership, now = new Date().toISOString()): Promise<DeviceSession> { return this.update(id, scope, current => ({ ...current, lastSeenAt: now })); }
   async revoke(id: string, scope: Ownership, now = new Date().toISOString()): Promise<DeviceSession> { return this.update(id, scope, current => ({ ...current, revokedAt: current.revokedAt ?? now })); }
+  /** Deleted by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_device_sessions', scope, limit); }
   async close(): Promise<void> { await this.pool.end(); }
   private async update(id: string, scope: Ownership, change: (current: DeviceSession) => DeviceSession): Promise<DeviceSession> { const client = await this.pool.connect(); try { await client.query('BEGIN'); const result = await client.query<{ state: DeviceSession }>('SELECT state FROM aeeis_device_sessions WHERE id=$1 AND owner=$2 AND tenant_id=$3 FOR UPDATE', [id, scope.owner, scope.tenantId]); const current = result.rows[0]?.state; if (!current) throw new DeviceSessionNotFound('Unknown device session'); const next = deviceSessionSchema.parse(change(current)); await client.query('UPDATE aeeis_device_sessions SET state=$2, revoked_at=$3 WHERE id=$1', [id, next, next.revokedAt ?? null]); await client.query('COMMIT'); return clone(next); } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); } }
 }

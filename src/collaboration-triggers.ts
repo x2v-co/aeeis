@@ -11,6 +11,7 @@ import { postgresAdvisoryXactLock } from './adapters/postgres-lock.js';
 import { digestProtocol } from './protocol.js';
 import { externalInputSchema } from './collaboration.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropMatching, type PersonScope } from './person-purge.js';
 import { childLineage, DEFAULT_MAX_DERIVATION_DEPTH, lineageSchema, validMaxDerivationDepth, type Lineage } from './lineage.js';
 
 const id = z.string().regex(/^[a-z][a-z0-9_.-]{1,127}$/);
@@ -122,6 +123,8 @@ export interface CollaborationTriggerStore {
   getDecision(id: string, scope?: Ownership): Promise<CollaborationTriggerDecision>;
   updateDecision(id: string, change: (decision: CollaborationTriggerDecision) => CollaborationTriggerDecision, scope?: Ownership): Promise<CollaborationTriggerDecision>;
   listDecisions(scope?: Ownership, policyId?: string, limit?: number): Promise<CollaborationTriggerDecision[]>;
+  /** Stage 4c: deletes up to `limit` of one person's decisions, then policies. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -196,6 +199,16 @@ export class FileCollaborationTriggerStore implements CollaborationTriggerStore 
   async getDecision(decisionId: string, scope?: Ownership): Promise<CollaborationTriggerDecision> { const decision = (await this.load()).decisions.find(item => item.id === decisionId); if (!decision || !matchesScope(decision, scope)) throw new CollaborationTriggerNotFound('Unknown collaboration trigger decision'); return decision; }
   updateDecision(decisionId: string, change: (decision: CollaborationTriggerDecision) => CollaborationTriggerDecision, scope?: Ownership): Promise<CollaborationTriggerDecision> { return this.serial(async () => { const state = await this.load(); const index = state.decisions.findIndex(item => item.id === decisionId); if (index < 0 || !matchesScope(state.decisions[index]!, scope)) throw new CollaborationTriggerNotFound('Unknown collaboration trigger decision'); const next = collaborationTriggerDecisionSchema.parse(change(structuredClone(state.decisions[index]!))); if (!matchesScope(next, scope)) throw new CollaborationTriggerNotFound('Unknown collaboration trigger decision'); state.decisions[index] = next; await this.save(state); return next; }); }
   async listDecisions(scope?: Ownership, policyId?: string, limit?: number): Promise<CollaborationTriggerDecision[]> { validateCollectionLimit(limit); const items = this.snapshot().decisions.filter(item => matchesScope(item, scope) && (policyId === undefined || item.policyId === policyId)); return structuredClone(limit === undefined ? items : scopedRecent(items, item => item.startedAt, scope, limit)); }
+  purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.serial(async () => {
+      const state = await this.load(), mine = (item: { owner?: string; tenantId?: string }) => (item.owner ?? 'owner') === scope.owner && (item.tenantId ?? 'local') === scope.tenantId;
+      const decisions = dropMatching(state.decisions, mine, limit);
+      if (decisions.dropped) { await this.save({ ...state, decisions: decisions.kept }); return decisions.dropped; }
+      const policies = dropMatching(state.policies, mine, limit);
+      if (policies.dropped) await this.save({ ...state, policies: policies.kept });
+      return policies.dropped;
+    });
+  }
   async close(): Promise<void> { await this.queue; this.state = undefined; await unlink(this.lockPath).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
 }
 
@@ -276,6 +289,10 @@ export class PostgresCollaborationTriggerStore implements CollaborationTriggerSt
     if (limit !== undefined) values.push(limit);
     const rows = await this.pool.query<{ state: unknown }>(`SELECT state FROM aeeis_collaboration_trigger_decisions${filters.length ? ` WHERE ${filters.join(' AND ')}` : ''} ORDER BY created_at DESC, id${limit === undefined ? '' : ` LIMIT $${values.length}`}`, values);
     return rows.rows.map(row => collaborationTriggerDecisionSchema.parse(row.state));
+  }
+  /** Decisions, then policies; both by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return await deleteOwned(this.pool, 'aeeis_collaboration_trigger_decisions', scope, limit) || deleteOwned(this.pool, 'aeeis_collaboration_trigger_policies', scope, limit);
   }
   async close(): Promise<void> { await this.pool.end(); }
 }

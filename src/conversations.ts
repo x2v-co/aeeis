@@ -114,6 +114,8 @@ export interface ConversationStore {
   list(scope: Ownership): Promise<Conversation[]>;
   mutate(id: string, scope: Ownership, change: (value: Conversation) => void): Promise<Conversation>;
   pending(): AsyncIterable<Conversation>;
+  /** Stage 4c: deletes up to `limit` of one person's conversations (their chats with any Bot, theirs or others'). */
+  purgePerson?(scope: Ownership, limit: number): Promise<number>;
 }
 
 /** Apply append-only imported revisions for every view and future execution context. */

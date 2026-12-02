@@ -9,6 +9,7 @@ import { actionRefSchema, normalizeActionPolicy, type ActionPolicy } from './run
 import { digestProtocol } from './protocol.js';
 import type { Ownership } from './security/principal.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropFromMap, dropMatching, type PersonScope } from './person-purge.js';
 
 /**
  * The owner's standing allow and block lists. A Run copies them when it is
@@ -39,6 +40,8 @@ export interface ActionPolicyStore {
   init?(): Promise<void>;
   get(scope: Ownership): Promise<OwnerActionPolicy>;
   change(scope: Ownership, change: OwnerActionPolicyChange, now?: string): Promise<OwnerActionPolicy>;
+  /** Stage 4c: deletes one person's lists. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close?(): Promise<void>;
 }
 
@@ -90,6 +93,7 @@ export class InMemoryActionPolicyStore implements ActionPolicyStore {
     this.policies.set(key(scope), structuredClone(next));
     return structuredClone(next);
   }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return dropFromMap(this.policies, item => item.owner === scope.owner && item.tenantId === scope.tenantId, limit); }
 }
 
 /** Durable single-writer JSON store. */
@@ -132,6 +136,14 @@ export class JsonActionPolicyStore implements ActionPolicyStore {
       const next = applyOwnerActionPolicyChange(current, change, now);
       if (next !== current) this.persist([...this.policies.filter(item => !(item.owner === scope.owner && item.tenantId === scope.tenantId)), next]);
       return structuredClone(next);
+    });
+  }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.serial(async () => {
+      if (!this.loaded || !this.lockOwned) throw new Error('Action policy store is not open');
+      const { kept, dropped } = dropMatching(this.policies, item => item.owner === scope.owner && item.tenantId === scope.tenantId, limit);
+      if (dropped) this.persist(kept);
+      return dropped;
     });
   }
   async close(): Promise<void> {
@@ -186,6 +198,8 @@ export class PostgresActionPolicyStore implements ActionPolicyStore {
       throw error;
     } finally { client.release(); }
   }
+  /** Deleted by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_action_policies', scope, limit); }
   async close(): Promise<void> { await this.pool.end(); }
 }
 

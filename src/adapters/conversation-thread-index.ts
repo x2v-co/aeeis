@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { Ownership } from '../security/principal.js';
 import { withPostgresMigrationLock } from './postgres-migration.js';
 import { createPostgresPool } from './postgres-pool.js';
+import { deleteOwned, dropFromMap, type PersonScope } from '../person-purge.js';
 
 /**
  * Which conversation and task a Run thread belongs to, and the last Run notice
@@ -32,6 +33,8 @@ export interface ConversationThreadIndex {
   /** Whether the one-time fill from existing conversations has finished. */
   seeded(): Promise<boolean>;
   markSeeded(): Promise<void>;
+  /** Stage 4c: deletes up to `limit` of one person's links. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
 }
 
 const owned = (link: ThreadLink | undefined, scope: Ownership) => link && link.owner === scope.owner && link.tenantId === scope.tenantId ? structuredClone(link) : undefined;
@@ -56,6 +59,11 @@ export class InMemoryConversationThreadIndex implements ConversationThreadIndex 
   }
   async seeded(): Promise<boolean> { return this.done; }
   async markSeeded(): Promise<void> { this.done = true; await this.persist(); }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    const dropped = dropFromMap(this.links, link => link.owner === scope.owner && link.tenantId === scope.tenantId, limit);
+    if (dropped) await this.persist();
+    return dropped;
+  }
   protected async persist(): Promise<void> {}
 }
 
@@ -78,6 +86,7 @@ export class FileConversationThreadIndex extends InMemoryConversationThreadIndex
   override link(entry: Omit<ThreadLink, 'notified'>, notified?: ThreadNotice): Promise<boolean> { return this.serial(() => super.link(entry, notified)); }
   override markNotified(threadId: string, scope: Ownership, notified: ThreadNotice): Promise<void> { return this.serial(() => super.markNotified(threadId, scope, notified)); }
   override markSeeded(): Promise<void> { return this.serial(() => super.markSeeded()); }
+  override purgePerson(scope: PersonScope, limit: number): Promise<number> { return this.serial(() => super.purgePerson(scope, limit)); }
   protected override async persist(): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
     const temp = `${this.path}.${randomUUID()}.tmp`;
@@ -101,6 +110,8 @@ export class PostgresConversationThreadIndex implements ConversationThreadIndex 
       await client.query(`CREATE TABLE IF NOT EXISTS aeeis_conversation_thread_seed (name text PRIMARY KEY)`);
     });
   }
+  /** Deleted by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_conversation_threads', scope, limit); }
   async close(): Promise<void> { await this.pool.end(); }
   async link(entry: Omit<ThreadLink, 'notified'>, notified?: ThreadNotice): Promise<boolean> {
     const value = threadLinkSchema.parse({ ...entry, ...(notified ? { notified } : {}) });

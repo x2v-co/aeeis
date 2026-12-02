@@ -7,6 +7,7 @@ import type { Ownership } from './security/principal.js';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { postgresAdvisoryXactLock } from './adapters/postgres-lock.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { batchLimit, deleteOwned, type PersonScope } from './person-purge.js';
 
 /** A budget shared by every billable surface owned by one tenant. */
 export const globalBudgetSchema = z.object({
@@ -138,6 +139,8 @@ export interface GlobalBudgetLedger {
    * cannot be settled through the operator reconciliation boundary. */
   reconcile(accountKey: string, idempotencyKey: string, usage?: GlobalBudgetUsage, reconciliation?: GlobalBudgetReconciliation): Promise<void>;
   get(accountKey: string): Promise<GlobalBudgetAccount | undefined>;
+  /** Stage 4c: deletes up to `limit` accounts kept for one person (per-person rules). Shared accounts stay. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -265,6 +268,14 @@ export class FileGlobalBudgetLedger implements GlobalBudgetLedger {
   async release(accountKey: string, key: string): Promise<void> { await this.exclusive(() => releaseInAccount(requireAccount(this.state.accounts, accountKey), key)); }
   async reconcile(accountKey: string, key: string, usage: GlobalBudgetUsage = {}, reconciliation?: GlobalBudgetReconciliation): Promise<void> { await this.exclusive(() => reconcileInAccount(requireAccount(this.state.accounts, accountKey), key, usage, reconciliation)); }
   async get(accountKey: string): Promise<GlobalBudgetAccount | undefined> { await this.init(); const value = this.state.accounts[accountKey]; return value ? structuredClone(value) : undefined; }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.exclusive(() => {
+      const doomed = Object.entries(this.state.accounts).filter(([, account]) => account.owner === scope.owner && account.tenantId === scope.tenantId).slice(0, batchLimit(limit)).map(([key]) => key);
+      for (const key of doomed) delete this.state.accounts[key];
+      if (doomed.length) this.persist();
+      return doomed.length;
+    });
+  }
   async close(): Promise<void> { await this.tail; }
   protected persist(): void {
     const directory = dirname(this.filePath); mkdirSync(directory, { recursive: true, mode: 0o700 }); const temp = `${this.filePath}.${randomUUID()}.tmp`; let fd: number | undefined;
@@ -292,6 +303,8 @@ export class PostgresGlobalBudgetLedger implements GlobalBudgetLedger {
   async release(accountKey: string, key: string): Promise<void> { await this.withExisting(accountKey, account => { releaseInAccount(account, key); return { account }; }); }
   async reconcile(accountKey: string, key: string, usage: GlobalBudgetUsage = {}, reconciliation?: GlobalBudgetReconciliation): Promise<void> { let error: Error | undefined; await this.withExisting(accountKey, account => { try { reconcileInAccount(account, key, usage, reconciliation); } catch (e) { error = e as Error; } return { account }; }); if (error) throw error; }
   async get(accountKey: string): Promise<GlobalBudgetAccount | undefined> { const result = await this.pool.query('SELECT * FROM aeeis_global_budget_accounts WHERE account_key=$1', [accountKey]); return result.rows[0] ? rowToAccount(result.rows[0]) : undefined; }
+  /** Deleted by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_global_budget_accounts', scope, limit); }
   async close(): Promise<void> { await this.pool.end(); }
   private async withAccount(input: Pick<GlobalBudgetAccount, 'accountKey' | 'owner' | 'tenantId' | 'windowKey' | 'budget'>, operation: (account: GlobalBudgetAccount) => { account: GlobalBudgetAccount; result?: GlobalBudgetReservation }): Promise<GlobalBudgetReservation> {
     const client = await this.pool.connect(); try { await client.query('BEGIN'); await postgresAdvisoryXactLock(client, 'aeeis:global-budget', input.accountKey); const row = await client.query('SELECT * FROM aeeis_global_budget_accounts WHERE account_key=$1 FOR UPDATE', [input.accountKey]); const result = operation(row.rows[0] ? rowToAccount(row.rows[0]) : newAccount(input)); await saveAccount(client, result.account); await client.query('COMMIT'); return result.result!; } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); } }

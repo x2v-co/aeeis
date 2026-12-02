@@ -12,6 +12,7 @@ import type { AeeisService } from './application/aeeis-service.js';
 import type { Plan, PlanNode, Id } from './contracts.js';
 import type { Ownership } from './security/principal.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropFromMap, dropMatching, type PersonScope } from './person-purge.js';
 
 export type TaskDispatchState = 'queued' | 'dispatched' | 'waiting' | 'succeeded' | 'failed' | 'unknown' | 'cancelled';
 
@@ -73,6 +74,8 @@ export interface TaskDispatchRepository {
   /** Run one recovery sweep under a scope-wide, non-blocking lease. */
   withRecoveryLease?<T>(scope: Ownership, work: () => Promise<T>): Promise<T | undefined>;
   mutate(id: string, change: (record: TaskDispatchRecord) => void, scope?: Ownership): Promise<TaskDispatchRecord>;
+  /** Stage 4c: deletes up to `limit` of one person's dispatch records. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -162,6 +165,7 @@ export class InMemoryTaskDispatchRepository implements TaskDispatchRepository {
     change(current); current.updatedAt = new Date().toISOString();
     this.records.set(id, clone(current)); return clone(current);
   }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return dropFromMap(this.records, record => own(record, scope), limit); }
   async close(): Promise<void> {}
 }
 
@@ -240,6 +244,11 @@ export class FileTaskDispatchRepository implements TaskDispatchRepository {
     if (!stored || (scope && !own(stored, scope))) throw new NotFound('Unknown task dispatch');
     const current = clone(stored); change(current); current.updatedAt = new Date().toISOString();
     this.persist({ records: this.state.records.map(record => record.id === id ? current : record) }); return clone(current);
+  }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    const { kept, dropped } = dropMatching(this.state.records, record => own(record, scope), limit);
+    if (dropped) this.persist({ records: kept });
+    return dropped;
   }
   async close(): Promise<void> {
     if (this.lockOwned) { unlinkSync(`${this.filePath}.lock`); this.lockOwned = false; }
@@ -358,6 +367,8 @@ export class PostgresTaskDispatchRepository implements TaskDispatchRepository {
     } catch (error) { await client.query('ROLLBACK'); throw error; }
     finally { client.release(); }
   }
+  /** Deleted by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_task_dispatches', scope, limit); }
   async close(): Promise<void> { await this.pool.end(); }
 }
 

@@ -3,6 +3,7 @@ import pg from 'pg';
 import type { BrainClaim, BrainEmbeddingProvider, BrainSemanticHit, BrainSemanticIndexMaintenance, BrainSemanticSearchRequest } from '../brain.js';
 import { withPostgresMigrationLock } from './postgres-migration.js';
 import { createPostgresPool } from './postgres-pool.js';
+import { deleteOwned, type PersonScope } from '../person-purge.js';
 
 /**
  * PostgreSQL/pgvector side index for Brain claims. The JSON Brain state stays
@@ -100,6 +101,8 @@ export class PostgresBrainSemanticIndex implements BrainSemanticIndexMaintenance
     return result.rows.map(row => ({ claimId: row.claim_id, score: clampScore(1 - Number(row.distance)) }));
   }
 
+  /** Stage 4c: by tenant_id and owner. Saving the Brain reconciles this too, but that may fail while embedding is down. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_brain_embeddings', scope, limit); }
   async close(): Promise<void> { await this.pool.end(); }
 }
 

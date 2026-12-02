@@ -11,6 +11,7 @@ import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { postgresAdvisoryLockKeys } from './adapters/postgres-lock.js';
 import { HttpDependencyProbe, type DependencyHealth } from './dependency-health.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropMatching, type PersonScope } from './person-purge.js';
 
 const executeFile = promisify(execFileCallback);
 
@@ -46,6 +47,8 @@ export interface ProjectionOutbox {
   deliver(id: string, sink: ProjectionSink, scope?: Ownership): Promise<ProjectionEvent>;
   deliverPending(sink: ProjectionSink, limit?: number, scope?: Ownership): Promise<{ delivered: number; failed: number; events: ProjectionEvent[] }>;
   reconcile(id: string, outcome: 'completed' | 'failed', reason: string, externalId?: string, scope?: Ownership): Promise<ProjectionEvent>;
+  /** Stage 4c: deletes up to `limit` of one person's outbox events, delivered or not. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -143,6 +146,14 @@ export class FileProjectionOutbox implements ProjectionOutbox {
       const at = new Date().toISOString();
       state.events[index] = { ...event, status: outcome === 'completed' ? 'delivered' : 'failed', updatedAt: at, ...(outcome === 'completed' ? { deliveredAt: at, ...(externalId ? { externalId } : {}) } : {}), lastError: outcome === 'failed' ? reason : undefined };
       await this.save(state); return structuredClone(state.events[index]!);
+    });
+  }
+  purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.serial(async () => {
+      const state = await this.load();
+      const { kept, dropped } = dropMatching(state.events, event => (event.owner ?? 'owner') === scope.owner && (event.tenantId ?? 'local') === scope.tenantId, limit);
+      if (dropped) await this.save({ ...state, events: kept });
+      return dropped;
     });
   }
   async close(): Promise<void> { await this.queue; this.state = undefined; await unlink(this.lockPath).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
@@ -307,6 +318,8 @@ export class PostgresProjectionOutbox implements ProjectionOutbox {
     if (!result.rows[0]) throw new ProjectionNotFound('Projection event disappeared after idempotent insert');
     return projectionEventSchema.parse(result.rows[0].state);
   }
+  /** Deleted by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_projection_events', scope, limit); }
   async close(): Promise<void> { await this.pool.end(); }
 }
 

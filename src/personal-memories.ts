@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { postgresAdvisoryXactLock } from './adapters/postgres-lock.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropMatching, type PersonScope } from './person-purge.js';
 import { brainBundleContentHash, type BrainBundle, type BrainClaim } from './brain.js';
 import { openAggregate, pick, sealAggregate } from './content-encryption.js';
 import type { Ownership } from './security/principal.js';
@@ -118,6 +119,8 @@ export interface PersonalMemoryStore {
    * asked for by id and how many are active, and returns what to store.
    */
   write<T>(tenantId: string, owner: string, scopeRef: string, ids: readonly string[], work: (found: PersonalMemory[], activeCount: number) => { upsert: PersonalMemory[]; result: T }): Promise<T>;
+  /** Stage 4c: deletes up to `limit` of one person's memories, their Bots' memories included (same owner). */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close?(): Promise<void>;
 }
 
@@ -165,6 +168,14 @@ export class InMemoryPersonalMemoryStore implements PersonalMemoryStore {
       const replaced = new Set(next.map(row => row.id));
       await this.persist([...this.rows.filter(row => !(row.tenantId === tenantId && replaced.has(row.id))), ...next]);
       return result;
+    });
+  }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.queue.run(`purge\u0000${scope.tenantId}\u0000${scope.owner}`, async () => {
+      await this.ready();
+      const { kept, dropped } = dropMatching(this.rows, row => row.tenantId === scope.tenantId && row.owner === scope.owner, limit);
+      if (dropped) await this.persist(kept);
+      return dropped;
     });
   }
   protected async ready(): Promise<void> {}
@@ -246,6 +257,8 @@ export class PostgresPersonalMemoryStore implements PersonalMemoryStore {
       throw error;
     } finally { client.release(); }
   }
+  /** Deleted by tenant_id and owner: a person's Bots' memories carry the same owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_personal_memories', scope, limit); }
   async close(): Promise<void> { await this.pool.end(); }
 }
 

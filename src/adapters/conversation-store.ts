@@ -11,6 +11,7 @@ import { NotFound } from '../runtime/repository.js';
 import type { Ownership } from '../security/principal.js';
 import { withPostgresMigrationLock } from './postgres-migration.js';
 import { createPostgresPool } from './postgres-pool.js';
+import { batchLimit, deleteOwned, dropFromMap } from '../person-purge.js';
 import { openAggregate, pick, sealAggregate } from '../content-encryption.js';
 
 const uuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
@@ -176,6 +177,7 @@ export class InMemoryConversationStore implements ConversationStore {
   private readonly records = new Map<string, Conversation>();
   async init(): Promise<void> {}
   async close(): Promise<void> {}
+  async purgePerson(scope: Ownership, limit: number): Promise<number> { return dropFromMap(this.records, value => owned(value, scope), limit); }
   async create(value: Conversation): Promise<void> {
     const copy = prepare(value);
     assert(!this.records.has(copy.id), 'Conversation already exists');
@@ -317,6 +319,19 @@ export class FileConversationStore implements ConversationStore {
       await unlink(temp).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
     }
   }
+  purgePerson(scope: Ownership, limit: number): Promise<number> {
+    return this.operation(async () => {
+      let dropped = 0;
+      for (const id of await this.ids()) {
+        if (dropped >= batchLimit(limit)) break;
+        if (!owned(await this.read(id), scope)) continue;
+        await unlink(this.path(id)).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
+        dropped += 1;
+      }
+      if (dropped) await this.syncDirectory();
+      return dropped;
+    });
+  }
   create(value: Conversation): Promise<void> {
     // Snapshot before queueing so caller edits cannot change the pending write.
     let copy: Conversation;
@@ -433,6 +448,8 @@ export class PostgresConversationStore implements ConversationStore {
     catch (error) { await this.close(); throw error; }
   }
   async close(): Promise<void> { if (!this.closed) { this.closed = true; await this.pool.end(); } }
+  /** Deleted by tenant_id and owner. */
+  async purgePerson(scope: Ownership, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_conversations', scope, limit); }
   async create(value: Conversation): Promise<void> {
     const copy = prepare(value);
     try {
