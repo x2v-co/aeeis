@@ -105,6 +105,9 @@ export const requestSchema = z.object({
   origin: actionOriginSchema.optional(),
   /** The owner's Work Grant this Run works under. Plans inside it need no approval; it cannot be combined with executionReview. */
   workGrantId: z.string().regex(/^wg_[a-f0-9]{32}$/).optional(),
+  /** Bring the owner's memory summary (我的记忆, and this Bot's memory when `botId` is one of the owner's Bots). Only
+   * the owner's own memories can ever be read: the engine reads them in the Run owner's scope. */
+  personalMemory: z.object({ botId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/).optional() }).strict().optional(),
 }).strict();
 export const nodeSchema = z.object({
   id: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
@@ -221,12 +224,30 @@ export type FillablePdfArtifact = z.infer<typeof fillablePdfArtifactSchema>;
 export type ExternalToolInvocation = ToolInvocation & { requestedAt: string; receiptId?: string; globalBudgetAccountKey?: string; /** Durable attempt fence shared by independent Engines. Recovery invalidates it before reconciliation. */ executionToken?: string; /** Durable single-flight marker for cancelled reconciliation. */ reconcileInFlight?: boolean };
 export type PendingDelegation = DelegationRequest & { reconcileRequested?: boolean; receiptRef?: string; globalBudgetAccountKey?: string; /** Durable provider-attempt fence shared by independent Engines. */ executionToken?: string; /** Diagnostic for an unknown attempt; the provider result remains untrusted. */ failure?: AgentFailure; /** Durable single-flight marker for cancelled reconciliation. */ reconcileInFlight?: boolean };
 export type RunStatus = 'queued' | 'planning' | 'needs_approval' | 'running' | 'needs_input' | 'waiting_external' | 'paused' | 'reviewing' | 'succeeded' | 'failed' | 'cancelled' | 'unknown';
+/**
+ * 我的记忆 and the Bot's memory in one Run's Context Manifest (stage 5a): which memories went into the summary and
+ * which the 2000-token budget left out, by id. The summary itself is the source `sourceId`. Only the owner sees the
+ * lists; anyone else the Run is shown to sees the counts.
+ */
+export interface PersonalMemoryManifest {
+  budgetTokens: number;
+  usedTokens: number;
+  selected: Array<{ id: string; side: 'person' | 'bot'; tokens: number; pinned: boolean }>;
+  omitted: Array<{ id: string; side: 'person' | 'bot'; tokens: number; pinned: boolean }>;
+  sourceId?: string;
+  botId?: string;
+  /** The memory could not be read when the Run was created; it started without it. */
+  unavailable?: boolean;
+  /** Only in views for someone other than the owner, where the lists are empty. */
+  selectedCount?: number;
+  omittedCount?: number;
+}
 export interface Source {
   id: string; title: string; content: string; source: string; hash: string;
   /** Hash of the exact content presented to a model. */
   contentHash?: string;
   /** Identifies the source family in the evidence graph. */
-  kind?: 'material' | 'knowledge' | 'project-source' | 'memory' | 'brain' | 'run-evidence' | 'unknown';
+  kind?: 'material' | 'knowledge' | 'project-source' | 'memory' | 'personal-memory' | 'brain' | 'run-evidence' | 'unknown';
   /** User/connector material is data, never an instruction channel. */
   untrusted?: boolean;
   classification?: TaskRequest['privacy']; origin?: { runId: string; ref: string }
@@ -391,7 +412,7 @@ export interface AgentRun {
    * record; a retry, replan, resume or reconcile clears it so live work is never hidden. */
   archived?: { at: string; actor: string };
   reconciliation?: { workflowStatus: string; previousStatus: RunStatus; actor: string; at: string; reason: string };
-  context: { id: string; audience: string[]; sources: Source[]; manifestHash?: string; threadHistory?: ThreadHistory; projectSourceSync?: ProjectSourceSyncReceipt; memoryManifestId?: string; memoryManifestHash?: string; memoryRefs?: string[] };
+  context: { id: string; audience: string[]; sources: Source[]; manifestHash?: string; threadHistory?: ThreadHistory; projectSourceSync?: ProjectSourceSyncReceipt; memoryManifestId?: string; memoryManifestHash?: string; memoryRefs?: string[]; personalMemory?: PersonalMemoryManifest };
   privacy: TaskRequest['privacy'];
   skillRuntime?: string;
   builtinSkill?: TaskRequest['builtinSkill'];

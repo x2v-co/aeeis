@@ -31,6 +31,8 @@ const importedId = (room: string, event: string) => `message_${hash(`${room}:${e
 export class BotDialogueService {
   /** Bots other people opened to this scope (stage 3c). */
   openBots?: OpenBots;
+  /** 我的记忆 and this Bot's memory for replies in the owner's own chat (memory design stage 5a). A failed read means no memory. */
+  memorySummary?: (scope: Ownership, botId: string | undefined) => Promise<{ content: string }>;
   constructor(readonly store: BotDialogueStore, private readonly conversations: ConversationService,
     private readonly aggregates: ConversationStore, private readonly domain: AeeisService,
     private readonly events: SessionEventService, private readonly bots?: OwnedBotStore,
@@ -320,9 +322,14 @@ export class BotDialogueService {
         // Someone else's Bot knows only its public profile here: no standing instruction, no team, no owner memory.
         const team = borrowed ? [] : await this.team(bot.id, scope);
         const transcript = visibleConversationMessages(current.messages).slice(-30).map(m => ({ speaker: m.speaker, text: m.text }));
+        // The owner's memory only in the owner's own chat, said by the owner: never a borrowed Bot's chat.
+        const ownChat = !borrowed && !current.botOwner && (!trigger.speaker || (trigger.speaker.role === 'user' && trigger.speaker.id === scope.owner));
+        const memory = ownChat && this.memorySummary
+          ? (await this.memorySummary(scope, bot.id === 'aeeis' ? undefined : bot.id).catch(error => { console.error('AEEIS memory summary unavailable for a reply', error instanceof Error ? error.message : error); return undefined; }))?.content
+          : undefined;
         const input = borrowed
           ? { bot: publicBotProfile(borrowed.bot, borrowed.open), borrowedBy: { note: `这位 Bot 属于${await this.openBots!.ownerName(borrowed.bot.owner, scope.tenantId)}，对方开放给了现在说话的人（user）。只照背景回答这个人；你不知道主人的其他事，也不替主人做决定。` }, tasks: current.tasks.slice(-20).map(task => task.title), transcript_untrusted: transcript }
-          : { bot: ownBotInput(bot), ...(team.length ? { team } : {}), standingInstruction: current.standingInstruction, tasks: current.tasks.slice(-20).map(task => task.title), transcript_untrusted: transcript };
+          : { bot: ownBotInput(bot), ...(team.length ? { team } : {}), standingInstruction: current.standingInstruction, ...(memory ? { memory_untrusted: memory } : {}), tasks: current.tasks.slice(-20).map(task => task.title), transcript_untrusted: transcript };
         const raw = await complete(input, key, used => { tokens += used; });
         if (!raw || typeof raw !== 'object' || !('reply' in raw) || typeof raw.reply !== 'string' || !raw.reply.trim()) throw new Conflict('Invalid Bot reply');
         reply = raw.reply;

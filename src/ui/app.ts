@@ -63,7 +63,7 @@ interface RunView extends RunSummary {
   evolution?: Array<{ target: string; version: string }>;
   corrections?: Array<{ id: string; text: string; candidateId: string; sourceRefs: string[]; createdAt: string }>;
   revision: number; goalId?: string; domainPlanId?: string; followUpPlanId?: string; taskExecution?: { domainPlanId: string; taskId: string; requestHash?: string };
-  privacy?: string; skillRuntime?: string; skillSelection?: { methodId?: string; version?: string; plan: unknown; receiptRef?: string }; skillOutcome?: { outcome: 'success' | 'failure'; receiptRef?: string; error?: string }; approvedTools?: Array<{ id: string; version: string; capabilities: string[]; description?: string }>; toolManifestDigest?: string; resourceSnapshot?: { plugin?: { id: string; version: string; interface: string; digest: string; channel?: string }; skill?: { id: string; version: string; interface: string; digest: string; channel?: string }; workflow?: { id: string; version: string; interface: string; digest: string; channel?: string }; tools?: Array<{ id: string; version: string; interface: string; digest: string; channel?: string }>; lockfileDigest: string; policyDigest: string; resolvedAt: string; resolverVersion: string }; modelDecision?: { selected?: { model?: string; provider?: string }; catalogHash?: string; catalogRetrievedAt?: string; reason?: string }; context?: { id?: string; manifestHash?: string; memoryManifestId?: string; memoryManifestHash?: string; memoryRefs?: string[]; sources: Array<{ id: string; title: string; content: string; source: string; hash: string; contentHash?: string; kind?: string; untrusted?: boolean; classification?: string; origin?: { runId: string; ref: string } }> };
+  privacy?: string; skillRuntime?: string; skillSelection?: { methodId?: string; version?: string; plan: unknown; receiptRef?: string }; skillOutcome?: { outcome: 'success' | 'failure'; receiptRef?: string; error?: string }; approvedTools?: Array<{ id: string; version: string; capabilities: string[]; description?: string }>; toolManifestDigest?: string; resourceSnapshot?: { plugin?: { id: string; version: string; interface: string; digest: string; channel?: string }; skill?: { id: string; version: string; interface: string; digest: string; channel?: string }; workflow?: { id: string; version: string; interface: string; digest: string; channel?: string }; tools?: Array<{ id: string; version: string; interface: string; digest: string; channel?: string }>; lockfileDigest: string; policyDigest: string; resolvedAt: string; resolverVersion: string }; modelDecision?: { selected?: { model?: string; provider?: string }; catalogHash?: string; catalogRetrievedAt?: string; reason?: string }; context?: { id?: string; manifestHash?: string; memoryManifestId?: string; memoryManifestHash?: string; memoryRefs?: string[]; personalMemory?: { budgetTokens: number; usedTokens: number; selected: Array<{ id: string; side: 'person' | 'bot'; pinned: boolean }>; omitted: Array<{ id: string; side: 'person' | 'bot'; pinned: boolean }>; selectedCount?: number; omittedCount?: number; botId?: string; unavailable?: boolean }; sources: Array<{ id: string; title: string; content: string; source: string; hash: string; contentHash?: string; kind?: string; untrusted?: boolean; classification?: string; origin?: { runId: string; ref: string } }> };
   plans: Array<{ hash: string; version: number; summary: string; author?: { type: 'user' | 'model' | 'policy' }; nodes: Array<{ id: string; title: string; instruction?: string; evidenceRequirements?: string; dependsOn: string[]; evidenceRefs?: string[]; evidenceRunId?: string }> }>;
   steps: Array<{ taskId: string; status: string; error?: string; failureReason?: string }>;
   artifacts: Array<{ id: string; title: string; content: string; evidenceRefs: string[]; artifactType?: string; structured?: unknown }>;
@@ -1326,6 +1326,142 @@ $('member-invite-copy')?.addEventListener('click', () => {
 });
 document.querySelector<HTMLAnchorElement>('nav.settings-index a[href="#settings-members"]')?.addEventListener('click', () => { void loadMembers(); });
 void loadMembers();
+// 我的记忆 and each Bot's 记忆 (stage 5a). The owner writes, revises, pins and retracts; the server checks everything.
+interface PersonalMemoryView { id: string; rootId: string; version: number; scopeRef: string; status: 'candidate' | 'active' | 'superseded' | 'retracted'; kind: 'fact' | 'preference' | 'practice'; text: string; priority: 'pinned' | 'normal'; bots?: string[]; validUntil?: string; sourceRefs: string[]; lastUsedAt?: string; useCount: number; createdAt: string; updatedAt: string; retractReason?: string; expired: boolean }
+interface PersonalMemoryPage { scope: string; limit: number; activeCount: number; memories: PersonalMemoryView[] }
+const PERSONAL_MEMORY_KIND: Record<PersonalMemoryView['kind'], string> = { fact: '事实', preference: '偏好', practice: '做法' };
+function memoryBotName(id: string): string { return ownedBotRecords.find(bot => bot.id === id)?.name ?? id; }
+function memoryTags(memory: PersonalMemoryView): HTMLElement {
+  const tags = element('span', '', 'member-tags');
+  tags.append(memberTag(PERSONAL_MEMORY_KIND[memory.kind]));
+  if (memory.priority === 'pinned') tags.append(memberTag('置顶', 'admin'));
+  if (memory.bots?.length) tags.append(memberTag(`只给 ${memory.bots.map(memoryBotName).join('、')}`));
+  if (memory.validUntil) tags.append(memberTag(memory.expired ? '已过期' : `${memory.validUntil} 到期`, memory.expired ? 'pending' : undefined));
+  if (memory.version > 1) tags.append(memberTag(`第 ${memory.version} 版`));
+  return tags;
+}
+function memorySourceLine(memory: PersonalMemoryView): string {
+  const from = memory.sourceRefs.some(ref => ref.startsWith('conversation:')) ? '对话里说「记住」' : '手写';
+  const used = memory.lastUsedAt ? `最后用到 ${new Date(memory.lastUsedAt).toLocaleDateString()}` : '';
+  return [from, `${new Date(memory.updatedAt).toLocaleDateString()} 确认`, used].filter(Boolean).join(' · ');
+}
+/** The memory list and form for one scope: `person:<me>` on the settings page, `bot:<id>` on a Bot's page. */
+/** Without a scope: my own (the server knows who I am). */
+function renderMemoryPanel(host: HTMLElement, scopeRef?: string): void {
+  const isPerson = !scopeRef || scopeRef.startsWith('person:');
+  const note = element('p', '', 'muted');
+  note.setAttribute('role', 'status');
+  const load = async (): Promise<void> => {
+    let page: PersonalMemoryPage;
+    try { page = await api<PersonalMemoryPage>(scopeRef ? `/memories?scope=${encodeURIComponent(scopeRef)}` : '/memories'); }
+    catch (error) { host.replaceChildren(element('p', `读不到记忆：${errorMessage(error)}`, 'muted')); return; }
+    // An unexpected answer reads as an empty page, never as an error in the page.
+    draw({ scope: page?.scope ?? scopeRef ?? '', limit: page?.limit ?? 0, activeCount: page?.activeCount ?? 0, memories: Array.isArray(page?.memories) ? page.memories : [] });
+  };
+  const run = async (work: () => Promise<unknown>, done: string): Promise<void> => {
+    try { await work(); await load(); note.textContent = done; }
+    catch (error) { note.textContent = errorMessage(error); }
+  };
+  const draw = (page: PersonalMemoryPage): void => {
+    host.replaceChildren();
+    host.append(element('p', `已记 ${page.activeCount} 条，最多 ${page.limit} 条。${page.activeCount >= page.limit ? '到上限了，先撤回一些用不上的再记新的。' : ''}`, 'muted'));
+    const form = document.createElement('form');
+    form.className = 'memory-form';
+    const text = document.createElement('textarea');
+    text.maxLength = 500; text.rows = 2; text.required = true;
+    text.placeholder = isPerson ? '一句能单独读懂的话，比如：周报每周五下午发给团队' : '和这个 Bot 职责有关的事实或做法，比如：这个仓库的测试用 npm test';
+    text.setAttribute('aria-label', '要记住的话');
+    const kind = document.createElement('select');
+    kind.setAttribute('aria-label', '种类');
+    for (const [value, label] of Object.entries(PERSONAL_MEMORY_KIND)) { const option = document.createElement('option'); option.value = value; option.textContent = label; kind.append(option); }
+    const pinLabel = element('label', '', 'memory-check');
+    const pin = document.createElement('input'); pin.type = 'checkbox';
+    pinLabel.append(pin, document.createTextNode(' 置顶'));
+    const until = document.createElement('input'); until.type = 'date'; until.setAttribute('aria-label', '到期日（可不填）'); until.title = '到期日（可不填）';
+    const row = element('div', '', 'memory-form-row');
+    row.append(kind, pinLabel, until);
+    const botChecks: HTMLInputElement[] = [];
+    const botRow = element('div', '', 'memory-form-row');
+    if (isPerson && ownedBotRecords.length) {
+      botRow.append(element('span', '只给这些 Bot（都不选就是所有 Bot 都能读）：', 'muted'));
+      for (const bot of ownedBotRecords) {
+        const label = element('label', '', 'memory-check');
+        const check = document.createElement('input'); check.type = 'checkbox'; check.value = bot.id;
+        botChecks.push(check);
+        label.append(check, document.createTextNode(` ${bot.name}`));
+        botRow.append(label);
+      }
+    }
+    const save = element('button', '记下') as HTMLButtonElement; save.type = 'submit';
+    form.append(text, row, ...(botChecks.length ? [botRow] : []), save);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const bots = botChecks.filter(check => check.checked).map(check => check.value);
+      void run(() => api('/memories', { scope: page.scope, text: text.value, kind: kind.value, pinned: pin.checked, ...(bots.length ? { bots } : {}), ...(until.value ? { validUntil: until.value } : {}) }), '记下了。下一个 Run 开始带上，正在跑的 Run 不变。');
+    });
+    host.append(form);
+    const active = page.memories.filter(memory => memory.status === 'active');
+    const list = element('div', '', 'member-list');
+    if (!active.length) list.append(element('p', isPerson ? '还没有记忆。' : '这个 Bot 还没有自己的记忆。', 'muted'));
+    for (const memory of active) {
+      const item = element('div', '', 'member-row memory-row');
+      item.dataset.memory = memory.id;
+      const title = element('strong', memory.text, 'memory-text');
+      title.append(memoryTags(memory));
+      item.append(title, element('small', memorySourceLine(memory)));
+      const actions = element('div', '', 'member-actions');
+      const edit = element('button', '改', 'quiet-button') as HTMLButtonElement; edit.type = 'button';
+      edit.addEventListener('click', () => {
+        const next = window.prompt('改成（旧版本会留在历史里，不再带进 Run）', memory.text)?.trim();
+        if (next && next !== memory.text) void run(() => api(`/memories/${encodeURIComponent(memory.id)}`, { text: next }, 'PUT'), '改好了，旧版本留在历史里。');
+      });
+      const pinned = element('button', memory.priority === 'pinned' ? '取消置顶' : '置顶', 'quiet-button') as HTMLButtonElement; pinned.type = 'button';
+      pinned.addEventListener('click', () => { void run(() => api(`/memories/${encodeURIComponent(memory.id)}`, { pinned: memory.priority !== 'pinned' }, 'PUT'), memory.priority === 'pinned' ? '取消置顶了。' : '置顶了：预算不够时先带它。'); });
+      const retract = element('button', '撤回', 'quiet-button') as HTMLButtonElement; retract.type = 'button';
+      retract.addEventListener('click', () => {
+        const reason = window.prompt('撤回的原因（会留在历史里）', '')?.trim();
+        if (reason) void run(() => api(`/memories/${encodeURIComponent(memory.id)}/retract`, { reason }, 'POST'), '撤回了，以后的 Run 不再带上。');
+      });
+      actions.append(edit, pinned, retract);
+      item.append(actions);
+      list.append(item);
+    }
+    host.append(list);
+    const history = page.memories.filter(memory => memory.status === 'superseded' || memory.status === 'retracted');
+    if (history.length) {
+      const details = document.createElement('details');
+      details.append(element('summary', `旧版本和撤回的（${history.length}）`));
+      for (const memory of history) {
+        const line = element('p', '', 'muted');
+        line.textContent = `${memory.status === 'retracted' ? `撤回（${memory.retractReason ?? ''}）` : '被新版本取代'}：${memory.text}`;
+        details.append(line);
+      }
+      host.append(details);
+    }
+    if (isPerson) {
+      const exportButton = element('button', '导出我的记忆和 Bot 的记忆', 'quiet-button') as HTMLButtonElement; exportButton.type = 'button';
+      exportButton.addEventListener('click', () => {
+        void api<unknown>('/memories/export').then(bundle => {
+          const link = document.createElement('a');
+          link.href = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' }));
+          link.download = 'aeeis-memories.json';
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+        }).catch(error => { note.textContent = errorMessage(error); });
+      });
+      host.append(exportButton);
+    }
+    host.append(note);
+  };
+  host.replaceChildren(element('p', '正在读取…', 'muted'));
+  void load();
+}
+function loadMyMemory(): void {
+  const host = $('memory-panel');
+  if (host) renderMemoryPanel(host);
+}
+document.querySelector<HTMLAnchorElement>('nav.settings-index a[href="#settings-memory"]')?.addEventListener('click', () => { loadMyMemory(); });
+loadMyMemory();
 // The Settings page's own index: jump within the open pane without changing the URL.
 document.querySelectorAll<HTMLAnchorElement>('nav.settings-index a').forEach(link => {
   link.addEventListener('click', event => {
@@ -3543,6 +3679,8 @@ function profileBotSections(botId: string, bot: RosterBot | undefined): ProfileS
       autonomy.append(select);
     } else autonomy.append(element('p', BOT_AUTONOMY_LABEL[owned.autonomy ?? 'reply']));
     sections.push({ key: 'autonomy', title: '自主程度', body: autonomy });
+    const memory = element('div');
+    sections.push({ key: 'memory', title: '记忆', body: memory, collapsed: true, onOpen: () => renderMemoryPanel(memory, `bot:${owned.id}`) });
     sections.push({ key: 'open', title: '对别人开放', body: profileOpenSection(owned.id) });
     sections.push({ key: 'usage', title: '别人怎么用它', body: profileUsageSection(owned.id), collapsed: true });
   }
@@ -6789,7 +6927,8 @@ async function sendConversation(intent: 'discuss' | 'execute', retry = false, se
     if ((JSON.parse(attempt.body) as { runOptions?: { acceptance?: unknown } }).runOptions?.acceptance) clearAcceptance();
     $<HTMLFormElement>('conversation-composer').reset();
     acceptConversation(result.conversation);
-    $('conversation-status').textContent = `系统回执：${result.response}`;
+    const remembered = (result as ConversationPost & { remembered?: RememberedNote }).remembered;
+    if (remembered) showRemembered(remembered); else $('conversation-status').textContent = `系统回执：${result.response}`;
     // A Run is only opened on a separate explicit view action. Receiving a notification never steals focus.
   } catch (error) {
     if (epoch !== conversationEpoch) return;
@@ -6801,6 +6940,26 @@ async function sendConversation(intent: 'discuss' | 'execute', retry = false, se
     $('conversation-error').textContent = `${errorMessage(error)}${conversationNeedsRefresh ? '。请点击“刷新对话”，核对焦点后再明确发送；不会自动执行。' : conversationAttempt ? '。结果尚未确认，请重试原请求。' : ''}`;
     $('conversation-status').textContent = '';
   } finally { if (epoch === conversationEpoch) { conversationBusy = false; updateConversationControls(); } }
+}
+type RememberedNote = { memory: { id: string; text: string }; whose: 'person' | 'bot'; botId?: string; earlier?: 'active' | 'superseded' | 'retracted' } | { error: string };
+/** 「记住」 said in a chat: what became of it, and a way to put it in the other scope (memory design §4). */
+function showRemembered(note: RememberedNote): void {
+  const status = $('conversation-status');
+  if ('error' in note) { status.textContent = `消息已发出，但没有记下：${note.error}`; return; }
+  const whose = note.whose === 'bot' ? '这个 Bot 的记忆' : '我的记忆';
+  if (note.earlier === 'superseded' || note.earlier === 'retracted') { status.textContent = `这条之前已经记过，后来${note.earlier === 'retracted' ? '撤回了' : '改过了'}，这次没有再记。`; return; }
+  status.textContent = `${note.earlier ? '这条已经记过' : '记下了'}（${whose}）：${note.memory.text}。下一个 Run 开始带上。`;
+  const target = note.whose === 'bot' ? 'person' : note.botId ? `bot:${note.botId}` : undefined;
+  if (!target) return;
+  const move = element('button', note.whose === 'bot' ? '改记到我的记忆' : '改记到这个 Bot', 'quiet-button') as HTMLButtonElement;
+  move.type = 'button';
+  move.addEventListener('click', () => {
+    move.disabled = true;
+    void api<{ id: string; text: string }>(`/memories/${encodeURIComponent(note.memory.id)}/move`, { scope: target })
+      .then(memory => { showRemembered({ memory, whose: note.whose === 'bot' ? 'person' : 'bot', ...(note.botId ? { botId: note.botId } : {}) }); })
+      .catch(error => { status.textContent = `没能改：${errorMessage(error)}`; });
+  });
+  status.append(' ', move);
 }
 $('conversation-text').addEventListener('keydown', event => {
   if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.isComposing || event.keyCode === 229) return;
@@ -10303,7 +10462,25 @@ function render(run: RunView): void {
   const contextSummary: string[] = [];
   if (run.context?.manifestHash) contextSummary.push(`Context Manifest hash ${run.context.manifestHash}`);
   if (run.context?.memoryManifestId) contextSummary.push(`Goal Memory Manifest：${run.context.memoryManifestId} · hash ${run.context.memoryManifestHash ?? 'legacy'} · 冻结 ${run.context.memoryRefs?.length ?? 0} 条记忆引用`);
+  const personal = run.context?.personalMemory;
+  if (personal) {
+    const used = personal.selectedCount ?? personal.selected.length, left = personal.omittedCount ?? personal.omitted.length;
+    const sides = personal.selected.length ? `（我的记忆 ${personal.selected.filter(item => item.side === 'person').length} 条，Bot 的记忆 ${personal.selected.filter(item => item.side === 'bot').length} 条）` : '';
+    const pinnedLeft = personal.omitted.filter(item => item.pinned).length;
+    if (personal.unavailable) contextSummary.push('长期记忆：这次读不到，Run 没带记忆就开始了');
+    else contextSummary.push(`长期记忆：带上 ${used} 条${sides}，约 ${personal.usedTokens} / ${personal.budgetTokens} token${left ? `；因为预算没带上 ${left} 条${pinnedLeft ? `，其中置顶 ${pinnedLeft} 条` : ''}` : ''}`);
+  }
   $('memory-context').textContent = contextSummary.length ? contextSummary.join(' · ') : '本次 Run 没有绑定 Context Manifest。';
+  if (personal?.omitted.length && run.canEdit) {
+    // The owner sees which memories the budget left out; the texts come from the memory pages, which only the owner can read.
+    const box = element('details');
+    box.append(element('summary', `因为预算没带上的记忆（${personal.omitted.length}）`));
+    sources.append(box);
+    const wanted = new Set(personal.omitted.map(item => item.id));
+    const scopes = [undefined, ...(personal.botId && personal.omitted.some(item => item.side === 'bot') ? [`bot:${personal.botId}`] : [])];
+    void Promise.all(scopes.map(scope => api<{ memories: Array<{ id: string; text: string }> }>(scope ? `/memories?scope=${encodeURIComponent(scope)}` : '/memories').then(page => page.memories).catch(() => [])))
+      .then(pages => { for (const memory of pages.flat().filter(item => wanted.has(item.id))) box.append(element('p', memory.text, 'muted')); });
+  }
   for (const source of run.context?.sources ?? []) {
     const box = element('details');
     box.append(element('summary', `${source.title} · ${privacyLabel(source.classification ?? run.privacy)}`), element('small', `${source.kind ?? 'source'}${source.untrusted ? ' · 外部资料' : ''} · ${source.source} · ${source.id} · sha256 ${source.hash}${source.contentHash ? ` · content ${source.contentHash}` : ''}${source.origin ? ` · 来源 Run ${source.origin.runId}` : ''}`), element('pre', source.content));
