@@ -18,7 +18,7 @@ import { PostgresCollaborationTriggerStore } from '../src/collaboration-triggers
 import { PostgresDeviceSessionRepository } from '../src/device-sessions.js';
 import { PostgresGlobalBudgetLedger } from '../src/global-budget.js';
 import { PostgresMemberIndex, addressKey } from '../src/member-index.js';
-import { MemberRemovals, PostgresMemberRemovalStore, type RemovalTargets } from '../src/member-removal.js';
+import { MemberRemovals, PostgresMemberRemovalStore, forgetInBrain, type RemovalTargets } from '../src/member-removal.js';
 import { PostgresOpenBotUsageStore } from '../src/open-bots.js';
 import { PostgresOwnedBotStore } from '../src/owned-bots.js';
 import { PostgresPersonUsageStore } from '../src/person-quota.js';
@@ -235,4 +235,55 @@ describe('removing a member in PostgreSQL (stage 4c)', () => {
     expect((await s.domain.getMemories(goal.id)).map(memory => memory.owner)).toEqual(['carol']);
     expect((await s.domain.getGoal(goal.id))?.owner).toBe('carol');
   }, 60_000);
+
+  it.skipIf(!databaseUrl)('drops Alice\'s Brain claims without losing another request\'s change, in one process and across two', async () => {
+    const db = await isolatedPostgres(databaseUrl!);
+    cleanup.push(() => db.close());
+    const first = new PostgresBrainStore(db.url), second = new PostgresBrainStore(db.url);
+    await first.init(); await second.init();
+    cleanup.push(async () => { await first.close(); await second.close(); });
+    const claim = (owner: string) => ({ owner, tenantId: T, scope: 'project' as const, scopeRef: 'p', classification: 'internal' as const, kind: 'fact' as const, content: `${owner} 的事`, sourceRefs: [], confidence: 1 });
+    const actor = (id: string) => ({ id, tenantId: T, roles: ['owner' as const] });
+    const owners = async () => (await second.load()).state().claims.map(item => item.owner).sort();
+    const shared = await first.load();
+    shared.addClaim(claim('alice'), actor('alice'));
+    await first.save(shared);
+    // Same process: a request added Bob's claim to the shared Brain and is still awaiting its save.
+    shared.addClaim(claim('bob'), actor('bob'));
+    const pendingSave = first.save(shared);
+    expect(await forgetInBrain(shared, first, { tenantId: T, owner: 'alice' })).toBeGreaterThan(0);
+    await pendingSave;
+    expect(await owners()).toEqual(['bob']);
+
+    // Another process wrote in between: Alice's claim (written there) is removed through a private copy, and a change
+    // pending in this process's stale shared Brain is refused visibly on its own save, not reported as saved.
+    const other = await second.load();
+    other.addClaim(claim('alice'), actor('alice'));
+    await second.save(other);
+    shared.addClaim(claim('carol'), actor('carol'));
+    expect(await forgetInBrain(shared, first, { tenantId: T, owner: 'alice' })).toBeGreaterThan(0);
+    expect(await owners()).toEqual(['bob']);
+    await expect(first.save(shared)).rejects.toThrow(/changed concurrently/);
+  });
+
+  it.skipIf(!databaseUrl)('stops with an error, instead of reporting done, when one of Alice\'s Runs has someone else\'s Run under it', async () => {
+    const db = await isolatedPostgres(databaseUrl!);
+    cleanup.push(() => db.close());
+    const runs = new PostgresRunRepository(db.url); await runs.init();
+    cleanup.push(() => runs.close());
+    const pool = new pg.Pool({ connectionString: db.url });
+    cleanup.push(() => pool.end());
+    const now = new Date().toISOString();
+    await pool.query("INSERT INTO aeeis_threads(id,owner,tenant_id,title,created_at) VALUES('thread_a','alice',$1,'t',now())", [T]);
+    const insert = (id: string, owner: string, parent: string | null, sequence: number) => pool.query('INSERT INTO aeeis_runs(id,revision,state,updated_at,thread_id,parent_run_id,thread_sequence) VALUES($1,0,$2,$3,$4,$5,$6)',
+      [id, { id, owner, tenantId: T }, now, 'thread_a', parent, sequence]);
+    await insert('run_alice_root', 'alice', null, 1);
+    await insert('run_alice_own_child', 'alice', 'run_alice_root', 2);
+    await insert('run_bob_child', 'bob', 'run_alice_root', 3);
+    const scope = { tenantId: T, owner: 'alice' };
+    // Her own leaf goes; her root stays because Bob's Run hangs off it, and the step says so instead of returning 0.
+    expect(await runs.purgePerson(scope, 10)).toBe(1);
+    await expect(runs.purgePerson(scope, 10)).rejects.toThrow(/1 of this person's Runs cannot be deleted \(1 have another person's Run under them\)/);
+    expect((await pool.query('SELECT id, parent_run_id FROM aeeis_runs ORDER BY id')).rows).toEqual([{ id: 'run_alice_root', parent_run_id: null }, { id: 'run_bob_child', parent_run_id: 'run_alice_root' }]);
+  });
 });
