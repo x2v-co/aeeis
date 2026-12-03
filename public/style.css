@@ -1855,3 +1855,11 @@ body.gb #chat-queue > details { margin: 8px 8px 0; }
 body.gb #chat-queue > details > summary { color: var(--muted); font: 500 11px var(--mono); cursor: pointer; }
 .gb-bar .entry-avatar { margin-right: 2px; }
 .gb-bar .entry-avatar .bot-corner { border-color: #fff; }
+
+/* Stage 5b: the Bots' 「想记住」 cards under a chat and on the memory page. */
+.memory-cards { display: grid; gap: 4px; margin: 6px 0; }
+.memory-card { border-left-color: var(--accent, var(--ink)); }
+.memory-card .member-actions button:not(.quiet-button) { font-weight: 600; }
+.memory-candidates { margin: 8px 0; }
+.memory-import { display: inline-block; cursor: pointer; margin-left: 8px; border: 1px solid var(--line-strong); border-radius: 4px; font-weight: 650; }
+.memory-import:hover { border-color: var(--ink); color: var(--ink); }

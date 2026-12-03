@@ -1488,7 +1488,9 @@ $('member-invite-copy')?.addEventListener('click', () => {
 document.querySelector<HTMLAnchorElement>('nav.settings-index a[href="#settings-members"]')?.addEventListener('click', () => { void loadMembers(); });
 void loadMembers();
 // 我的记忆 and each Bot's 记忆 (stage 5a). The owner writes, revises, pins and retracts; the server checks everything.
-interface PersonalMemoryView { id: string; rootId: string; version: number; scopeRef: string; status: 'candidate' | 'active' | 'superseded' | 'retracted'; kind: 'fact' | 'preference' | 'practice'; text: string; priority: 'pinned' | 'normal'; bots?: string[]; validUntil?: string; sourceRefs: string[]; lastUsedAt?: string; useCount: number; createdAt: string; updatedAt: string; retractReason?: string; expired: boolean }
+interface PersonalMemoryView { id: string; rootId: string; version: number; scopeRef: string; status: 'candidate' | 'active' | 'superseded' | 'retracted'; kind: 'fact' | 'preference' | 'practice'; text: string; priority: 'pinned' | 'normal'; bots?: string[]; validUntil?: string; sourceRefs: string[]; lastUsedAt?: string; useCount: number; createdAt: string; updatedAt: string; retractReason?: string; expired: boolean;
+  /** Stage 5b: who proposed it, what its words came from besides the owner, when an unhandled candidate goes, and a Bot's own recorded practice. */
+  proposedBy?: { kind: 'person'; id: string } | { kind: 'bot'; botId: string; runId?: string }; origins?: string[]; expiresAt?: string; conversationId?: string; recorded?: true }
 interface PersonalMemoryPage { scope: string; limit: number; activeCount: number; memories: PersonalMemoryView[] }
 const PERSONAL_MEMORY_KIND: Record<PersonalMemoryView['kind'], string> = { fact: '事实', preference: '偏好', practice: '做法' };
 function memoryBotName(id: string): string { return ownedBotRecords.find(bot => bot.id === id)?.name ?? id; }
@@ -1501,15 +1503,91 @@ function memoryTags(memory: PersonalMemoryView): HTMLElement {
   if (memory.version > 1) tags.append(memberTag(`第 ${memory.version} 版`));
   return tags;
 }
+/** Stage 5b: what a candidate's words came from besides the owner, as the card says it. */
+const MEMORY_ORIGIN: Record<string, string> = { web: '网页', file: '文件', tool: '工具结果', agent: '外部 Agent', material: '资料', 'other-chat': '别人和它的对话', 'group-member': '群里某人的话', import: '导入的文件' };
+function memoryProposer(memory: PersonalMemoryView): string {
+  const by = memory.proposedBy;
+  if (by?.kind !== 'bot') return '';
+  return by.botId === 'aeeis' ? 'AEEIS' : memoryBotName(by.botId);
+}
 function memorySourceLine(memory: PersonalMemoryView): string {
-  const from = memory.sourceRefs.some(ref => ref.startsWith('conversation:')) ? '对话里说「记住」' : '手写';
+  const bot = memoryProposer(memory);
+  const from = memory.recorded ? `${bot} 自己记下的做法` : bot ? `${bot} 提议` : memory.origins?.includes('import') ? '从文件导入' : memory.sourceRefs.some(ref => ref.startsWith('conversation:')) ? '对话里说「记住」' : '手写';
   const used = memory.lastUsedAt ? `最后用到 ${new Date(memory.lastUsedAt).toLocaleDateString()}` : '';
   return [from, `${new Date(memory.updatedAt).toLocaleDateString()} 确认`, used].filter(Boolean).join(' · ');
+}
+/**
+ * One proposal card (stage 5b): 「想记住：……」 with 确认, 改了再确认 and 不要, or 「记下了：……」 with 撤回 for a practice a
+ * Bot recorded itself. Where the words came from besides the owner is said on the card.
+ */
+function memoryProposalCard(memory: PersonalMemoryView, done: (work: () => Promise<unknown>, said: string) => Promise<void>): HTMLElement {
+  const card = element('div', '', 'member-row memory-row memory-card');
+  card.dataset.memory = memory.id;
+  const recorded = memory.status === 'active' && memory.recorded;
+  const title = element('strong', `${recorded ? '记下了' : '想记住'}：${memory.text}`, 'memory-text');
+  title.append(memoryTags(memory));
+  card.append(title);
+  const where = memory.scopeRef.startsWith('bot:') ? `${memoryBotName(memory.scopeRef.slice(4))} 的记忆` : '我的记忆';
+  const origins = (memory.origins ?? []).map(origin => MEMORY_ORIGIN[origin] ?? origin);
+  const bot = memoryProposer(memory);
+  card.append(element('small', [bot ? `${bot} ${recorded ? '自己记下' : '提议'}` : '', `记到${where}`, origins.length ? `来自${origins.join('、')}，要你确认` : '',
+    !recorded && memory.expiresAt ? `${new Date(memory.expiresAt).toLocaleDateString()} 前不处理就丢掉` : ''].filter(Boolean).join(' · ')));
+  const actions = element('div', '', 'member-actions');
+  // The button stays off while its request runs and comes back if it failed, so the owner can try again.
+  const action = (label: string, work: () => Promise<void>, quiet = true): void => {
+    const button = element('button', label, quiet ? 'quiet-button' : '') as HTMLButtonElement; button.type = 'button';
+    button.addEventListener('click', () => { button.disabled = true; void work().finally(() => { if (button.isConnected) button.disabled = false; }); });
+    actions.append(button);
+  };
+  if (recorded) {
+    action('撤回', async () => {
+      const reason = window.prompt('撤回的原因（会留在历史里）', '不需要记')?.trim();
+      if (reason) await done(() => api(`/memories/${encodeURIComponent(memory.id)}/retract`, { reason }, 'POST'), '撤回了，以后的 Run 不再带上。');
+    });
+  } else {
+    action('确认', () => done(() => api(`/memories/${encodeURIComponent(memory.id)}/confirm`, {}, 'POST'), '记下了。下一个 Run 开始带上。'), false);
+    action('改了再确认', async () => {
+      const text = window.prompt('改成（确认后记下）', memory.text)?.trim();
+      if (text) await done(() => api(`/memories/${encodeURIComponent(memory.id)}/confirm`, text === memory.text ? {} : { text }, 'POST'), '改好记下了。下一个 Run 开始带上。');
+    });
+    action('不要', () => done(() => api(`/memories/${encodeURIComponent(memory.id)}/dismiss`, {}, 'POST'), '好，不记。同样的话以后不再提。'));
+  }
+  card.append(actions);
+  return card;
+}
+/** The proposal cards of the open chat. Someone else's open Bot's chat shows none: its proposals go to the Bot's owner. */
+let memoryCardsLoadedAt = 0, memoryCardsChat = '', memoryCardsSignature = '';
+async function loadMemoryCards(force = false): Promise<void> {
+  const host = document.getElementById('conversation-memory-cards');
+  if (!host) return;
+  const chat = conversation;
+  if (!chat || chat.botOwner) { host.hidden = true; host.replaceChildren(); memoryCardsChat = ''; return; }
+  // Refreshed when the chat changes, and otherwise at most every 45 seconds: a proposal lands a little after a Run ends.
+  if (!force && memoryCardsChat === chat.id && Date.now() - memoryCardsLoadedAt < 45_000) return;
+  memoryCardsChat = chat.id; memoryCardsLoadedAt = Date.now();
+  let cards: PersonalMemoryView[] = [];
+  try { cards = (await api<{ memories?: PersonalMemoryView[] }>(`/memories/proposals?conversation=${encodeURIComponent(chat.id)}`))?.memories ?? []; }
+  catch { return; }
+  if (conversation?.id !== chat.id) return;
+  const signature = JSON.stringify(cards.map(card => [card.id, card.status, card.text]));
+  if (signature === memoryCardsSignature && host.childElementCount) return;
+  memoryCardsSignature = signature;
+  host.replaceChildren();
+  host.hidden = cards.length === 0;
+  if (!cards.length) return;
+  const note = element('small', '', 'muted'); note.setAttribute('role', 'status');
+  const done = async (work: () => Promise<unknown>, said: string): Promise<void> => {
+    try { await work(); memoryCardsSignature = ''; await loadMemoryCards(true); if (said) $('conversation-status').textContent = said; }
+    catch (error) { note.textContent = errorMessage(error); memoryCardsSignature = ''; }
+  };
+  for (const card of cards) host.append(memoryProposalCard(card, done));
+  host.append(note);
 }
 /** The memory list and form for one scope: `person:<me>` on the settings page, `bot:<id>` on a Bot's page. */
 /** Without a scope: my own (the server knows who I am). */
 function renderMemoryPanel(host: HTMLElement, scopeRef?: string): void {
   const isPerson = !scopeRef || scopeRef.startsWith('person:');
+  let importSaid = '';
   const note = element('p', '', 'muted');
   note.setAttribute('role', 'status');
   const load = async (): Promise<void> => {
@@ -1561,6 +1639,14 @@ function renderMemoryPanel(host: HTMLElement, scopeRef?: string): void {
       void run(() => api('/memories', { scope: page.scope, text: text.value, kind: kind.value, pinned: pin.checked, ...(bots.length ? { bots } : {}), ...(until.value ? { validUntil: until.value } : {}) }), '记下了。下一个 Run 开始带上，正在跑的 Run 不变。');
     });
     host.append(form);
+    // Stage 5b: what Bots proposed (and files imported) waits here too, so nothing is only in a chat.
+    const waiting = page.memories.filter(memory => memory.status === 'candidate');
+    if (waiting.length) {
+      const box = element('div', '', 'member-list memory-candidates');
+      box.append(element('p', `等你确认的（${waiting.length}）：确认了才算数，${14} 天不处理就丢掉。`, 'muted'));
+      for (const memory of waiting) box.append(memoryProposalCard(memory, (work, said) => run(work, said || '好。')));
+      host.append(box);
+    }
     const active = page.memories.filter(memory => memory.status === 'active');
     const list = element('div', '', 'member-list');
     if (!active.length) list.append(element('p', isPerson ? '还没有记忆。' : '这个 Bot 还没有自己的记忆。', 'muted'));
@@ -1611,6 +1697,23 @@ function renderMemoryPanel(host: HTMLElement, scopeRef?: string): void {
         }).catch(error => { note.textContent = errorMessage(error); });
       });
       host.append(exportButton);
+      // Stage 5b: a file of my own notes (say brain's shared memory) becomes candidates only I see; nothing is kept until confirmed.
+      const importLabel = element('label', '从文件导入候选（.md 或 .txt）', 'quiet-button memory-import');
+      const file = document.createElement('input');
+      file.type = 'file'; file.accept = '.md,.markdown,.txt,text/plain,text/markdown'; file.hidden = true;
+      file.addEventListener('change', () => {
+        const chosen = file.files?.[0];
+        file.value = '';
+        if (!chosen) return;
+        if (chosen.size > 600_000) { note.textContent = '文件太大了：最多 20 万字。'; return; }
+        void chosen.text().then(text => run(async () => {
+          const result = await api<{ added: number; secrets: number; tooLong: number; duplicates: number; overLimit: number }>('/memories/import', { text }, 'POST');
+          const skipped = [result.secrets ? `像密钥的 ${result.secrets} 行` : '', result.tooLong ? `超过 500 字的 ${result.tooLong} 行` : '', result.duplicates ? `已经有的 ${result.duplicates} 行` : '', result.overLimit ? `超出 200 条的 ${result.overLimit} 行` : ''].filter(Boolean);
+          importSaid = `导入了 ${result.added} 条候选，逐条确认后才算数。${skipped.length ? `跳过了${skipped.join('、')}。` : ''}`;
+        }, '')).then(() => { if (importSaid) note.textContent = importSaid; importSaid = ''; });
+      });
+      importLabel.append(file);
+      host.append(importLabel);
     }
     host.append(note);
   };
@@ -6282,6 +6385,7 @@ function renderConversation(): void {
   select.value = conversation?.id ?? '';
   $('conversation-focus').textContent = `讨论焦点：${conversation?.focusTaskId ? conversationTaskName(conversation.focusTaskId) : '未选择任务（一般讨论）'}`;
   const signature = JSON.stringify(conversation);
+  void loadMemoryCards(signature !== conversationRenderSignature);
   if (signature !== conversationRenderSignature) {
     conversationRenderSignature = signature ?? '';
     const target = $<HTMLSelectElement>('conversation-target'), previousTarget = target.value;

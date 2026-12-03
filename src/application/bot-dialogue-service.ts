@@ -33,6 +33,8 @@ export class BotDialogueService {
   openBots?: OpenBots;
   /** 我的记忆 and this Bot's memory for replies in the owner's own chat (memory design stage 5a). A failed read means no memory. */
   memorySummary?: (scope: Ownership, botId: string | undefined) => Promise<{ content: string }>;
+  /** Stage 5b: a private chat had a new line; its Bot may propose memories once it has been quiet a while. */
+  afterReply?: (scope: Ownership, conversationId: string, messageId: string) => Promise<void>;
   constructor(readonly store: BotDialogueStore, private readonly conversations: ConversationService,
     private readonly aggregates: ConversationStore, private readonly domain: AeeisService,
     private readonly events: SessionEventService, private readonly bots?: OwnedBotStore,
@@ -346,6 +348,7 @@ export class BotDialogueService {
       const latest = await this.aggregates.get(conversationId, scope);
       const posted = await this.conversations.post(conversationId, { text: reply.slice(0, 2000), expectedRevision: latest.revision, replyTo: messageId, intent: 'discuss', speaker: { role: 'agent', id: bot.id } }, scope, key, false);
       if (borrowed) await this.openBots!.recordReply(borrowed, scope, key, tokens).catch(error => console.error('AEEIS open Bot reply usage was not recorded', error instanceof Error ? error.message : error));
+      await this.afterReply?.(scope, conversationId, posted.message.id).catch(error => console.error('AEEIS memory proposal was not queued', error instanceof Error ? error.message : error));
       if (!wanted.ask && !wanted.handoff) return undefined;
       return { conversationId, triggerMessageId: messageId, replyMessageId: posted.message.id, botId: bot.id, ...(wanted.ask ? { ask: wanted.ask } : {}), ...(wanted.handoff ? { handoff: { to: wanted.handoff.to, ...(wanted.handoff.task ? { task: wanted.handoff.task } : {}), ...(wanted.handoff.note ? { note: wanted.handoff.note } : {}) } } : {}) };
     });

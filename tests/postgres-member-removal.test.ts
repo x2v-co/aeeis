@@ -22,6 +22,7 @@ import { MemberRemovals, PostgresMemberRemovalStore, forgetInBrain, type Removal
 import { PostgresOpenBotUsageStore } from '../src/open-bots.js';
 import { PostgresOwnedBotStore } from '../src/owned-bots.js';
 import { PostgresPersonUsageStore } from '../src/person-quota.js';
+import { PostgresMemoryProposalQueue } from '../src/memory-proposals.js';
 import { PostgresPersonalMemoryStore } from '../src/personal-memories.js';
 import { PostgresProjectSourceCheckpointStore } from '../src/adapters/postgres-project-source-checkpoints.js';
 import { PostgresPushStore } from '../src/push.js';
@@ -65,7 +66,7 @@ async function stores(url: string) {
     reminders: new PostgresReminderStore(url), deviceSessions: new PostgresDeviceSessionRepository(url), push: new PostgresPushStore(url), uiEvents: new PostgresUiEventCountStore(url),
     actionPolicies: new PostgresActionPolicyStore(url), workGrants: new PostgresWorkGrantStore(url), taskDispatches: new PostgresTaskDispatchRepository(url),
     collaboration: new PostgresCollaborationRepository(url), collaborationTriggers: new PostgresCollaborationTriggerStore(url), projection: new PostgresProjectionOutbox(url),
-    rsiClaims: new PostgresRsiProposalClaimStore(url), globalBudget: new PostgresGlobalBudgetLedger(url), personUsage: new PostgresPersonUsageStore(url), personalMemories: new PostgresPersonalMemoryStore(url),
+    rsiClaims: new PostgresRsiProposalClaimStore(url), globalBudget: new PostgresGlobalBudgetLedger(url), personUsage: new PostgresPersonUsageStore(url), personalMemories: new PostgresPersonalMemoryStore(url), memoryProposals: new PostgresMemoryProposalQueue(url),
   };
   const extra = { members: new PostgresTenantMemberStore(url), index: new PostgresMemberIndex(url), jobs: new PostgresMemberRemovalStore(url), brainStore: new PostgresBrainStore(url), checkpoints: new PostgresProjectSourceCheckpointStore(url) };
   for (const store of [...Object.values(all), ...Object.values(extra)]) await (store as { init(): Promise<void> }).init();

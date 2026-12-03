@@ -1506,6 +1506,11 @@ export class ConversationService implements LifeThreadInbox {
     await this.threadIndex.markNotified(run.threadId, scope, { runId: run.id, key });
     return written;
   }
+  /** The chat a Run belongs to, through the thread index (stage 5b proposes memories there). */
+  async conversationOfRun(run: AgentRun): Promise<string | undefined> {
+    if (!this.threadIndex || !run.threadId) return undefined;
+    return (await this.threadIndex.get(run.threadId, { owner: run.owner, tenantId: run.tenantId ?? 'local' }))?.conversationId;
+  }
   /**
    * One-time fill of the thread index from existing conversations. Each
    * thread's current newest Run counts as already noticed, so launch does not
