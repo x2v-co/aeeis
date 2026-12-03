@@ -13,8 +13,8 @@ afterEach(() => dom?.window.close());
 const response = (data: unknown) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
 const admin = { principalId: 'admin', name: 'Admin', source: 'listed', status: 'active', admin: true, isSelf: true };
 const alice = { principalId: 'alice', name: 'Alice', source: 'listed', status: 'removing', isSelf: false };
-function removal(purgeAfter: Date) {
-  return { status: 'waiting', requestedAt: new Date().toISOString(), purgeAfter: purgeAfter.toISOString(), groups: 1 };
+function removal(purgeAfter: Date, due?: boolean) {
+  return { status: 'waiting', requestedAt: new Date().toISOString(), purgeAfter: purgeAfter.toISOString(), groups: 1, ...(due ? { due } : {}) };
 }
 function start(pages: unknown[]) {
   let call = 0;
@@ -40,9 +40,10 @@ describe('a removed person in the member list', () => {
     await new Promise(resolve => setTimeout(resolve, 3500));
     expect(fetch.mock.calls.filter(([url]) => url === '/api/members')).toHaveLength(1);
   });
-  it('shows 正在删除 once deleting is due, and refreshes until the person is gone', async () => {
+  it('shows 正在删除 once the server says deleting is due, and refreshes until the person is gone', async () => {
+    // The browser's clock is behind the server's: purgeAfter still looks a few seconds away here.
     const fetch = start([
-      { canName: true, canRemove: true, members: [admin, alice], removals: { alice: removal(new Date(Date.now() - 1000)) } },
+      { canName: true, canRemove: true, members: [admin, alice], removals: { alice: removal(new Date(Date.now() + 5000), true) } },
       { canName: true, canRemove: true, members: [admin], removals: {}, removedPeople: [{ principalId: 'alice', botIds: [] }] },
     ]);
     await vi.waitFor(() => expect(rowText()).toContain('正在删除这个人的数据'));

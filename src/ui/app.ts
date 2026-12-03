@@ -1061,7 +1061,7 @@ void loadActionPolicy();
  * the same for everyone in the tenant. People on the configured list are managed by configuration, not here. */
 interface MemberView { principalId: string; name: string; displayName?: string; googleName?: string; email?: string; source: 'listed' | 'domain' | 'invite' | 'self'; status?: 'invited' | 'active' | 'suspended' | 'removing' | 'removed'; admin?: boolean; configured?: boolean; lastSignInAt?: string; isSelf: boolean; dailyTokenLimit?: number; removalRequestedAt?: string }
 /** Stage 4c: one person's removal, as administrators see it. */
-interface RemovalView { status: 'waiting' | 'running' | 'stalled' | 'done'; requestedAt: string; purgeAfter: string; groups: number; step?: string; error?: string; failures?: number }
+interface RemovalView { status: 'waiting' | 'running' | 'stalled' | 'done'; requestedAt: string; purgeAfter: string; groups: number; step?: string; error?: string; failures?: number; due?: boolean }
 interface RemovalPreview { member: MemberView; groups: Array<{ id: string; title: string; members: number }>; holder: { principalId: string; name: string }; graceDays: number; backupDays?: number }
 /** Stage 4b: what one person used today and this month (UTC), and the limit that applies to them. No content. */
 interface MemberUsage { today: { tokens: number; runs: number }; month: { tokens: number; runs: number }; dailyTokenLimit: number }
@@ -1131,9 +1131,12 @@ async function loadMembers(): Promise<void> {
   renderMembers();
   watchDeletions();
 }
-/** Whether this removal's deletion has started or is about to (立即删除, or the 30 days are over): it can no longer be undone from here. */
+/**
+ * Whether this removal's deletion has started or is about to (立即删除, or the 30 days are over): it can no longer be
+ * undone from here. The server says when a waiting one is due, by its own clock; the browser's may be off.
+ */
 function deleting(removal: RemovalView): boolean {
-  return removal.status === 'running' || (removal.status === 'waiting' && Date.parse(removal.purgeAfter) <= Date.now());
+  return removal.status === 'running' || (removal.status === 'waiting' && removal.due === true);
 }
 /** While someone's data is being deleted, refresh the list every few seconds, so the row leaves once deleting is done. */
 let deletionWatch: ReturnType<typeof setTimeout> | undefined;

@@ -322,6 +322,8 @@ describe('removing a member (§5): the deletion', () => {
     const before = snapshot(w);
     await w.removals.remove(carol, 'alice');
     expect((await w.members.find(carol, 'alice'))?.status).toBe('removing');
+    expect((await w.removals.views(carol)).alice).toMatchObject({ status: 'waiting' });
+    expect((await w.removals.views(carol)).alice?.due).toBeUndefined();
     // Not due for 30 days: the pump leaves it alone.
     expect(await w.removals.pump()).toBe(0);
     const member = await w.removals.undo(carol, 'alice');
@@ -338,6 +340,8 @@ describe('removing a member (§5): the deletion', () => {
     // Removing again works, and restoring is now the ordinary 「恢复」.
     await w.removals.remove(carol, 'alice');
     await w.removals.remove(carol, 'alice', { immediately: true });
+    // Due by the server's clock before the pump picks it up, so the page shows 正在删除 whatever the browser's clock says.
+    expect((await w.removals.views(carol)).alice).toMatchObject({ status: 'waiting', due: true });
     await w.removals.pump();
     await expect(w.removals.undo(carol, 'alice')).rejects.toThrow(/不能撤回/);
   });
