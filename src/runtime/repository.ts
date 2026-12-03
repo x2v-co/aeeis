@@ -1115,6 +1115,8 @@ export class PostgresRunRepository implements RunRepository {
     const followups = await this.pool.query(`DELETE FROM aeeis_thread_followups WHERE ctid IN (SELECT f.ctid FROM aeeis_thread_followups f JOIN aeeis_threads t ON t.id=f.thread_id
       WHERE t.tenant_id=$1 AND t.owner=$2 LIMIT $3)`, [scope.tenantId, scope.owner, n]);
     if (followups.rowCount) return followups.rowCount;
+    // Leaves among the person's own Runs: a Run whose own child is still there waits for it. A Run with someone
+    // else's Run under it is never picked; the check below stops the job instead of reporting done.
     const runs = await this.pool.query<{ id: string }>(`SELECT r.id FROM aeeis_runs r WHERE r.scan_tenant_id=$1 AND r.scan_owner=$2
       AND NOT EXISTS (SELECT 1 FROM aeeis_runs c WHERE c.parent_run_id=r.id) ORDER BY r.id LIMIT $3`, [scope.tenantId, scope.owner, n]);
     const ids = runs.rows.map(row => row.id);
@@ -1130,6 +1132,12 @@ export class PostgresRunRepository implements RunRepository {
         return deleted.rowCount ?? 0;
       } catch (error) { await client.query('ROLLBACK').catch(() => undefined); throw error; }
       finally { client.release(); }
+    }
+    const left = await this.pool.query<{ runs: string; foreign: string }>(`SELECT count(*) AS runs,
+      count(*) FILTER (WHERE EXISTS (SELECT 1 FROM aeeis_runs c WHERE c.parent_run_id=r.id AND NOT (c.scan_tenant_id=$1 AND c.scan_owner=$2))) AS foreign
+      FROM aeeis_runs r WHERE r.scan_tenant_id=$1 AND r.scan_owner=$2`, [scope.tenantId, scope.owner]);
+    if (Number(left.rows[0]?.runs ?? 0) > 0) {
+      throw new Error(`${left.rows[0]!.runs} of this person's Runs cannot be deleted (${left.rows[0]!.foreign} have another person's Run under them); nothing of anyone else is changed`);
     }
     // Events whose Run is already gone (or never had a row).
     const events = await deleteOwned(this.pool, 'aeeis_run_events', scope, n);

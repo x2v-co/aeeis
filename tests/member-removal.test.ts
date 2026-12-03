@@ -436,3 +436,112 @@ describe('removing a member (§5): the page', () => {
     expect(await w.members.label('alice', T)).toBe('已移出的成员');
   });
 });
+
+describe('removing a member (§5): what goes wrong half way (review of #278)', () => {
+  it('writes the job before touching the person: a failed write leaves Alice active and her group open, and 「移出」 again works', async () => {
+    const w = await world();
+    const s = await scene(w);
+    const put = w.jobs.put.bind(w.jobs);
+    let fail = true;
+    w.jobs.put = async (job, expected) => { if (fail) { fail = false; throw new Error('database went away'); } return put(job, expected); };
+    await expect(w.removals.remove(carol, 'alice')).rejects.toThrow(/database went away/);
+    expect((await w.members.find(carol, 'alice'))?.status).toBe('active');
+    expect((await w.domainStore.getRoom(s.group.id))?.status).toBe('active');
+    await w.removals.remove(carol, 'alice');
+    expect((await w.members.find(carol, 'alice'))?.status).toBe('removing');
+    expect((await w.jobs.get(T, 'alice'))?.groups).toEqual([{ roomId: s.group.id, reopen: true }]);
+  });
+
+  it('finishes a removal whose later steps failed, and never deletes for someone who is not 移出中', async () => {
+    const w = await world();
+    const s = await scene(w);
+    const begin = w.members.beginRemoval.bind(w.members);
+    w.members.beginRemoval = async () => { throw new Error('member store went away'); };
+    await expect(w.removals.remove(carol, 'alice', { immediately: true })).rejects.toThrow(/member store/);
+    // The job is there, but Alice is not 移出中: the pump cancels it and deletes nothing.
+    const before = snapshot(w);
+    expect(await w.removals.pump()).toBe(0);
+    expect((await w.jobs.get(T, 'alice'))?.status).toBe('cancelled');
+    expect(snapshot(w)).toEqual(before);
+    w.members.beginRemoval = begin;
+    // 「移出」 again: a new job, and the group still reopens on undo.
+    await w.removals.remove(carol, 'alice');
+    expect((await w.domainStore.getRoom(s.group.id))?.status).toBe('archived');
+    await w.removals.undo(carol, 'alice');
+    expect((await w.domainStore.getRoom(s.group.id))?.status).toBe('active');
+  });
+
+  it('repairs a person left 移出中 without a live job: undo brings them back and reopens the group the old job archived', async () => {
+    const w = await world();
+    const s = await scene(w);
+    await w.removals.remove(carol, 'alice');
+    // The old order could leave this: the job cancelled, the person still 移出中, the group archived.
+    const job = (await w.jobs.get(T, 'alice'))!;
+    await w.jobs.put({ ...job, status: 'cancelled', updatedAt: new Date(Date.parse(job.updatedAt) + 1).toISOString() }, job.updatedAt);
+    // 「移出」 again keeps the old answer for the group, though it now reads as archived.
+    await w.removals.remove(carol, 'alice');
+    expect((await w.jobs.get(T, 'alice'))?.groups).toEqual([{ roomId: s.group.id, reopen: true }]);
+    const again = (await w.jobs.get(T, 'alice'))!;
+    await w.jobs.put({ ...again, status: 'cancelled', updatedAt: new Date(Date.parse(again.updatedAt) + 1).toISOString() }, again.updatedAt);
+    expect((await w.removals.undo(carol, 'alice')).status).toBe('suspended');
+    expect((await w.domainStore.getRoom(s.group.id))?.status).toBe('active');
+  });
+
+  it('a failed undo leaves the removal in place, and undo again finishes it', async () => {
+    const w = await world();
+    const s = await scene(w);
+    await w.removals.remove(carol, 'alice');
+    const undoRemoval = w.members.undoRemoval.bind(w.members);
+    w.members.undoRemoval = async () => { throw new Error('member store went away'); };
+    await expect(w.removals.undo(carol, 'alice')).rejects.toThrow(/member store/);
+    expect((await w.jobs.get(T, 'alice'))?.status).toBe('waiting');
+    expect((await w.members.find(carol, 'alice'))?.status).toBe('removing');
+    w.members.undoRemoval = undoRemoval;
+    expect((await w.removals.undo(carol, 'alice')).status).toBe('suspended');
+    expect((await w.jobs.get(T, 'alice'))?.status).toBe('cancelled');
+    expect((await w.domainStore.getRoom(s.group.id))?.status).toBe('active');
+  });
+
+  it('hands the groups to another active administrator when the one who removed Alice is no longer one', async () => {
+    const w = await world();
+    const s = await scene(w);
+    await w.memberStore.update(T, 'dave', () => ({ tenantId: T, principalId: 'dave', via: 'invite', status: 'active', roles: ['admin'], updatedAt: at() }));
+    await w.removals.remove(carol, 'alice', { immediately: true });
+    await w.memberStore.update(T, 'carol', current => ({ ...current!, status: 'suspended' }));
+    expect(await w.removals.pump()).toBe(1);
+    expect(await w.domainStore.getRoom(s.group.id)).toMatchObject({ owner: 'dave' });
+    expect(await w.jobs.get(T, 'alice')).toMatchObject({ removedBy: 'carol', holder: 'dave' });
+    expect(w.log.find(line => line.protocol === 'aeeis-member-removal-audit/1')).toMatchObject({ removedBy: 'carol', holder: 'dave' });
+  });
+
+  it('drops the person\'s Brain claims without wiping a pending change, and falls back to a private copy on a conflict', async () => {
+    const { forgetInBrain } = await import('../src/member-removal.js');
+    const { BrainConflict } = await import('../src/brain.js');
+    const claim = (owner: string) => ({ owner, tenantId: T, scope: 'project' as const, scopeRef: 'p', classification: 'internal' as const, kind: 'fact' as const, content: `${owner} 的事`, sourceRefs: [], confidence: 1 });
+    const actor = (id: string) => ({ id, tenantId: T, roles: ['owner' as const] });
+    const shared = new GovernedBrain();
+    shared.addClaim(claim('alice'), actor('alice'));
+    let stored = GovernedBrain.fromState(shared.state());
+    let conflicts = 0;
+    const store = {
+      init: async () => undefined, close: async () => undefined, load: async () => GovernedBrain.fromState(stored.state()),
+      save: async (brain: GovernedBrain) => { if (conflicts > 0) { conflicts -= 1; throw new BrainConflict('changed'); } stored = GovernedBrain.fromState(brain.state()); },
+    };
+    // A request changed the shared Brain and has not saved yet: the removal's save takes the change along.
+    shared.addClaim(claim('bob'), actor('bob'));
+    expect(await forgetInBrain(shared, store, A)).toBeGreaterThan(0);
+    for (const brain of [stored, shared]) expect(brain.state().claims.map(item => item.owner)).toEqual(['bob']);
+    // Another process wrote first: the removal cleans a private copy; the shared instance is not reloaded, so a
+    // change pending in it is still there for its own save, which fails visibly instead of silently.
+    stored.addClaim(claim('alice'), actor('alice'));
+    shared.addClaim(claim('carol'), actor('carol'));
+    conflicts = 1;
+    expect(await forgetInBrain(shared, store, A)).toBeGreaterThan(0);
+    expect(stored.state().claims.map(item => item.owner).sort()).toEqual(['bob']);
+    expect(shared.state().claims.map(item => item.owner).sort()).toEqual(['bob', 'carol']);
+    // A store that always conflicts gives up after a few tries instead of looping.
+    conflicts = 100;
+    stored.addClaim(claim('alice'), actor('alice'));
+    await expect(forgetInBrain(shared, store, A)).rejects.toThrow(BrainConflict);
+  });
+});

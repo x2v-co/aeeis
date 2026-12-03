@@ -5,7 +5,7 @@ import pg from 'pg';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { z } from 'zod';
 import { createPostgresPool } from './adapters/postgres-pool.js';
-import { batchLimit, dropFromMap, dropMatching, type RoomHandover } from './person-purge.js';
+import { batchLimit, dropFromMap, dropMatching } from './person-purge.js';
 
 export const roomMemberRoleSchema = z.enum(['owner', 'editor', 'viewer', 'agent']);
 export type RoomMemberRole = z.infer<typeof roomMemberRoleSchema>;
@@ -34,12 +34,11 @@ export interface RoomMembershipRepository {
   /**
    * Stage 4c, removing a member. `purgeMembers`: the removed person's and their Bots' memberships in any room of the
    * tenant. `purgeRooms`: every membership of the removed person's own rooms that are being deleted (never a group
-   * handed to an administrator). `handOverRoom`: the administrator now owns the group, so their own membership row
-   * there goes. Each deletes up to `limit` rows and says how many.
+   * handed to an administrator). Each deletes up to `limit` rows and says how many. A handed-over group keeps every
+   * membership row, the administrator's own included.
    */
   purgeMembers?(tenantId: string, principalIds: readonly string[], limit: number): Promise<number>;
   purgeRooms?(tenantId: string, roomIds: readonly string[], limit: number): Promise<number>;
-  handOverRoom?(handover: RoomHandover, limit: number): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -76,7 +75,6 @@ export class InMemoryRoomMembershipRepository implements RoomMembershipRepositor
   }
   async purgeMembers(tenantId: string, principalIds: readonly string[], limit: number): Promise<number> { const ids = new Set(principalIds); return dropFromMap(this.members, member => member.tenantId === tenantId && ids.has(member.principalId), limit); }
   async purgeRooms(tenantId: string, roomIds: readonly string[], limit: number): Promise<number> { const ids = new Set(roomIds); return dropFromMap(this.members, member => member.tenantId === tenantId && ids.has(member.roomId), limit); }
-  async handOverRoom(handover: RoomHandover, limit: number): Promise<number> { return dropFromMap(this.members, member => member.tenantId === handover.tenantId && member.roomId === handover.roomId && member.principalId === handover.to, limit); }
   async close(): Promise<void> {}
 }
 
@@ -133,7 +131,6 @@ export class JsonRoomMembershipRepository implements RoomMembershipRepository {
   }
   async purgeMembers(tenantId: string, principalIds: readonly string[], limit: number): Promise<number> { const ids = new Set(principalIds); return this.drop(member => member.tenantId === tenantId && ids.has(member.principalId), limit); }
   async purgeRooms(tenantId: string, roomIds: readonly string[], limit: number): Promise<number> { const ids = new Set(roomIds); return this.drop(member => member.tenantId === tenantId && ids.has(member.roomId), limit); }
-  async handOverRoom(handover: RoomHandover, limit: number): Promise<number> { return this.drop(member => member.tenantId === handover.tenantId && member.roomId === handover.roomId && member.principalId === handover.to, limit); }
   private drop(matches: (member: RoomMember) => boolean, limit: number): number {
     const { kept, dropped } = dropMatching(this.state.members, matches, limit);
     if (dropped) this.persist({ ...this.state, members: kept });
@@ -195,9 +192,6 @@ export class PostgresRoomMembershipRepository implements RoomMembershipRepositor
   async purgeRooms(tenantId: string, roomIds: readonly string[], limit: number): Promise<number> {
     if (!roomIds.length) return 0;
     return (await this.pool.query('DELETE FROM aeeis_room_memberships WHERE ctid IN (SELECT ctid FROM aeeis_room_memberships WHERE tenant_id=$1 AND room_id=ANY($2::text[]) LIMIT $3)', [tenantId, roomIds, batchLimit(limit)])).rowCount ?? 0;
-  }
-  async handOverRoom(handover: RoomHandover, limit: number): Promise<number> {
-    return (await this.pool.query('DELETE FROM aeeis_room_memberships WHERE ctid IN (SELECT ctid FROM aeeis_room_memberships WHERE tenant_id=$1 AND room_id=$2 AND principal_id=$3 LIMIT $4)', [handover.tenantId, handover.roomId, handover.to, batchLimit(limit)])).rowCount ?? 0;
   }
   async close(): Promise<void> { await this.pool.end(); }
 }

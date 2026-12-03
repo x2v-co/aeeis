@@ -678,6 +678,14 @@ export class TenantMembers implements SignInMembers, PersonLimits {
     this.statuses.delete(`${tenantId}\u0000${principalId}`);
   }
 
+  /** The tenant's active administrators: listed operators and members with the tenant role, sorted. */
+  async activeAdminIds(tenantId: string): Promise<string[]> {
+    const ids = new Set<string>();
+    for (const entry of this.listed) if (entry.tenantId === tenantId && listedAdmin(entry)) ids.add(entry.principalId);
+    for (const record of await this.store.list(tenantId)) if (record.tenantId === tenantId && statusOf(record) === 'active' && record.roles?.includes('admin')) ids.add(record.principalId);
+    return [...ids].sort();
+  }
+
   /** Removed people of the viewer's tenant and their Bots: ids only, so old lines can say who they were not. */
   async removedPeople(viewer: Principal): Promise<Array<{ principalId: string; botIds: string[] }>> {
     return (await this.store.list(viewer.tenantId)).filter(record => statusOf(record) === 'removed').map(record => ({ principalId: record.principalId, botIds: record.removedBotIds ?? [] }));

@@ -6,6 +6,8 @@ import { z } from 'zod';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { createPostgresPool, withSystemScope, withTenantScope } from './adapters/postgres-pool.js';
 import type { Room } from './contracts.js';
+import { BrainConflict, type BrainPersistence, type GovernedBrain } from './brain.js';
+import { ChangeAuditConflict } from './change-audit.js';
 import type { PersonPurge, PersonScope, RoomHandover, RoomHandoverTarget } from './person-purge.js';
 import type { RoomMember } from './room-membership.js';
 import type { Principal } from './security/principal.js';
@@ -31,8 +33,11 @@ const identity = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/);
 const jobSchema = z.object({
   tenantId: identity,
   principalId: identity,
-  /** The administrator who chose 「移出」; groups are handed to them. */
+  /** The administrator who chose 「移出」. */
   removedBy: identity,
+  /** Who the groups were handed to: `removedBy` if they were still an active administrator when deleting started,
+   * else another active administrator of the tenant. Set when deleting starts. */
+  holder: identity.optional(),
   requestedAt: z.string(),
   /** When deleting may start: 30 days after 「移出」, or at once after 「立即删除」. */
   purgeAfter: z.string(),
@@ -161,7 +166,7 @@ export interface RemovalTargets {
   channelNoise?: Partial<PersonPurge & RoomHandoverTarget>;
   chatSummaries?: Partial<PersonPurge & RoomHandoverTarget>;
   taskBoard?: Partial<PersonPurge & RoomHandoverTarget>;
-  roomMemberships?: { purgeMembers?(tenantId: string, principalIds: readonly string[], limit: number): Promise<number>; purgeRooms?(tenantId: string, roomIds: readonly string[], limit: number): Promise<number>; handOverRoom?(handover: RoomHandover, limit: number): Promise<number> };
+  roomMemberships?: { purgeMembers?(tenantId: string, principalIds: readonly string[], limit: number): Promise<number>; purgeRooms?(tenantId: string, roomIds: readonly string[], limit: number): Promise<number> };
   runs?: { purgePerson?(scope: PersonScope, limit: number, forget?: (runIds: string[]) => Promise<void>): Promise<number> };
   conversations?: Partial<PersonPurge>;
   conversationThreads?: Partial<PersonPurge>;
@@ -189,6 +194,29 @@ export interface RemovalTargets {
   /** Files a Run left on this host (exported artifacts, screenshots, saved sites). */
   runFiles?: (runIds: string[]) => Promise<void>;
 }
+
+/**
+ * The Brain step: one state row for the whole installation, saved with compare-and-swap.
+ *
+ * First the shared instance (the one HTTP requests use) drops the person's claims and saves. A request that changed
+ * the shared Brain but has not saved yet loses nothing: its change goes out with this save, and its own save then
+ * succeeds too. If another process wrote first (a conflict), the shared instance is never reloaded under anyone:
+ * a private copy is loaded, cleaned and saved, retrying a few times, and the shared instance keeps its old revision,
+ * so its next save conflicts visibly, as any stale copy does. Returns what was dropped; throws after the last try.
+ */
+export async function forgetInBrain(brain: GovernedBrain, store: BrainPersistence, scope: PersonScope, attempts = 5): Promise<number> {
+  const removed = brain.forgetPerson(scope);
+  try { await store.save(brain); return removed; }
+  catch (error) { if (!conflict(error)) throw error; }
+  for (let attempt = 1; ; attempt += 1) {
+    const copy = await store.load();
+    const dropped = copy.forgetPerson(scope);
+    if (!dropped) return removed;
+    try { await store.save(copy); return Math.max(removed, dropped); }
+    catch (error) { if (!conflict(error) || attempt >= attempts) throw error; }
+  }
+}
+const conflict = (error: unknown) => error instanceof BrainConflict || error instanceof ChangeAuditConflict;
 
 /** One step of the deletion, with what it deletes and by which columns: the PR's table list comes from here. */
 export interface RemovalStep {
@@ -220,7 +248,7 @@ export function removalSteps(targets: RemovalTargets): RemovalStep[] {
         for (const group of job.groups) for (const [name, target] of handoverTargets) {
           if (!target) continue;
           if (!target.handOverRoom) throw new Error(`handover: ${name} cannot hand a group over`);
-          const moved = await target.handOverRoom({ roomId: group.roomId, tenantId: job.tenantId, from: job.principalId, to: job.removedBy }, limit);
+          const moved = await target.handOverRoom({ roomId: group.roomId, tenantId: job.tenantId, from: job.principalId, to: job.holder ?? job.removedBy }, limit);
           if (moved) return moved;
         }
         return 0;
@@ -364,52 +392,91 @@ export class MemberRemovals {
    * 「移出」: signs the person out (as a suspension does), archives the groups they own and records the job. With
    * `immediately` deleting starts now instead of in 30 days. Choosing 「立即删除」 for someone already 移出中 brings
    * their job forward.
+   *
+   * The job is written first, with the groups it plans to archive and whether each was open, and only then are the
+   * person and the groups changed. Every later step can run again, so 「移出」 again (or 「撤回移出」) finishes a
+   * removal that stopped half way, and the job always knows which groups to reopen.
    */
   async remove(viewer: Principal, principalId: string, options: { immediately?: boolean } = {}): Promise<{ member: MemberView; job: RemovalJob }> {
     const at = this.now(), now = at.toISOString();
     const existing = await this.options.store.get(viewer.tenantId, principalId);
     if (existing && (existing.status === 'running' || existing.status === 'done')) throw new MemberProblem(409, existing.status === 'done' ? '这个人已经移出了。' : '正在删除这个人的数据，不能再改。');
-    const before = await this.options.members.checkRemovable(viewer, principalId);
+    await this.options.members.checkRemovable(viewer, principalId);
     const scope = { tenantId: viewer.tenantId, owner: principalId };
+    let job: RemovalJob;
     if (existing?.status === 'waiting') {
-      if (!options.immediately) return { member: before, job: existing };
-      const job = { ...existing, purgeAfter: now, updatedAt: now };
-      if (!await this.options.store.put(job, existing.updatedAt)) throw new MemberProblem(409, '这个人的移出刚刚变了，请刷新后再试。');
-      this.log({ protocol: 'aeeis-member-removal/1', event: 'purge-now', tenantId: job.tenantId, principalId, by: viewer.id, at: now });
-      return { member: before, job };
+      job = existing;
+      if (options.immediately && job.purgeAfter > now) {
+        const sooner = { ...job, purgeAfter: now, updatedAt: uniqueAfter(job.updatedAt, at) };
+        if (!await this.options.store.put(sooner, job.updatedAt)) throw new MemberProblem(409, '这个人的移出刚刚变了，请刷新后再试。');
+        job = sooner;
+        this.log({ protocol: 'aeeis-member-removal/1', event: 'purge-now', tenantId: job.tenantId, principalId, by: viewer.id, at: now });
+      }
+    } else {
+      // A cancelled job knows which groups were open before; a group archived by a removal that stopped half way
+      // keeps that answer instead of reading as archived on purpose.
+      const known = new Map((existing?.groups ?? []).map(group => [group.roomId, group.reopen]));
+      const groups = (await this.groupsOf(scope)).map(({ room }) => ({ roomId: room.id, reopen: known.get(room.id) ?? room.status === 'active' }));
+      job = {
+        tenantId: viewer.tenantId, principalId, removedBy: viewer.id, requestedAt: now,
+        purgeAfter: options.immediately ? now : new Date(at.getTime() + this.graceMs).toISOString(),
+        status: 'waiting', groups, step: 0, counts: {}, updatedAt: existing ? uniqueAfter(existing.updatedAt, at) : now,
+      };
+      if (!await this.options.store.put(job, existing?.updatedAt)) throw new MemberProblem(409, '这个人的移出刚刚变了，请刷新后再试。');
+      this.log({ protocol: 'aeeis-member-removal/1', event: 'requested', tenantId: job.tenantId, principalId, by: viewer.id, purgeAfter: job.purgeAfter, groups: groups.length, at: now });
     }
-    const groups = await this.groupsOf(scope);
-    const member = await this.options.members.beginRemoval(viewer, principalId, now);
-    await this.suspend?.(scope);
-    const archived: RemovalJob['groups'] = [];
-    for (const { room } of groups) {
-      const reopen = room.status === 'active';
-      if (reopen) await this.options.rooms!.setStatus(room.id, 'archived', scope);
-      archived.push({ roomId: room.id, reopen });
-    }
-    const job: RemovalJob = {
-      tenantId: viewer.tenantId, principalId, removedBy: viewer.id, requestedAt: now,
-      purgeAfter: options.immediately ? now : new Date(at.getTime() + this.graceMs).toISOString(),
-      status: 'waiting', groups: archived, step: 0, counts: {}, updatedAt: now,
-    };
-    if (!await this.options.store.put(job, existing?.updatedAt)) throw new MemberProblem(409, '这个人的移出刚刚变了，请刷新后再试。');
-    this.log({ protocol: 'aeeis-member-removal/1', event: 'requested', tenantId: job.tenantId, principalId, by: viewer.id, purgeAfter: job.purgeAfter, groups: archived.length, at: now });
+    const member = await this.apply(viewer, job, now);
     return { member, job };
   }
 
-  /** 「撤回移出」 while the grace period lasts: the person is suspended again and their groups reopen. */
+  /** The person 移出中, signed out, and the job's groups archived. Each part may already be done. */
+  private async apply(viewer: Principal, job: RemovalJob, now: string): Promise<MemberView> {
+    const scope = scopeOf(job);
+    const member = await this.options.members.beginRemoval(viewer, job.principalId, now);
+    await this.suspend?.(scope);
+    const status = await this.roomStatuses(scope);
+    for (const group of job.groups) if (status.get(group.roomId) === 'active') await this.options.rooms!.setStatus(group.roomId, 'archived', scope);
+    return member;
+  }
+
+  private async roomStatuses(scope: PersonScope): Promise<Map<string, Room['status']>> {
+    return new Map((await this.options.rooms?.owned(scope) ?? []).map(room => [room.id, room.status]));
+  }
+
+  /**
+   * 「撤回移出」 while the grace period lasts: the person is suspended again and their groups reopen. The person and
+   * the groups change first and the job is cancelled last; a job left waiting for someone no longer 移出中 is
+   * cancelled by the pump without deleting anything. A person left 移出中 with no live job (an earlier removal or
+   * undo that stopped half way) is repaired here too.
+   */
   async undo(viewer: Principal, principalId: string): Promise<MemberView> {
     if (!isTenantAdmin(viewer)) throw new MemberProblem(403, '只有管理员能撤回移出');
     const now = this.now().toISOString();
     const job = await this.options.store.get(viewer.tenantId, principalId);
-    if (!job || job.status !== 'waiting') throw new MemberProblem(409, job?.status === 'running' || job?.status === 'done' ? '已经开始删除，不能撤回了。' : '这个人不在移出中');
-    const cancelled: RemovalJob = { ...job, status: 'cancelled', updatedAt: now };
-    if (!await this.options.store.put(cancelled, job.updatedAt)) throw new MemberProblem(409, '这个人的移出刚刚变了，请刷新后再试。');
-    const member = await this.options.members.undoRemoval(viewer, principalId, now);
+    if (job?.status === 'running' || job?.status === 'done') throw new MemberProblem(409, '已经开始删除，不能撤回了。');
+    const person = await this.options.members.status(viewer.tenantId, principalId);
+    if (job?.status !== 'waiting' && person?.status !== 'removing') throw new MemberProblem(409, '这个人不在移出中');
+    const member = person?.status === 'removing'
+      ? await this.options.members.undoRemoval(viewer, principalId, now)
+      : (await this.options.members.find(viewer, principalId))!;
     const scope = { tenantId: viewer.tenantId, owner: principalId };
-    for (const group of job.groups) if (group.reopen) await this.options.rooms?.setStatus(group.roomId, 'active', scope).catch(error => this.log({ protocol: 'aeeis-member-removal/1', event: 'reopen-failed', roomId: group.roomId, error: errorName(error) }));
-    this.log({ protocol: 'aeeis-member-removal/1', event: 'undone', tenantId: job.tenantId, principalId, by: viewer.id, at: now });
+    const status = await this.roomStatuses(scope);
+    for (const group of job?.groups ?? []) {
+      if (group.reopen && status.get(group.roomId) === 'archived') await this.options.rooms?.setStatus(group.roomId, 'active', scope);
+    }
+    if (job?.status === 'waiting' && !await this.options.store.put({ ...job, status: 'cancelled', updatedAt: uniqueAfter(job.updatedAt, this.now()) }, job.updatedAt)) {
+      throw new MemberProblem(409, '这个人的移出刚刚变了，请刷新后再试。');
+    }
+    this.log({ protocol: 'aeeis-member-removal/1', event: 'undone', tenantId: viewer.tenantId, principalId, by: viewer.id, at: now });
     return member;
+  }
+
+  /** Who holds the groups: the administrator who removed the person if still an active administrator, else another. */
+  private async holderFor(job: RemovalJob): Promise<string> {
+    const admins = (await this.options.members.activeAdminIds(job.tenantId)).filter(id => id !== job.principalId);
+    if (admins.includes(job.removedBy)) return job.removedBy;
+    if (!admins.length) throw new Error('No active administrator left in this tenant to hold the groups');
+    return admins[0]!;
   }
 
   /** Runs the due jobs, one at a time. Concurrent calls in this process share one run. */
@@ -436,12 +503,20 @@ export class MemberRemovals {
     return withTenantScope(job.tenantId, async () => {
       const scope = scopeOf(job);
       if (job.status === 'waiting') {
+        // Nothing is deleted for someone who is not 移出中: a removal taken back, or one that stopped before the person
+        // was changed. The job is cancelled instead.
+        if ((await this.options.members.status(job.tenantId, job.principalId))?.status !== 'removing') {
+          const cancelled = await this.options.store.put({ ...job, status: 'cancelled', updatedAt: uniqueAfter(job.updatedAt, this.now()) }, job.updatedAt);
+          if (cancelled) this.log({ protocol: 'aeeis-member-removal/1', event: 'cancelled-not-removing', tenantId: job.tenantId, principalId: job.principalId });
+          return false;
+        }
+        const holder = await this.holderFor(job);
         // Taken now, before anything is deleted: the person's Bots and the rooms they keep (not the handed groups).
         const handed = new Set(job.groups.map(group => group.roomId));
         const botIds = await this.options.targets.ownedBots?.botIds?.(scope) ?? [];
         const ownRoomIds = (await this.options.rooms?.owned(scope) ?? []).filter(room => (room.owner ?? 'owner') === scope.owner && (room.tenantId ?? 'local') === scope.tenantId && !handed.has(room.id)).map(room => room.id);
-        if (!await claim({ status: 'running', startedAt: this.now().toISOString(), botIds, ownRoomIds, step: 0, counts: {} })) return false;
-        this.log({ protocol: 'aeeis-member-removal/1', event: 'started', tenantId: job.tenantId, principalId: job.principalId, by: job.removedBy, at: job.startedAt });
+        if (!await claim({ status: 'running', startedAt: this.now().toISOString(), holder, botIds, ownRoomIds, step: 0, counts: {} })) return false;
+        this.log({ protocol: 'aeeis-member-removal/1', event: 'started', tenantId: job.tenantId, principalId: job.principalId, by: job.removedBy, holder, at: job.startedAt });
       } else if (!await claim({})) return false;
       try {
         // Again at the start of a job, in case the person was signed in elsewhere, or a Run started meanwhile.
@@ -461,7 +536,7 @@ export class MemberRemovals {
         const { leaseUntil: _lease, lastError: _error, ...rest } = job;
         if (!await this.options.store.put({ ...rest, status: 'done', finishedAt, updatedAt: uniqueAfter(job.updatedAt, this.now()) }, job.updatedAt)) return false;
         // The audit record: who removed whom, and when. Counts only, never content.
-        this.log({ protocol: 'aeeis-member-removal-audit/1', tenantId: job.tenantId, principalId: job.principalId, removedBy: job.removedBy, requestedAt: job.requestedAt, startedAt: job.startedAt, finishedAt, groupsHandedOver: job.groups.length, counts: job.counts });
+        this.log({ protocol: 'aeeis-member-removal-audit/1', tenantId: job.tenantId, principalId: job.principalId, removedBy: job.removedBy, holder: job.holder ?? job.removedBy, requestedAt: job.requestedAt, startedAt: job.startedAt, finishedAt, groupsHandedOver: job.groups.length, counts: job.counts });
         return true;
       } catch (error) {
         const message = `${this.steps[job.step]?.key ?? 'finish'}: ${errorName(error)}`;

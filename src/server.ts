@@ -96,7 +96,7 @@ import { ApnsSender, FcmSender, JsonPushStore, PostgresPushStore, PushPump, WebP
 import { readFile } from 'node:fs/promises';
 import { FileResourceRegistry, type ResourceRegistry } from './runtime/resources.js';
 import { createPostgresPool, withSystemScope, withTenantScope } from './adapters/postgres-pool.js';
-import { JsonMemberRemovalStore, MemberRemovals, PostgresMemberRemovalStore, type MemberRemovalStore } from './member-removal.js';
+import { JsonMemberRemovalStore, MemberRemovals, forgetInBrain, PostgresMemberRemovalStore, type MemberRemovalStore } from './member-removal.js';
 
 // Validate credentials before opening stores and acquiring writer locks.
 loadFileEnvironment();
@@ -711,7 +711,7 @@ try {
       projection, rsiClaims: rsiProposalClaims, ...(globalBudgetLedger ? { globalBudget: globalBudgetLedger } : {}), personUsage: personUsageStore,
       personalMemories: personalMemoryStore,
       // One row for the whole installation: the person's claims leave through the state's compare-and-swap save.
-      brain: { forget: async scope => { const removed = brain.forgetPerson(scope); await brainStore.save(brain); return removed; } },
+      brain: { forget: scope => forgetInBrain(brain, brainStore, scope) },
       ...(brainSemanticIndex ? { brainEmbeddings: brainSemanticIndex } : {}),
       runFiles: async runIds => { await localToolkit?.forgetRuns(runIds); },
     },
