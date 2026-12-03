@@ -317,6 +317,8 @@ export interface RemovalView {
   status: RemovalJob['status']; requestedAt: string; purgeAfter: string; groups: number; step?: string;
   /** While deleting: the last failure (step and error class, no content) and how many in a row. */
   error?: string; failures?: number;
+  /** Waiting, and its time has come by the server's clock (立即删除, or the 30 days are over): deleting starts at the next pump. */
+  due?: boolean;
 }
 
 export interface MemberRemovalOptions {
@@ -391,6 +393,7 @@ export class MemberRemovals {
   async views(viewer: Principal): Promise<Record<string, RemovalView>> {
     if (!isTenantAdmin(viewer)) return {};
     const views: Record<string, RemovalView> = {};
+    const now = this.now().toISOString();
     for (const job of await this.options.store.list(viewer.tenantId)) {
       if (job.status === 'cancelled' || job.tenantId !== viewer.tenantId) continue;
       const deleting = job.status === 'running' || job.status === 'stalled';
@@ -398,6 +401,7 @@ export class MemberRemovals {
         status: job.status, requestedAt: job.requestedAt, purgeAfter: job.purgeAfter, groups: job.groups.length,
         ...(deleting ? { step: this.steps[job.step]?.key ?? 'finish' } : {}),
         ...(deleting && job.lastError ? { error: job.lastError, failures: job.failures ?? 1 } : {}),
+        ...(job.status === 'waiting' && job.purgeAfter <= now ? { due: true } : {}),
       };
     }
     return views;

@@ -1061,7 +1061,7 @@ void loadActionPolicy();
  * the same for everyone in the tenant. People on the configured list are managed by configuration, not here. */
 interface MemberView { principalId: string; name: string; displayName?: string; googleName?: string; email?: string; source: 'listed' | 'domain' | 'invite' | 'self'; status?: 'invited' | 'active' | 'suspended' | 'removing' | 'removed'; admin?: boolean; configured?: boolean; lastSignInAt?: string; isSelf: boolean; dailyTokenLimit?: number; removalRequestedAt?: string }
 /** Stage 4c: one person's removal, as administrators see it. */
-interface RemovalView { status: 'waiting' | 'running' | 'stalled' | 'done'; requestedAt: string; purgeAfter: string; groups: number; step?: string; error?: string; failures?: number }
+interface RemovalView { status: 'waiting' | 'running' | 'stalled' | 'done'; requestedAt: string; purgeAfter: string; groups: number; step?: string; error?: string; failures?: number; due?: boolean }
 interface RemovalPreview { member: MemberView; groups: Array<{ id: string; title: string; members: number }>; holder: { principalId: string; name: string }; graceDays: number; backupDays?: number }
 /** Stage 4b: what one person used today and this month (UTC), and the limit that applies to them. No content. */
 interface MemberUsage { today: { tokens: number; runs: number }; month: { tokens: number; runs: number }; dailyTokenLimit: number }
@@ -1129,6 +1129,20 @@ async function loadMembers(): Promise<void> {
     membersInviteMail = result.inviteMail === true;
   } catch (error) { list.replaceChildren(element('p', `读不到成员：${errorMessage(error)}`, 'muted')); return; }
   renderMembers();
+  watchDeletions();
+}
+/**
+ * Whether this removal's deletion has started or is about to (立即删除, or the 30 days are over): it can no longer be
+ * undone from here. The server says when a waiting one is due, by its own clock; the browser's may be off.
+ */
+function deleting(removal: RemovalView): boolean {
+  return removal.status === 'running' || (removal.status === 'waiting' && removal.due === true);
+}
+/** While someone's data is being deleted, refresh the list every few seconds, so the row leaves once deleting is done. */
+let deletionWatch: ReturnType<typeof setTimeout> | undefined;
+function watchDeletions(): void {
+  if (deletionWatch !== undefined || !Object.values(memberRemovals).some(deleting)) return;
+  deletionWatch = setTimeout(() => { deletionWatch = undefined; void loadMembers(); }, 3000);
 }
 function memberTag(text: string, tone?: 'pending' | 'admin'): HTMLElement {
   const tag = element('span', text, 'member-tag');
@@ -1289,7 +1303,7 @@ async function setMemberAdmin(member: MemberView, admin: boolean): Promise<void>
 function removingNote(member: MemberView): HTMLElement {
   const box = element('div', '', 'member-removal');
   const removal = memberRemovals[member.principalId];
-  if (removal?.status === 'running') {
+  if (removal && deleting(removal)) {
     box.append(element('small', removal.error
       ? `正在删除这个人的数据，卡在「${removal.step ?? ''}」这一步，已经失败 ${removal.failures ?? 1} 次，会自动再试：${removal.error}`
       : '正在删除这个人的数据，删完后从列表里消失。'));
