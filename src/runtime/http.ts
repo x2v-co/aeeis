@@ -1370,6 +1370,16 @@ export function buildApp(options: Options) {
       return memberProblem(reply, error);
     }
   });
+  /** 「重试删除」: a deletion that stopped after failing again and again carries on from its step. Administrators only. */
+  app.post<{ Params: { principalId: string } }>('/api/members/:principalId/removal/retry', async (request, reply) => {
+    const principal = principalOf(request);
+    if (!isTenantAdmin(principal)) return reply.code(403).send({ error: '只有管理员能重试删除' });
+    try {
+      const removal = await removals().retry(principal, request.params.principalId);
+      void removals().pump().catch(error => console.error('AEEIS member removal failed', error instanceof Error ? error.message : error));
+      return reply.code(202).send({ removal });
+    } catch (error) { return memberProblem(reply, error); }
+  });
   /** 「撤回移出」 during the grace period: back to suspended, nothing deleted, the groups reopen. */
   app.delete<{ Params: { principalId: string } }>('/api/members/:principalId/removal', async (request, reply) => {
     const principal = principalOf(request);

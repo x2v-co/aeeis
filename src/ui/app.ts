@@ -1061,7 +1061,7 @@ void loadActionPolicy();
  * the same for everyone in the tenant. People on the configured list are managed by configuration, not here. */
 interface MemberView { principalId: string; name: string; displayName?: string; googleName?: string; email?: string; source: 'listed' | 'domain' | 'invite' | 'self'; status?: 'invited' | 'active' | 'suspended' | 'removing' | 'removed'; admin?: boolean; configured?: boolean; lastSignInAt?: string; isSelf: boolean; dailyTokenLimit?: number; removalRequestedAt?: string }
 /** Stage 4c: one person's removal, as administrators see it. */
-interface RemovalView { status: 'waiting' | 'running' | 'done'; requestedAt: string; purgeAfter: string; groups: number; step?: string }
+interface RemovalView { status: 'waiting' | 'running' | 'stalled' | 'done'; requestedAt: string; purgeAfter: string; groups: number; step?: string; error?: string; failures?: number }
 interface RemovalPreview { member: MemberView; groups: Array<{ id: string; title: string; members: number }>; holder: { principalId: string; name: string }; graceDays: number; backupDays?: number }
 /** Stage 4b: what one person used today and this month (UTC), and the limit that applies to them. No content. */
 interface MemberUsage { today: { tokens: number; runs: number }; month: { tokens: number; runs: number }; dailyTokenLimit: number }
@@ -1289,7 +1289,24 @@ async function setMemberAdmin(member: MemberView, admin: boolean): Promise<void>
 function removingNote(member: MemberView): HTMLElement {
   const box = element('div', '', 'member-removal');
   const removal = memberRemovals[member.principalId];
-  if (removal?.status === 'running') { box.append(element('small', '正在删除这个人的数据，删完后从列表里消失。')); return box; }
+  if (removal?.status === 'running') {
+    box.append(element('small', removal.error
+      ? `正在删除这个人的数据，卡在「${removal.step ?? ''}」这一步，已经失败 ${removal.failures ?? 1} 次，会自动再试：${removal.error}`
+      : '正在删除这个人的数据，删完后从列表里消失。'));
+    return box;
+  }
+  if (removal?.status === 'stalled') {
+    box.append(element('small', `删除停在「${removal.step ?? ''}」这一步：连续失败 ${removal.failures ?? 0} 次，不再自动重试。原因：${removal.error ?? '未知'}。已经删掉的不会恢复；处理好原因后点「重试删除」，从这一步接着删。`));
+    if (membersRemovable) {
+      const retry = element('button', '重试删除', 'quiet-button') as HTMLButtonElement;
+      retry.type = 'button';
+      retry.addEventListener('click', () => { void retryRemoval(member); });
+      const actions = element('div', '', 'member-actions');
+      actions.append(retry);
+      box.append(actions);
+    }
+    return box;
+  }
   const when = removal ? new Date(removal.purgeAfter).toLocaleString() : '';
   box.append(element('small', removal ? `已移出，进不来。${when} 开始删除这个人的数据；在那之前可以撤回。${removal.groups ? `这个人的 ${removal.groups} 个群已归档，删除开始时交给做移出的管理员保管。` : ''}` : '已移出，进不来。'));
   if (membersRemovable && removalPanel?.principalId !== member.principalId) {
@@ -1372,6 +1389,14 @@ async function removeMember(member: MemberView, immediately: boolean): Promise<v
     if (removalPanel?.principalId === member.principalId) { removalPanel = { ...removalPanel, error: errorMessage(error) }; renderMembers(); }
     else if (note) note.textContent = errorMessage(error);
   }
+}
+async function retryRemoval(member: MemberView): Promise<void> {
+  const note = $('member-note');
+  try {
+    await api(`/members/${encodeURIComponent(member.principalId)}/removal/retry`, {}, 'POST');
+    await loadMembers();
+    if (note) note.textContent = `已重试删除 ${member.name} 的数据，从停下的那一步接着删。`;
+  } catch (error) { if (note) note.textContent = errorMessage(error); }
 }
 async function undoRemoval(member: MemberView): Promise<void> {
   const note = $('member-note');
