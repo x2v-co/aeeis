@@ -29,6 +29,7 @@ import { FileCollaborationRepository } from '../src/collaboration-service.js';
 import { InMemoryRsiProposalClaimStore } from '../src/rsi-proposal-claims.js';
 import { InMemoryGlobalBudgetLedger } from '../src/global-budget.js';
 import { InMemoryPersonUsageStore } from '../src/person-quota.js';
+import { InMemoryMemoryProposalQueue } from '../src/memory-proposals.js';
 import { InMemoryPersonalMemoryStore } from '../src/personal-memories.js';
 import { GovernedBrain } from '../src/brain.js';
 import { InMemoryMemberIndex, addressKey } from '../src/member-index.js';
@@ -108,6 +109,7 @@ async function world() {
     push: new InMemoryPushStore(), uiEvents: new InMemoryUiEventCountStore(), actionPolicies: new InMemoryActionPolicyStore(), workGrants: new InMemoryWorkGrantStore(),
     taskDispatches: new InMemoryTaskDispatchRepository(), projection: new FileProjectionOutbox(join(directory, 'projection')), collaboration: new FileCollaborationRepository(join(directory, 'collaboration')),
     rsiClaims: new InMemoryRsiProposalClaimStore(), globalBudget: new InMemoryGlobalBudgetLedger(), personUsage: new InMemoryPersonUsageStore(), personalMemories: new InMemoryPersonalMemoryStore(),
+    memoryProposals: new InMemoryMemoryProposalQueue(),
   };
   await stores.projection.init(); await stores.collaboration.init();
   const brain = new GovernedBrain();
@@ -162,6 +164,7 @@ async function seed(w: World, who: Who, peers: { group: string; botId: string })
   (s.globalBudget as unknown as { state: { accounts: Record<string, unknown> } }).state.accounts[id('account')] = { accountKey: id('account'), owner: who.owner, tenantId: who.tenantId };
   await s.personUsage.countRun({ tenantId: who.tenantId, id: id('usage'), principalId: who.owner, day: '2026-12-02', at: now });
   (s.personalMemories as unknown as { rows: unknown[] }).rows.push({ tenantId: who.tenantId, owner: who.owner, scopeRef: `person:${who.owner}`, id: id('mem'), status: 'active' });
+  await s.memoryProposals.addRun({ tenantId: who.tenantId, owner: who.owner, runId: id('run'), conversationId: id('chat') }, now);
   (w.brain as unknown as { claims: Map<string, unknown[]> }).claims.set(JSON.stringify([who.tenantId, who.owner, 's']), [{ id: id('claim'), owner: who.owner, tenantId: who.tenantId }]);
 }
 

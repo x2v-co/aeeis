@@ -94,11 +94,12 @@ import { previewServerFactory, type PreviewProxy } from '../preview-proxy.js';
 import type { Mailer } from '../mail/smtp-mailer.js';
 import { sendInviteMail } from '../mail/invite-mail.js';
 import { MemoryProblem, PersonalMemories, memorySecretKind, rememberedText } from '../personal-memories.js';
+import { MEMORY_PROPOSAL_SYSTEM, MemoryProposer, type MemoryProposalQueue } from '../memory-proposals.js';
 import { InMemoryTenantMemberStore, MemberProblem, TenantMembers, canNameMembers, displayNameSchema, isTenantAdmin } from '../tenant-members.js';
 import { privacyPage, type PrivacyPageOptions } from '../privacy-page.js';
 import type { MemberRemovals } from '../member-removal.js';
 
-declare module 'fastify' { interface FastifyInstance { aeeisBoard?: ChannelBoardService; aeeisBoardScan?: () => Promise<boolean>; aeeisBoardRecover?: (scope: Ownership) => Promise<void>; aeeisRunNotice?: (run: AgentRun) => Promise<boolean>; aeeisSeedThreadIndex?: () => Promise<number>; aeeisRoutines?: RoutineService; aeeisBots?: BotTeam; aeeisPushMessages?: (scope: Ownership) => Promise<PushMessage[]> } interface FastifyRequest { aeeisPrincipal: Principal | null; aeeisDeviceId?: string; aeeisRawBody?: string; aeeisRequestId: string; aeeisDbTenant?: string; aeeisStartedAt?: bigint } }
+declare module 'fastify' { interface FastifyInstance { aeeisBoard?: ChannelBoardService; aeeisBoardScan?: () => Promise<boolean>; aeeisBoardRecover?: (scope: Ownership) => Promise<void>; aeeisRunNotice?: (run: AgentRun) => Promise<boolean>; aeeisMemoryRunEnded?: (run: AgentRun) => Promise<void>; aeeisMemoryProposals?: MemoryProposer; aeeisSeedThreadIndex?: () => Promise<number>; aeeisRoutines?: RoutineService; aeeisBots?: BotTeam; aeeisPushMessages?: (scope: Ownership) => Promise<PushMessage[]> } interface FastifyRequest { aeeisPrincipal: Principal | null; aeeisDeviceId?: string; aeeisRawBody?: string; aeeisRequestId: string; aeeisDbTenant?: string; aeeisStartedAt?: bigint } }
 
 interface RunComputer {
   observe(runId: string, live: boolean): Promise<MachineView>;
@@ -115,6 +116,8 @@ interface Options { /** Sends invite mails (SMTP). Without it the inviting page 
   personQuota?: PersonQuota;
   /** 我的记忆 and each Bot's memory (stage 5a). Without it the memory routes answer 404 and 「记住」 is an ordinary message. */
   memories?: PersonalMemories;
+  /** Stage 5b: the queue of finished Runs and quiet chats a Bot may propose memories for. */
+  memoryProposals?: MemoryProposalQueue;
   /** Releases every Bot computer one person holds, when they are suspended (stage 4b). Returns how many. */
   releaseMachines?: (scope: Ownership) => Promise<number>;
   /** Removing members (stage 4c): the grace period, the background deletion and the groups handed over. Without it
@@ -223,6 +226,16 @@ export function buildApp(options: Options) {
     const memories = options.memories;
     dialogues.memorySummary = (scope, botId) => memories.summary(scope, botId ? { botId } : {});
   }
+  // Stage 5b: Bots propose memories after a Run in a chat and after a private chat goes quiet, paid by whoever started it.
+  const proposer = options.memories && options.memoryProposals && options.engine && options.conversationStore ? new MemoryProposer({
+    queue: options.memoryProposals, memories: options.memories, conversations: options.conversationStore, runs: options.repository, active: memberActive,
+    complete: (input, key, scope) => options.engine!.completeForBot({ system: MEMORY_PROPOSAL_SYSTEM, input, idempotencyKey: key, maxTokens: 600 }, scope),
+    botProfile: async (botId, owner) => {
+      const bot = await options.ownedBots?.get(botId).catch(() => undefined);
+      return bot && bot.owner === owner.owner && bot.tenantId === owner.tenantId ? { name: bot.name, ...(bot.role ? { role: bot.role } : {}) } : undefined;
+    },
+  }) : undefined;
+  if (dialogues && proposer) dialogues.afterReply = (scope, conversationId, messageId) => proposer.chatTouched(scope, conversationId, messageId);
   const dialogueService = () => { if (!dialogues) throw new Conflict('Bot dialogue routing is not configured'); return dialogues; };
   // Stage 3c: Bots other people in this tenant opened to someone. One port for both conversation services.
   const openBots = options.ownedBots ? new OpenBots(options.ownedBots, options.openBotUsage ?? new InMemoryOpenBotUsageStore(), new Set(options.machineTools ?? []), personName) : undefined;
@@ -1308,6 +1321,33 @@ export function buildApp(options: Options) {
     try {
       const body = z.object({ scope: z.union([z.literal('person'), z.string().regex(/^bot:[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/)]) }).strict().parse(request.body);
       return await memories().move(conversationScope(request), request.params.id, body.scope);
+    } catch (error) { return memoryFailure(reply, error); }
+  });
+  // Stage 5b: what Bots proposed. The cards of one chat, every candidate still waiting, and what the owner does with one.
+  app.get('/api/memories/proposals', async (request, reply) => {
+    try {
+      const query = z.object({ conversation: z.string().min(1).max(200) }).strict().parse(request.query ?? {});
+      return { memories: await memories().proposals(conversationScope(request), query.conversation) };
+    } catch (error) { return memoryFailure(reply, error); }
+  });
+  app.get('/api/memories/candidates', async (request, reply) => {
+    try { return { memories: await memories().candidates(conversationScope(request)) }; }
+    catch (error) { return memoryFailure(reply, error); }
+  });
+  app.post<{ Params: { id: string } }>('/api/memories/:id/confirm', async (request, reply) => {
+    try { return await memories().confirm(conversationScope(request), request.params.id, (request.body ?? {}) as never); }
+    catch (error) { return memoryFailure(reply, error); }
+  });
+  app.post<{ Params: { id: string } }>('/api/memories/:id/dismiss', async (request, reply) => {
+    try { return await memories().dismiss(conversationScope(request), request.params.id); }
+    catch (error) { return memoryFailure(reply, error); }
+  });
+  // An imported file of the owner's own notes: candidates in 我的记忆 only the owner sees. The text is never logged.
+  // 200,000 characters of Chinese are about 600 KB of JSON; the limit leaves room so the length check answers, not the parser.
+  app.post('/api/memories/import', { bodyLimit: 1024 * 1024 }, async (request, reply) => {
+    try {
+      const body = z.object({ text: z.string().min(1, '文件是空的').max(200_000, '文件太大了：最多 20 万字') }).strict().parse(request.body);
+      return reply.code(201).send(await memories().importCandidates(conversationScope(request), body.text));
     } catch (error) { return memoryFailure(reply, error); }
   });
   app.post<{ Params: { id: string } }>('/api/memories/:id/retract', async (request, reply) => {
@@ -3103,6 +3143,10 @@ export function buildApp(options: Options) {
   if (conversations) {
     // The Run notifier and its one-time fill run outside requests, as the system.
     app.decorate('aeeisRunNotice', (run: AgentRun) => conversations.noticeRun(run));
+    if (proposer) {
+      app.decorate('aeeisMemoryProposals', proposer);
+      app.decorate('aeeisMemoryRunEnded', async (run: AgentRun) => { if (run.status === 'succeeded') await proposer.runEnded(run, await conversations.conversationOfRun(run)); });
+    }
     app.decorate('aeeisSeedThreadIndex', () => conversations.seedThreadIndex());
   }
   app.decorate('aeeisBoardRecover', async (scope: Ownership) => {

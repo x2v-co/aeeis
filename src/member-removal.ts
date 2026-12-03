@@ -194,6 +194,8 @@ export interface RemovalTargets {
   globalBudget?: Partial<PersonPurge>;
   personUsage?: Partial<PersonPurge>;
   personalMemories?: Partial<PersonPurge>;
+  /** Stage 5b: the queue of Runs and chats a Bot may still propose memories for. */
+  memoryProposals?: Partial<PersonPurge>;
   /** Brain is one row for the whole installation: claims leave through the state's own compare-and-swap save. */
   brain?: { forget(scope: PersonScope): Promise<number> };
   brainEmbeddings?: Partial<PersonPurge>;
@@ -299,6 +301,7 @@ export function removalSteps(targets: RemovalTargets): RemovalStep[] {
     purge('globalBudget', 'aeeis_global_budget_accounts', 'tenant_id + owner (shared accounts stay)', targets.globalBudget),
     purge('personUsage', 'aeeis_person_usage', 'tenant_id + principal_id', targets.personUsage),
     purge('personalMemories', 'aeeis_personal_memories', 'tenant_id + owner (their Bots\' memories carry the same owner)', targets.personalMemories),
+    purge('memoryProposals', 'aeeis_memory_proposals', 'tenant_id + owner', targets.memoryProposals),
     { key: 'brain', tables: 'aeeis_brain_state (row id=1, edited, not deleted)', by: 'claims: tenantId + owner; grants: tenantId + owner or subject; access log: tenantId + owner or actor',
       run: async job => targets.brain ? targets.brain.forget(scopeOf(job)) : 0 },
     purge('brainEmbeddings', 'aeeis_brain_embeddings', 'tenant_id + owner', targets.brainEmbeddings),

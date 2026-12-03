@@ -17,7 +17,9 @@ import type { Ownership } from './security/principal.js';
  * Channel memory stays in Goal Memory. Content is sealed with the tenant's key, so every search and the per-Run
  * summary read a scope's rows and work on them in the application.
  *
- * Stage 5a writes only what a person wrote: there are no Bot proposals (5b) and no recall tool or expiry review (5c).
+ * Stage 5a writes what a person wrote. Stage 5b adds what a Bot proposes: candidates the owner confirms, changes or
+ * declines, which go away after 14 days, and a Bot's own practice recorded without asking when its source can be
+ * trusted. The recall tool and the expiry review are stage 5c.
  */
 export const PERSON_MEMORY_LIMIT = 2000;
 export const BOT_MEMORY_LIMIT = 1000;
@@ -32,6 +34,18 @@ export const memoryScopeRefSchema = z.string().regex(/^(?:person|bot):[a-zA-Z0-9
 export const memoryKindSchema = z.enum(['fact', 'preference', 'practice']);
 export const memoryStatusSchema = z.enum(['candidate', 'active', 'superseded', 'retracted']);
 const isoDate = z.string().datetime({ offset: true });
+/** A candidate nobody handled is dropped after this many days (memory design §4). */
+export const CANDIDATE_DAYS = 14;
+/** While this many of a person's Bot candidates wait, no Bot proposes more: a pile of cards is a nuisance. */
+export const PENDING_CANDIDATE_LIMIT = 20;
+/** One imported file makes at most this many candidates. */
+export const IMPORT_CANDIDATE_LIMIT = 200;
+/**
+ * Where a candidate's words came from besides the owner: the card names it, and any of them means the owner confirms.
+ * `other-chat` is someone else's chat with the owner's open Bot; `group-member` is someone else's words in a group.
+ */
+export const memoryOriginSchema = z.enum(['web', 'file', 'tool', 'agent', 'material', 'other-chat', 'group-member', 'import']);
+export type MemoryOrigin = z.infer<typeof memoryOriginSchema>;
 /** One line of plain text that reads on its own, say 「周报每周五发」. */
 export const memoryTextSchema = z.string().trim().min(1, '记忆不能是空的').max(MEMORY_TEXT_MAX, `一条记忆最多 ${MEMORY_TEXT_MAX} 字`)
   .refine(value => !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(value), '记忆不能含控制字符');
@@ -68,6 +82,14 @@ export const personalMemorySchema = z.object({
   supersededBy: memoryId.optional(),
   retractedAt: isoDate.optional(),
   retractReason: z.string().trim().min(1).max(500).optional(),
+  /** Stage 5b: what the candidate's words came from besides the owner. */
+  origins: z.array(memoryOriginSchema).min(1).max(8).optional(),
+  /** Stage 5b: a candidate not handled by then is dropped. */
+  expiresAt: isoDate.optional(),
+  /** Stage 5b: the owner's chat the card shows in. Missing when the owner cannot open that chat (someone else's). */
+  conversationId: z.string().min(1).max(200).optional(),
+  /** Stage 5b: a Bot's own practice it recorded without asking; the chat says 「记下了」 with a way to take it back. */
+  recorded: z.literal(true).optional(),
 }).strict();
 export type PersonalMemory = z.infer<typeof personalMemorySchema>;
 export type MemoryScopeRef = `person:${string}` | `bot:${string}`;
@@ -360,6 +382,50 @@ export interface MemoryView extends Omit<PersonalMemory, 'schemaVersion' | 'tena
 export interface MemoryPage { scope: string; limit: number; activeCount: number; memories: MemoryView[] }
 
 const today = (now: number) => new Date(now).toISOString().slice(0, 10);
+/** A candidate past its 14 days: shown nowhere, confirmed never. */
+const candidateGone = (row: PersonalMemory, now: string) => row.status === 'candidate' && Boolean(row.expiresAt && row.expiresAt <= now);
+/** Two texts that say the same thing, give or take spaces, case and the final full stop. */
+const sameText = (text: string) => text.normalize('NFKC').toLowerCase().replace(/[\s。．.!！]+/g, '');
+
+/** What a Bot proposes after a Run or a stretch of chat (stage 5b). The service decides where each one lands. */
+export interface MemoryProposal {
+  /** The Bot that proposes: one of the owner's own, or `aeeis` for the main chat. */
+  botId: string;
+  /** Who the candidates go to. */
+  owner: Ownership;
+  /** The words came from the owner (the owner's own chat, or the owner speaking in a group): 我的记忆 may be proposed. */
+  ownerSpoke: boolean;
+  /** The source can be trusted (the owner's own words, no outside material): a Bot practice is recorded without asking. */
+  mayRecord: boolean;
+  origins: MemoryOrigin[];
+  sourceRefs: string[];
+  conversationId?: string;
+  runId?: string;
+  /** Makes ids stable, so a repeated proposal of the same thing from the same source lands once. */
+  sourceKey: string;
+  items: Array<{ text: string; kind: PersonalMemory['kind']; scope: 'person' | 'bot' }>;
+}
+export const memoryConfirmSchema = z.object({
+  text: memoryTextSchema.optional(),
+  kind: memoryKindSchema.optional(),
+  /** `person` for 我的记忆, or `bot:<id>` for one of my own Bots. */
+  scope: z.union([z.literal('person'), z.string().regex(/^bot:[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/)]).optional(),
+}).strict();
+/** One line of an imported file that may become a candidate: list markers and quote marks go, headings and code do not count. */
+export function importLines(text: string): { lines: string[]; skipped: number } {
+  const lines: string[] = [];
+  let skipped = 0, fenced = false;
+  for (const raw of text.replace(/\r\n?/g, '\n').split('\n')) {
+    const line = raw.trim();
+    if (/^(?:```|~~~)/.test(line)) { fenced = !fenced; continue; }
+    if (fenced || !line || /^#{1,6}\s/.test(line) || /^(?:-{3,}|\*{3,}|_{3,})$/.test(line) || line.startsWith('|') || line.startsWith('<!--')) continue;
+    const body = line.replace(/^>\s*/, '').replace(/^(?:[-*+]|\d{1,3}[.)])\s+/, '').replace(/^\[[ xX]\]\s+/, '').trim();
+    if ([...body].length < 4) continue;
+    if ([...body].length > MEMORY_TEXT_MAX) { skipped += 1; continue; }
+    lines.push(body);
+  }
+  return { lines, skipped };
+}
 
 export class PersonalMemories {
   constructor(readonly store: PersonalMemoryStore, private readonly bots: MemoryBotDirectory, private readonly now: () => number = Date.now) {}
@@ -391,7 +457,8 @@ export class PersonalMemories {
 
   async page(scope: Ownership, scopeRef: string): Promise<MemoryPage> {
     const ref = await this.authorize(scope, scopeRef);
-    const rows = await this.store.list(scope.tenantId, scope.owner, [ref]);
+    const now = new Date(this.now()).toISOString();
+    const rows = (await this.store.list(scope.tenantId, scope.owner, [ref])).filter(row => !candidateGone(row, now));
     // Active ones by priority, then candidates, then history newest first.
     const order = (row: PersonalMemory) => ({ active: 0, candidate: 1, superseded: 2, retracted: 2 })[row.status];
     rows.sort((a, b) => order(a) - order(b) || (a.status === 'active' && b.status === 'active' ? byPriority(a, b) : b.updatedAt.localeCompare(a.updatedAt) || b.version - a.version));
@@ -521,6 +588,194 @@ export class PersonalMemories {
       const memory = this.fresh(scope, ref, body, sourceRef, id);
       return { upsert: [memory], result: { memory: this.view(memory), ...whose } };
     });
+  }
+
+  // -------------------------------------------------------------------------------------------------------------
+  // Stage 5b: what Bots propose
+
+  /** The scopes this person's candidates can be in: 我的记忆 and each live Bot. */
+  private async ownScopes(scope: Ownership): Promise<string[]> {
+    return [`person:${scope.owner}`, ...(await this.bots.ownedBotIds(scope)).map(id => `bot:${id}`)];
+  }
+
+  /** How many Bot candidates of this person still wait: proposing stops at PENDING_CANDIDATE_LIMIT. */
+  async pendingCount(scope: Ownership): Promise<number> {
+    const now = new Date(this.now()).toISOString();
+    const rows = await this.store.list(scope.tenantId, scope.owner, await this.ownScopes(scope));
+    return rows.filter(row => row.status === 'candidate' && row.proposedBy.kind === 'bot' && !candidateGone(row, now)).length;
+  }
+
+  /**
+   * Files what a Bot proposed. Where each item lands is decided here, not by the model: 我的记忆 only when the owner
+   * spoke; a Bot's memory only for one of the owner's own live Bots (the main chat's AEEIS has none, so its items go
+   * to 我的记忆 when the owner spoke and are dropped otherwise). A practice of the owner's own Bot is recorded at once
+   * when the source can be trusted; everything else waits as a candidate for 14 days. Secrets, things already
+   * remembered, waiting or declined, and a full scope are skipped.
+   */
+  async propose(proposal: MemoryProposal): Promise<{ candidates: MemoryView[]; recorded: MemoryView[] }> {
+    const scope = proposal.owner;
+    const owned = new Set(await this.bots.ownedBotIds(scope));
+    const botRef = proposal.botId !== 'aeeis' && owned.has(proposal.botId) ? `bot:${proposal.botId}` : undefined;
+    const personRef = `person:${scope.owner}`;
+    const at = new Date(this.now()), now = at.toISOString();
+    const expiresAt = new Date(at.getTime() + CANDIDATE_DAYS * 86_400_000).toISOString();
+    const byScope = new Map<string, Array<{ text: string; kind: PersonalMemory['kind']; record: boolean }>>();
+    for (const item of proposal.items.slice(0, 3)) {
+      const text = memoryTextSchema.safeParse(item.text);
+      const kind = memoryKindSchema.safeParse(item.kind);
+      if (!text.success || !kind.success || memorySecretKind(text.data)) continue;
+      // 我的记忆 only from the owner's own words; a Bot item without a Bot of the owner's falls back to 我的记忆 likewise.
+      const ref = item.scope === 'bot' ? botRef ?? (proposal.ownerSpoke ? personRef : undefined) : proposal.ownerSpoke ? personRef : undefined;
+      if (!ref) continue;
+      const record = proposal.mayRecord && proposal.ownerSpoke && proposal.origins.length === 0 && kind.data === 'practice' && ref === botRef;
+      byScope.set(ref, [...(byScope.get(ref) ?? []), { text: text.data, kind: kind.data, record }]);
+    }
+    const candidates: MemoryView[] = [], recorded: MemoryView[] = [];
+    for (const [ref, items] of byScope) {
+      const existing = await this.store.list(scope.tenantId, scope.owner, [ref]);
+      const seen = new Set(existing.filter(row => row.status === 'active' || (row.status === 'candidate' && !candidateGone(row, now)) || (row.status === 'retracted' && row.proposedBy.kind === 'bot')).map(row => sameText(row.text)));
+      const fresh = items.filter(item => { const key = sameText(item.text); if (seen.has(key)) return false; seen.add(key); return true; });
+      if (!fresh.length) continue;
+      const ids = fresh.map(item => chatMemoryId(scope, `${proposal.sourceKey}#${ref}#${sameText(item.text)}`));
+      await this.store.write(scope.tenantId, scope.owner, ref, ids, (found, active) => {
+        const upsert: PersonalMemory[] = [];
+        let room = this.limitFor(ref) - active;
+        fresh.forEach((item, index) => {
+          const id = ids[index]!;
+          if (found.some(row => row.id === id)) return;
+          const record = item.record && room > 0;
+          if (record) room -= 1;
+          const memory: PersonalMemory = {
+            schemaVersion: 1, tenantId: scope.tenantId, owner: scope.owner, id, rootId: id, version: 1, scopeRef: ref,
+            status: record ? 'active' : 'candidate', kind: item.kind, text: item.text, priority: 'normal', audience: 'owner',
+            sourceRefs: proposal.sourceRefs.slice(0, 20), useCount: 0,
+            proposedBy: { kind: 'bot', botId: proposal.botId, ...(proposal.runId ? { runId: proposal.runId } : {}) },
+            createdAt: now, updatedAt: now,
+            ...(proposal.origins.length ? { origins: [...new Set(proposal.origins)].slice(0, 8) } : {}),
+            ...(record ? { recorded: true as const } : { expiresAt }),
+            ...(proposal.conversationId ? { conversationId: proposal.conversationId } : {}),
+          };
+          upsert.push(memory);
+          (record ? recorded : candidates).push(this.view(memory));
+        });
+        return { upsert, result: undefined };
+      });
+    }
+    return { candidates, recorded };
+  }
+
+  /**
+   * The cards a chat shows its owner: candidates proposed there that still wait, and practices a Bot recorded there in
+   * the last 14 days that are still in force (「记下了」, with 撤回).
+   */
+  async proposals(scope: Ownership, conversationId: string): Promise<MemoryView[]> {
+    const at = this.now(), now = new Date(at).toISOString(), since = new Date(at - CANDIDATE_DAYS * 86_400_000).toISOString();
+    const rows = await this.store.list(scope.tenantId, scope.owner, await this.ownScopes(scope));
+    return rows.filter(row => row.conversationId === conversationId && ((row.status === 'candidate' && !candidateGone(row, now)) || (row.status === 'active' && row.recorded && row.createdAt >= since)))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)).map(row => this.view(row));
+  }
+
+  /** Every candidate of this person that still waits, newest first: the memory page lists them. */
+  async candidates(scope: Ownership): Promise<MemoryView[]> {
+    const now = new Date(this.now()).toISOString();
+    const rows = await this.store.list(scope.tenantId, scope.owner, await this.ownScopes(scope));
+    return rows.filter(row => row.status === 'candidate' && !candidateGone(row, now)).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id)).map(row => this.view(row));
+  }
+
+  /**
+   * 「确认」 or 「改了再确认」: the candidate becomes a memory, with the owner's words, kind and scope when changed. Moving it
+   * to another scope makes the memory there and marks the candidate superseded. The limit of the scope it lands in applies.
+   */
+  async confirm(scope: Ownership, id: string, input: z.input<typeof memoryConfirmSchema> = {}): Promise<MemoryView> {
+    const body = memoryConfirmSchema.parse(input);
+    const current = await this.store.get(scope.tenantId, scope.owner, id);
+    if (!current) throw new MemoryProblem(404, '没有这条候选');
+    const from = await this.authorize(scope, current.scopeRef);
+    const to = body.scope ? await this.authorize(scope, body.scope === 'person' ? `person:${scope.owner}` : body.scope) : from;
+    const text = body.text ?? current.text, kind = body.kind ?? current.kind;
+    assertNoSecret(text);
+    const at = new Date(this.now()).toISOString();
+    const settled = (row: PersonalMemory | undefined): PersonalMemory => {
+      if (!row) throw new MemoryProblem(404, '没有这条候选');
+      if (row.status !== 'candidate') throw new MemoryProblem(409, row.status === 'active' ? '这条已经确认过了' : '这条候选已经处理过了，请刷新');
+      if (candidateGone(row, at)) throw new MemoryProblem(409, `这条候选超过 ${CANDIDATE_DAYS} 天没处理，已经丢掉了`);
+      return row;
+    };
+    const confirmed = (row: PersonalMemory, ref: string, nextId: string): PersonalMemory => {
+      const { expiresAt: _expires, conversationId: _chat, bots: _bots, ...rest } = row;
+      return { ...rest, id: nextId, rootId: nextId === row.id ? row.rootId : nextId, scopeRef: ref, status: 'active', text, kind, createdAt: nextId === row.id ? row.createdAt : at, updatedAt: at };
+    };
+    if (to === from) {
+      return this.store.write(scope.tenantId, scope.owner, from, [id], (found, active) => {
+        const row = settled(found[0]);
+        this.assertRoom(from, active);
+        const next = confirmed(row, from, row.id);
+        return { upsert: [next], result: this.view(next) };
+      });
+    }
+    settled(current);
+    const nextId = `mem_${randomUUID()}`;
+    const next = confirmed(current, to, nextId);
+    await this.store.write(scope.tenantId, scope.owner, to, [], (_found, active) => { this.assertRoom(to, active); return { upsert: [next], result: undefined }; });
+    try {
+      await this.store.write(scope.tenantId, scope.owner, from, [id], found => {
+        const row = settled(found[0]);
+        return { upsert: [{ ...row, status: 'superseded', supersededBy: nextId, updatedAt: at }], result: undefined };
+      });
+    } catch (error) {
+      await this.store.write(scope.tenantId, scope.owner, to, [nextId], found => ({ upsert: found.map(row => ({ ...row, status: 'retracted' as const, retractReason: '确认时候选已变化', retractedAt: at, updatedAt: at })), result: undefined }));
+      throw error;
+    }
+    return this.view(next);
+  }
+
+  /** 「不要」: the candidate is declined, kept in history, and the same words are not proposed again. */
+  async dismiss(scope: Ownership, id: string): Promise<MemoryView> {
+    const current = await this.store.get(scope.tenantId, scope.owner, id);
+    if (!current) throw new MemoryProblem(404, '没有这条候选');
+    const ref = await this.authorize(scope, current.scopeRef);
+    const at = new Date(this.now()).toISOString();
+    return this.store.write(scope.tenantId, scope.owner, ref, [id], found => {
+      const row = found[0];
+      if (!row) throw new MemoryProblem(404, '没有这条候选');
+      if (row.status !== 'candidate') throw new MemoryProblem(409, '这条候选已经处理过了，请刷新');
+      const { expiresAt: _expires, ...rest } = row;
+      const next: PersonalMemory = { ...rest, status: 'retracted', retractedAt: at, retractReason: '不要', updatedAt: at };
+      return { upsert: [next], result: this.view(next) };
+    });
+  }
+
+  /**
+   * Imports a file of the owner's own notes (say brain's shared memory) as candidates in 我的记忆, one per line, only
+   * the owner sees them and confirms each. Lines that look like secrets, are too long, or say what is already there are
+   * skipped. The file's words are never logged. Imported candidates do not count against the Bot proposal limit.
+   */
+  async importCandidates(scope: Ownership, text: string): Promise<{ added: number; secrets: number; tooLong: number; duplicates: number; overLimit: number }> {
+    const ref = `person:${scope.owner}`;
+    const { lines, skipped } = importLines(text);
+    const at = new Date(this.now()), now = at.toISOString();
+    const expiresAt = new Date(at.getTime() + CANDIDATE_DAYS * 86_400_000).toISOString();
+    {
+      const existing = await this.store.list(scope.tenantId, scope.owner, [ref]);
+      const seen = new Set(existing.filter(row => row.status === 'active' || (row.status === 'candidate' && !candidateGone(row, now))).map(row => sameText(row.text)));
+      let secrets = 0, duplicates = 0, overLimit = 0;
+      const fresh: PersonalMemory[] = [];
+      for (const line of lines) {
+        if (memorySecretKind(line)) { secrets += 1; continue; }
+        const key = sameText(line);
+        if (seen.has(key)) { duplicates += 1; continue; }
+        if (fresh.length >= IMPORT_CANDIDATE_LIMIT) { overLimit += 1; continue; }
+        seen.add(key);
+        const id = `mem_${randomUUID()}`;
+        fresh.push({
+          schemaVersion: 1, tenantId: scope.tenantId, owner: scope.owner, id, rootId: id, version: 1, scopeRef: ref, status: 'candidate', kind: 'fact', text: line,
+          priority: 'normal', audience: 'owner', sourceRefs: ['import'], useCount: 0, proposedBy: { kind: 'person', id: scope.owner }, createdAt: now, updatedAt: now,
+          origins: ['import'], expiresAt,
+        });
+      }
+      if (fresh.length) await this.store.write(scope.tenantId, scope.owner, ref, [], () => ({ upsert: fresh, result: undefined }));
+      return { added: fresh.length, secrets, tooLong: skipped, duplicates, overLimit };
+    }
   }
 
   /**
