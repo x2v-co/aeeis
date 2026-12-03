@@ -66,7 +66,7 @@ export function threadFollowupContract(name: string, setup: () => Promise<{ repo
       expect(create).not.toHaveBeenCalled();
       expect((await repository.getThreadFollowup(thread.id, followupHash(key), threadScope))?.state).toBe('completed');
     });
-    it.each(['retry', 'recovery'])('retries a failed model selection through %s with the same reservation', async path => {
+    it.each(['retry', 'recovery'])('retries a failed model selection on the caller\'s retry (%s first) with the same reservation', async path => {
       const model = followupModel(), resolver = new StaticModelResolver(model);
       const resolve = vi.spyOn(resolver, 'resolve').mockRejectedValueOnce(new Error('catalog temporarily unavailable'));
       service = new ThreadService(repository, new AgentEngine(repository, { resolver }));
@@ -77,7 +77,11 @@ export function threadFollowupContract(name: string, setup: () => Promise<{ repo
       await expect(repository.get(reservation.runId)).rejects.toThrow(NotFound);
       await expect(service.followUp(thread.id, { ...body, request: { goal: 'changed' } }, threadScope)).rejects.toThrow('different input');
       service = new ThreadService(repository, new AgentEngine(repository, { resolver }));
-      if (path === 'recovery') await service.recover();
+      if (path === 'recovery') {
+        // Boot leaves a failed preparation to the caller; only the caller's retry prepares it again.
+        await service.recover();
+        expect(resolve).toHaveBeenCalledOnce(); await expect(repository.get(reservation.runId)).rejects.toThrow(NotFound);
+      }
       const run = await service.followUp(thread.id, body, threadScope);
       expect(run).toMatchObject({ id: reservation.runId, parentRunId: parent.id, threadSequence: 2 });
       expect(run.context.threadHistory).toEqual(reservation.contextSnapshot.history);
@@ -166,7 +170,7 @@ export function threadFollowupContract(name: string, setup: () => Promise<{ repo
       const run = await service.followUp(thread.id, input, threadScope);
       expect(run.threadSequence).toBe(2); expect(search).toHaveBeenCalledOnce();
     });
-    it('retries a failed connector preparation before any Run is committed', async () => {
+    it('retries a failed connector preparation on the caller\'s retry, not at boot', async () => {
       const search = vi.fn(async () => []).mockRejectedValueOnce(new Error('provider unavailable'));
       const resolver = new StaticModelResolver(followupModel()), resolve = vi.spyOn(resolver, 'resolve');
       service = new ThreadService(repository, new AgentEngine(repository, { resolver, knowledge: { search } }));
@@ -176,6 +180,7 @@ export function threadFollowupContract(name: string, setup: () => Promise<{ repo
       const reservation = (await repository.getThreadFollowup(thread.id, followupHash(key), threadScope))!;
       expect(reservation.contextSnapshot.preparation?.knowledge).toEqual({ state: 'failed' });
       await new ThreadService(repository, new AgentEngine(repository, { resolver, knowledge: { search } })).recover();
+      expect(search).toHaveBeenCalledOnce(); expect(await repository.listRunsByThread(thread.id)).toHaveLength(1);
       const run = await service.followUp(thread.id, input, threadScope);
       expect(run.id).toBe(reservation.runId); expect(search).toHaveBeenCalledTimes(2);
       await service.recover(); await service.followUp(thread.id, input, threadScope);
@@ -267,30 +272,28 @@ export function threadFollowupContract(name: string, setup: () => Promise<{ repo
       expect(run.context.sources.filter(source => source.kind === 'brain')).toMatchObject([{ id: first.id, content: first.content }]);
       expect(read).not.toHaveBeenCalled(); expect(persistence.save).not.toHaveBeenCalled();
     });
-    it('stops retrying a failed tools preparation at boot a day after it was reserved, and logs why it failed', async () => {
-      // A sandbox host refusing SSH used to fail tool listing; the reservation stayed and failed again at every boot.
-      const listTools = vi.fn(async () => { throw new Error('Sandbox host "instabox" refused SSH login\nsecret second line'); });
+    it('never turns a failed tools preparation into a Run at boot, however recent', async () => {
+      // A sandbox host refusing SSH failed tool listing; the caller (a routine) already reported the Run as not
+      // created, so a Run appearing at the next boot would run hours late, outside its delivery history.
+      const listTools = vi.fn(async () => { throw new Error('Sandbox host "instabox" refused SSH login'); });
       const tools = { listTools, invoke: vi.fn() };
       const input = { ...body, request: { goal: 'next', allowedTools: ['web-search@1'] } };
       service = new ThreadService(repository, new AgentEngine(repository, { model: followupModel(), tools }));
       await expect(service.followUp(thread.id, input, threadScope)).rejects.toThrow('refused SSH login');
       const reservation = (await repository.getThreadFollowup(thread.id, followupHash(key), threadScope))!;
       expect(reservation.contextSnapshot.preparation?.tools).toEqual({ state: 'failed' });
+      // The host is back, so a retry would now succeed; recovery must still not make one.
+      listTools.mockResolvedValue([{ id: 'web-search', version: '1', capabilities: ['read'], inputSchema: {}, outputSchema: {} }] as never);
       const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-      await service.recover();
-      expect(listTools).toHaveBeenCalledTimes(2);
-      expect(log).toHaveBeenCalledWith('Thread follow-up recovery failed', reservation.runId, 'Error: Sandbox host "instabox" refused SSH login');
-      log.mockClear();
-      const dayLater = Date.parse(reservation.createdAt) + 25 * 60 * 60 * 1000;
-      await service.recover(dayLater); await service.recover(dayLater);
-      expect(listTools).toHaveBeenCalledTimes(2); expect(log).not.toHaveBeenCalled();
-      // Left as it was: reserved, no Run, and the caller can still retry with the same key.
+      await service.recover(); await service.recover();
+      expect(listTools).toHaveBeenCalledOnce(); expect(log).not.toHaveBeenCalled();
+      await expect(repository.get(reservation.runId)).rejects.toThrow(NotFound);
+      expect(await repository.listRunsByThread(thread.id)).toHaveLength(1);
       const after = (await repository.getThreadFollowup(thread.id, followupHash(key), threadScope))!;
       expect(after.state).toBe('reserved'); expect(after.contextSnapshot.preparation?.tools).toEqual({ state: 'failed' });
-      await expect(repository.get(reservation.runId)).rejects.toThrow(NotFound);
-      listTools.mockResolvedValue([{ id: 'web-search', version: '1', capabilities: ['read'], inputSchema: {}, outputSchema: {} }] as never);
+      // The caller's own retry with the same key still creates it.
       const run = await service.followUp(thread.id, input, threadScope);
-      expect(run.id).toBe(reservation.runId);
+      expect(run.id).toBe(reservation.runId); expect(listTools).toHaveBeenCalledTimes(2);
     });
     it('keeps an unpublished connector result reserved and never automatically resends it', async () => {
       const search = vi.fn(async () => []);
@@ -304,9 +307,12 @@ export function threadFollowupContract(name: string, setup: () => Promise<{ repo
       await expect(service.followUp(thread.id, input, threadScope)).rejects.toThrow('checkpoint publication failed');
       checkpoint.mockRestore();
       await expect(service.followUp(thread.id, input, threadScope)).rejects.toThrow('unknown outcome');
-      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
       await service.recover();
       expect(search).toHaveBeenCalledOnce();
+      // The log names the reason (first line of the message), not only the error class.
+      const reservation = (await repository.getThreadFollowup(thread.id, followupHash(key), threadScope))!;
+      expect(log).toHaveBeenCalledWith('Thread follow-up recovery failed', reservation.runId, expect.stringMatching(/^\w+: Follow-up preparation knowledge has an unknown outcome/));
       expect(await repository.listRunsByThread(thread.id)).toHaveLength(1);
     });
   });
