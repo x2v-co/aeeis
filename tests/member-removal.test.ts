@@ -437,6 +437,76 @@ describe('removing a member (§5): the page', () => {
   });
 });
 
+describe('removing a member (§5): a deletion that keeps failing', () => {
+  /** Lets the lease run out, as five minutes would. */
+  async function expireLease(w: World) {
+    const job = (await w.jobs.get(T, 'alice'))!;
+    await w.jobs.put({ ...job, leaseUntil: new Date(Date.now() - 1000).toISOString(), updatedAt: new Date(Date.parse(job.updatedAt) + 1).toISOString() }, job.updatedAt);
+  }
+
+  it('stops after five failures in a row, shows the error to administrators, and 「重试删除」 carries on from the same step', async () => {
+    const w = await world();
+    await scene(w);
+    const before = snapshot(w);
+    await w.removals.remove(carol, 'alice', { immediately: true });
+    const purge = w.stores.conversations.purgePerson.bind(w.stores.conversations);
+    let fail = true;
+    w.stores.conversations.purgePerson = async (scope, limit) => { if (fail) throw new Error('database went away'); return purge(scope, limit); };
+
+    expect(await w.removals.pump()).toBe(0);
+    for (let attempt = 2; attempt <= 4; attempt += 1) { await expireLease(w); expect(await w.removals.pump()).toBe(0); }
+    expect(await w.jobs.get(T, 'alice')).toMatchObject({ status: 'running', failures: 4 });
+    // While it still retries, the page says so and names the step and the error.
+    expect((await w.removals.views(carol)).alice).toMatchObject({ status: 'running', step: 'conversations', failures: 4, error: expect.stringContaining('database went away') });
+
+    await expireLease(w);
+    expect(await w.removals.pump()).toBe(0);
+    const stalled = (await w.jobs.get(T, 'alice'))!;
+    expect(stalled).toMatchObject({ status: 'stalled', failures: 5, lastError: expect.stringContaining('conversations') });
+    expect(w.log.some(line => line.event === 'stalled')).toBe(true);
+    // A stalled job is not picked up again, however long it waits.
+    await w.jobs.put({ ...stalled, leaseUntil: new Date(Date.now() - 1000).toISOString(), updatedAt: new Date(Date.parse(stalled.updatedAt) + 1).toISOString() }, stalled.updatedAt);
+    expect(await w.removals.pump()).toBe(0);
+    expect((await w.jobs.get(T, 'alice'))!.status).toBe('stalled');
+    expect((await w.removals.views(carol)).alice).toMatchObject({ status: 'stalled', step: 'conversations', failures: 5, error: expect.stringContaining('database went away') });
+    expect(await w.removals.views({ id: 'bob', tenantId: T, roles: ['owner'] })).toEqual({});
+    // It cannot be taken back or started again: deleting has begun.
+    await expect(w.removals.undo(carol, 'alice')).rejects.toMatchObject({ status: 409 });
+    await expect(w.removals.remove(carol, 'alice')).rejects.toMatchObject({ status: 409 });
+    // Only an administrator can retry, and only a stalled job.
+    await expect(w.removals.retry({ id: 'bob', tenantId: T, roles: ['owner'] }, 'alice')).rejects.toMatchObject({ status: 403 });
+
+    fail = false;
+    expect(await w.removals.retry(carol, 'alice')).toMatchObject({ status: 'running', step: 'conversations' });
+    expect(await w.jobs.get(T, 'alice')).toMatchObject({ status: 'running', failures: 0 });
+    await expect(w.removals.retry(carol, 'alice')).rejects.toMatchObject({ status: 409 });
+    expect(await w.removals.pump()).toBe(1);
+    const done = (await w.jobs.get(T, 'alice'))!;
+    expect(done.status).toBe('done');
+    expect(done).not.toHaveProperty('failures');
+    expect(done).not.toHaveProperty('lastError');
+    const after = snapshot(w);
+    for (const name of Object.keys(before.B)) expect(after.B[name], name).toEqual(before.B[name]);
+    expect(after.A.conversations).toEqual([]);
+  });
+
+  it('counts only failures in a row: a batch that goes through starts the count again', async () => {
+    const w = await world();
+    await scene(w);
+    await w.removals.remove(carol, 'alice', { immediately: true });
+    const purge = w.stores.conversations.purgePerson.bind(w.stores.conversations);
+    let failures = 4;
+    w.stores.conversations.purgePerson = async (scope, limit) => { if (failures > 0) { failures -= 1; throw new Error('flaky'); } return purge(scope, limit); };
+    expect(await w.removals.pump()).toBe(0);
+    for (let attempt = 2; attempt <= 4; attempt += 1) { await expireLease(w); expect(await w.removals.pump()).toBe(0); }
+    expect(await w.jobs.get(T, 'alice')).toMatchObject({ status: 'running', failures: 4 });
+    // The fifth try goes through, so the job finishes instead of stalling.
+    await expireLease(w);
+    expect(await w.removals.pump()).toBe(1);
+    expect((await w.jobs.get(T, 'alice'))!.status).toBe('done');
+  });
+});
+
 describe('removing a member (§5): what goes wrong half way (review of #278)', () => {
   it('writes the job before touching the person: a failed write leaves Alice active and her group open, and 「移出」 again works', async () => {
     const w = await world();

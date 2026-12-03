@@ -41,7 +41,9 @@ const jobSchema = z.object({
   requestedAt: z.string(),
   /** When deleting may start: 30 days after 「移出」, or at once after 「立即删除」. */
   purgeAfter: z.string(),
-  status: z.enum(['waiting', 'running', 'done', 'cancelled']),
+  /** `stalled`: deleting failed `MAX_REMOVAL_FAILURES` times in a row at the same step. It is not retried on its own;
+   * an administrator sees the error on the 成员 page and chooses 「重试删除」. */
+  status: z.enum(['waiting', 'running', 'stalled', 'done', 'cancelled']),
   /** The groups archived at 「移出」. `reopen`: it was active, so taking the removal back opens it again. */
   groups: z.array(z.object({ roomId: z.string().min(1).max(200), reopen: z.boolean() }).strict()).max(1000),
   /** Taken when deleting starts: the person's Bots (their room memberships go too) and their other rooms. */
@@ -57,9 +59,13 @@ const jobSchema = z.object({
   leaseUntil: z.string().optional(),
   /** The last failure's message, without content: the step name and the error class. */
   lastError: z.string().max(500).optional(),
+  /** Failures in a row since the last batch that went through. */
+  failures: z.number().int().nonnegative().optional(),
   updatedAt: z.string(),
 }).strict();
 export type RemovalJob = z.infer<typeof jobSchema>;
+/** After this many failures in a row the job stops retrying (every lease, about 5 minutes) and waits for an administrator. */
+export const MAX_REMOVAL_FAILURES = 5;
 
 export interface MemberRemovalStore {
   init?(): Promise<void>;
@@ -307,7 +313,11 @@ export interface RemovalPreview {
   graceDays: number;
   backupDays?: number;
 }
-export interface RemovalView { status: RemovalJob['status']; requestedAt: string; purgeAfter: string; groups: number; step?: string }
+export interface RemovalView {
+  status: RemovalJob['status']; requestedAt: string; purgeAfter: string; groups: number; step?: string;
+  /** While deleting: the last failure (step and error class, no content) and how many in a row. */
+  error?: string; failures?: number;
+}
 
 export interface MemberRemovalOptions {
   members: TenantMembers;
@@ -383,7 +393,12 @@ export class MemberRemovals {
     const views: Record<string, RemovalView> = {};
     for (const job of await this.options.store.list(viewer.tenantId)) {
       if (job.status === 'cancelled' || job.tenantId !== viewer.tenantId) continue;
-      views[job.principalId] = { status: job.status, requestedAt: job.requestedAt, purgeAfter: job.purgeAfter, groups: job.groups.length, ...(job.status === 'running' ? { step: this.steps[job.step]?.key ?? 'finish' } : {}) };
+      const deleting = job.status === 'running' || job.status === 'stalled';
+      views[job.principalId] = {
+        status: job.status, requestedAt: job.requestedAt, purgeAfter: job.purgeAfter, groups: job.groups.length,
+        ...(deleting ? { step: this.steps[job.step]?.key ?? 'finish' } : {}),
+        ...(deleting && job.lastError ? { error: job.lastError, failures: job.failures ?? 1 } : {}),
+      };
     }
     return views;
   }
@@ -400,7 +415,7 @@ export class MemberRemovals {
   async remove(viewer: Principal, principalId: string, options: { immediately?: boolean } = {}): Promise<{ member: MemberView; job: RemovalJob }> {
     const at = this.now(), now = at.toISOString();
     const existing = await this.options.store.get(viewer.tenantId, principalId);
-    if (existing && (existing.status === 'running' || existing.status === 'done')) throw new MemberProblem(409, existing.status === 'done' ? '这个人已经移出了。' : '正在删除这个人的数据，不能再改。');
+    if (existing && (existing.status === 'running' || existing.status === 'stalled' || existing.status === 'done')) throw new MemberProblem(409, existing.status === 'done' ? '这个人已经移出了。' : '正在删除这个人的数据，不能再改。');
     await this.options.members.checkRemovable(viewer, principalId);
     const scope = { tenantId: viewer.tenantId, owner: principalId };
     let job: RemovalJob;
@@ -453,7 +468,7 @@ export class MemberRemovals {
     if (!isTenantAdmin(viewer)) throw new MemberProblem(403, '只有管理员能撤回移出');
     const now = this.now().toISOString();
     const job = await this.options.store.get(viewer.tenantId, principalId);
-    if (job?.status === 'running' || job?.status === 'done') throw new MemberProblem(409, '已经开始删除，不能撤回了。');
+    if (job?.status === 'running' || job?.status === 'stalled' || job?.status === 'done') throw new MemberProblem(409, '已经开始删除，不能撤回了。');
     const person = await this.options.members.status(viewer.tenantId, principalId);
     if (job?.status !== 'waiting' && person?.status !== 'removing') throw new MemberProblem(409, '这个人不在移出中');
     const member = person?.status === 'removing'
@@ -469,6 +484,21 @@ export class MemberRemovals {
     }
     this.log({ protocol: 'aeeis-member-removal/1', event: 'undone', tenantId: viewer.tenantId, principalId, by: viewer.id, at: now });
     return member;
+  }
+
+  /**
+   * 「重试删除」 for a deletion that stopped after failing again and again: it carries on from the step it stopped at,
+   * with the failure count reset. Administrators only; the pump picks it up at once.
+   */
+  async retry(viewer: Principal, principalId: string): Promise<RemovalView> {
+    if (!isTenantAdmin(viewer)) throw new MemberProblem(403, '只有管理员能重试删除');
+    const job = await this.options.store.get(viewer.tenantId, principalId);
+    if (!job || job.status !== 'stalled') throw new MemberProblem(409, '这个人的删除没有停下，不用重试。');
+    const { leaseUntil: _lease, ...rest } = job;
+    const next: RemovalJob = { ...rest, status: 'running', failures: 0, updatedAt: uniqueAfter(job.updatedAt, this.now()) };
+    if (!await this.options.store.put(next, job.updatedAt)) throw new MemberProblem(409, '这个人的移出刚刚变了，请刷新后再试。');
+    this.log({ protocol: 'aeeis-member-removal/1', event: 'retry', tenantId: job.tenantId, principalId, by: viewer.id, step: this.steps[job.step]?.key ?? 'finish' });
+    return (await this.views(viewer))[principalId]!;
   }
 
   /** Who holds the groups: the administrator who removed the person if still an active administrator, else another. */
@@ -525,15 +555,15 @@ export class MemberRemovals {
           const step = this.steps[job.step]!;
           const deleted = await step.run(job, this.batchSize);
           if (deleted > 0) {
-            if (!await claim({ counts: { ...job.counts, [step.key]: (job.counts[step.key] ?? 0) + deleted } })) return false;
+            if (!await claim({ counts: { ...job.counts, [step.key]: (job.counts[step.key] ?? 0) + deleted }, failures: 0 })) return false;
             continue;
           }
           this.log({ protocol: 'aeeis-member-removal/1', event: 'step', tenantId: job.tenantId, principalId: job.principalId, step: step.key, rows: job.counts[step.key] ?? 0 });
-          if (!await claim({ step: job.step + 1 })) return false;
+          if (!await claim({ step: job.step + 1, failures: 0 })) return false;
         }
         await this.options.members.finishRemoval(job.tenantId, job.principalId, job.removedBy, job.botIds ?? []);
         const finishedAt = this.now().toISOString();
-        const { leaseUntil: _lease, lastError: _error, ...rest } = job;
+        const { leaseUntil: _lease, lastError: _error, failures: _failures, ...rest } = job;
         if (!await this.options.store.put({ ...rest, status: 'done', finishedAt, updatedAt: uniqueAfter(job.updatedAt, this.now()) }, job.updatedAt)) return false;
         // The audit record: who removed whom, and when. Counts only, never content.
         this.log({ protocol: 'aeeis-member-removal-audit/1', tenantId: job.tenantId, principalId: job.principalId, removedBy: job.removedBy, holder: job.holder ?? job.removedBy, requestedAt: job.requestedAt, startedAt: job.startedAt, finishedAt, groupsHandedOver: job.groups.length, counts: job.counts });
@@ -541,8 +571,12 @@ export class MemberRemovals {
       } catch (error) {
         const message = `${this.steps[job.step]?.key ?? 'finish'}: ${errorName(error)}`;
         this.log({ protocol: 'aeeis-member-removal/1', event: 'failed', tenantId: job.tenantId, principalId: job.principalId, step: this.steps[job.step]?.key ?? 'finish', error: errorName(error) });
-        // Let the lease run out so the next pump retries from this step.
-        await this.options.store.put({ ...job, lastError: message.slice(0, 500), updatedAt: uniqueAfter(job.updatedAt, this.now()) }, job.updatedAt).catch(() => undefined);
+        // Let the lease run out so the next pump retries from this step; after too many failures in a row, stop and wait
+        // for an administrator instead of retrying every few minutes for ever.
+        const failures = (job.failures ?? 0) + 1;
+        const stalled = failures >= MAX_REMOVAL_FAILURES;
+        await this.options.store.put({ ...job, ...(stalled ? { status: 'stalled' as const } : {}), lastError: message.slice(0, 500), failures, updatedAt: uniqueAfter(job.updatedAt, this.now()) }, job.updatedAt).catch(() => undefined);
+        if (stalled) this.log({ protocol: 'aeeis-member-removal/1', event: 'stalled', tenantId: job.tenantId, principalId: job.principalId, step: this.steps[job.step]?.key ?? 'finish', failures });
         return false;
       }
     });
