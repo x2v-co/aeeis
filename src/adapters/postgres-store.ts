@@ -10,6 +10,7 @@ import type { AeeisStore, RoomPage } from './in-memory-store.js';
 import { assertMemoryCommit, assertRoomCommit, assertTaskCommit } from './task-commit.js';
 import { withPostgresMigrationLock } from './postgres-migration.js';
 import { createPostgresPool } from './postgres-pool.js';
+import { batchLimit, deleteOwned, type PersonScope, type RoomHandover } from '../person-purge.js';
 import { openAggregate, pick, sealAggregate } from '../content-encryption.js';
 
 /** PostgreSQL domain store. Each aggregate is kept as validated JSONB while
@@ -251,6 +252,62 @@ export class PostgresAeeisStore implements AeeisStore {
   async getContextManifest(id: Id): Promise<ContextManifest | undefined> { return one<ContextManifest>(this.pool, 'SELECT state FROM aeeis_context_manifests WHERE id=$1', [id]); }
   async listProjectionIntents(): Promise<ProjectionIntent[]> { return many<ProjectionIntent>(this.pool, "SELECT state FROM aeeis_projection_intents WHERE status='pending' ORDER BY created_at,id"); }
   async markProjectionIntentDispatched(id: Id, dispatchedAt = new Date().toISOString()): Promise<void> { await this.pool.query("UPDATE aeeis_projection_intents SET status='dispatched', state=state || jsonb_build_object('status','dispatched','dispatchedAt',$2::text) WHERE id=$1", [id, dispatchedAt]); }
+  /**
+   * Stage 4c, one batch, children before parents. Rows are the person's by tenant and owner: rooms, channel
+   * metadata, manifests and Goal memory by their tenant_id and owner columns; goals by the tenantId and owner in
+   * their state; plans and receipts through a goal that is. A goal in a group someone else owns stays (`KEPT`), with
+   * its plans, receipts and the manifests and memories tied to it.
+   */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    const n = batchLimit(limit), values = [scope.tenantId, scope.owner, n];
+    const goalOwned = "COALESCE(g.state->>'tenantId','local')=$1 AND COALESCE(g.state->>'owner','owner')=$2";
+    const KEPT = `SELECT g.id FROM aeeis_goals g JOIN aeeis_rooms r ON r.id = g.state->>'roomId' WHERE ${goalOwned} AND COALESCE(r.tenant_id,'local')=$1 AND COALESCE(r.owner,'owner')<>$2`;
+    const DOOMED = `SELECT g.id FROM aeeis_goals g WHERE ${goalOwned} AND g.id NOT IN (${KEPT})`;
+    const receipts = await this.pool.query(`DELETE FROM aeeis_receipts WHERE ctid IN (SELECT rc.ctid FROM aeeis_receipts rc JOIN aeeis_plans p ON p.id=rc.plan_id WHERE p.goal_id IN (${DOOMED}) LIMIT $3)`, values);
+    if (receipts.rowCount) return receipts.rowCount;
+    const plans = await this.pool.query(`DELETE FROM aeeis_plans WHERE ctid IN (SELECT p.ctid FROM aeeis_plans p WHERE p.goal_id IN (${DOOMED}) LIMIT $3)`, values);
+    if (plans.rowCount) return plans.rowCount;
+    // Goals of groups someone else owns (handed-over groups included), whoever started them: their Goal memory and
+    // the manifests their messages are bound to stay with the group.
+    const OTHERS_ROOMS = `SELECT r.id FROM aeeis_rooms r WHERE COALESCE(r.tenant_id,'local')=$1 AND COALESCE(r.owner,'owner')<>$2`;
+    const GROUP_GOALS = `SELECT g.id FROM aeeis_goals g WHERE COALESCE(g.state->>'tenantId','local')=$1 AND g.state->>'roomId' IN (${OTHERS_ROOMS})`;
+    const memories = await deleteOwned(this.pool, 'aeeis_memories', scope, n, { tenant: "COALESCE(tenant_id,'local')", owner: "COALESCE(owner,'owner')" }, { where: `goal_id IS NULL OR goal_id NOT IN (${GROUP_GOALS})`, values: [] });
+    if (memories) return memories;
+    const manifests = await deleteOwned(this.pool, 'aeeis_context_manifests', scope, n, { tenant: "COALESCE(tenant_id,'local')", owner: "COALESCE(owner,'owner')" }, {
+      where: `(goal_id IS NULL OR goal_id NOT IN (${GROUP_GOALS})) AND COALESCE(state->>'roomId','') NOT IN (${OTHERS_ROOMS})`, values: [] });
+    if (manifests) return manifests;
+    const goals = await this.pool.query(`DELETE FROM aeeis_goals WHERE ctid IN (SELECT g.ctid FROM aeeis_goals g WHERE ${goalOwned} AND g.id NOT IN (${KEPT}) LIMIT $3)`, values);
+    if (goals.rowCount) return goals.rowCount;
+    const intents = await this.pool.query(`DELETE FROM aeeis_projection_intents WHERE ctid IN (SELECT ctid FROM aeeis_projection_intents WHERE state->>'tenantId'=$1 AND state->>'owner'=$2 LIMIT $3)`, values);
+    if (intents.rowCount) return intents.rowCount;
+    const metadata = await deleteOwned(this.pool, 'aeeis_channel_metadata', scope, n);
+    if (metadata) return metadata;
+    return deleteOwned(this.pool, 'aeeis_rooms', scope, n, { tenant: "COALESCE(tenant_id,'local')", owner: "COALESCE(owner,'owner')" });
+  }
+  /** The room, its channel metadata, the person's goals in it, and their Goal memory of those goals. */
+  async handOverRoom(handover: RoomHandover, _limit: number): Promise<number> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const values = [handover.tenantId, handover.from, handover.roomId, handover.to];
+      let moved = 0;
+      moved += (await client.query(`UPDATE aeeis_rooms SET owner=$4, state=state || jsonb_build_object('owner',$4::text,'status','archived') WHERE id=$3 AND COALESCE(tenant_id,'local')=$1 AND COALESCE(owner,'owner')=$2`, values)).rowCount ?? 0;
+      moved += (await client.query('UPDATE aeeis_channel_metadata SET owner=$4 WHERE tenant_id=$1 AND owner=$2 AND room_id=$3', values)).rowCount ?? 0;
+      moved += (await client.query(`UPDATE aeeis_goals SET state=state || jsonb_build_object('owner',$4::text) WHERE state->>'roomId'=$3 AND COALESCE(state->>'tenantId','local')=$1 AND COALESCE(state->>'owner','owner')=$2`, values)).rowCount ?? 0;
+      const ROOM_GOALS = `SELECT id FROM aeeis_goals WHERE state->>'roomId'=$3 AND COALESCE(state->>'tenantId','local')=$1`;
+      // Manifests keep their owner: it is part of the hash each group message is bound to.
+      const memories = await client.query<{ id: string; state: unknown }>(`SELECT id, state FROM aeeis_memories WHERE COALESCE(tenant_id,'local')=$1 AND owner=$2 AND goal_id IN (${ROOM_GOALS}) FOR UPDATE`, [handover.tenantId, handover.from, handover.roomId]);
+      for (const row of memories.rows) {
+        const memory = await openMemory(row.state);
+        if (!memory) continue;
+        await client.query('UPDATE aeeis_memories SET owner=$2, state=$3 WHERE id=$1 AND owner=$4', [row.id, handover.to, await sealMemory({ ...memory, owner: handover.to }), handover.from]);
+        moved += 1;
+      }
+      await client.query('COMMIT');
+      return moved;
+    } catch (error) { await client.query('ROLLBACK').catch(() => undefined); throw error; }
+    finally { client.release(); }
+  }
   async close(): Promise<void> { await this.pool.end(); }
 }
 

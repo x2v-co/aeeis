@@ -16,6 +16,7 @@ import { principalAudience } from './security/principal.js';
 import { channelTaskActionSchema, type ChannelTaskAction } from './channel-task-action.js';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { batchLimit, deleteOwned, dropMatching, type PersonScope, type RoomHandover } from './person-purge.js';
 import { openAggregate, pick, sealAggregate } from './content-encryption.js';
 
 const id = z.string().regex(/^[a-z][a-z0-9_.-]{1,127}$/);
@@ -124,6 +125,13 @@ export interface SessionEventRepository {
    * remain and is the sequence to pass as the next `beforeSequence`. */
   pageBefore(roomId: Id, scope: SessionEventScope | undefined, limit: number, beforeSequence?: number): Promise<SessionEventPage>;
   findByTarget?(roomId: Id, targetEventId: Id, scope?: SessionEventScope): Promise<SessionEvent[]>;
+  /**
+   * Stage 4c. `purgePerson` deletes up to `limit` events of the rooms the removed person still owns (`owner` is the
+   * room owner; their lines in other people's groups are in those owners' scopes and stay). `handOverRoom` moves a
+   * group's events to the administrator who now holds it, rewriting `owner` inside the sealed event too.
+   */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
+  handOverRoom?(handover: RoomHandover, limit: number): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -178,6 +186,19 @@ export class InMemorySessionEventRepository implements SessionEventRepository {
   async findByTarget(roomId: Id, targetEventId: Id, scope?: SessionEventScope): Promise<SessionEvent[]> { return structuredClone(this.events.filter(event => event.roomId === roomId && event.targetEventId === targetEventId && matchesScope(event, scope))); }
   async boardRoomsPage(after?: string, limit = 25) { return boardRoomsPage(this.events,after,limit); }
   async pendingDigestRooms(): Promise<ChannelScope[]> { return pendingRooms(this.events); }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    const { kept, dropped } = dropMatching(this.events, event => event.owner === scope.owner && event.tenantId === scope.tenantId, limit);
+    this.events.splice(0, this.events.length, ...kept);
+    return dropped;
+  }
+  async handOverRoom(handover: RoomHandover, limit: number): Promise<number> {
+    let moved = 0;
+    for (const event of this.events) {
+      if (moved >= batchLimit(limit)) break;
+      if (event.roomId === handover.roomId && event.owner === handover.from && event.tenantId === handover.tenantId) { event.owner = handover.to; moved += 1; }
+    }
+    return moved;
+  }
   async close(): Promise<void> {}
 }
 
@@ -259,6 +280,26 @@ export class JsonSessionEventRepository implements SessionEventRepository {
   async findByTarget(roomId: Id, targetEventId: Id, scope?: SessionEventScope): Promise<SessionEvent[]> { this.assertOpen(); return structuredClone(this.events.filter(event => event.roomId === roomId && event.targetEventId === targetEventId && matchesScope(event, scope))); }
   async boardRoomsPage(after?: string, limit = 25) { this.assertOpen(); return boardRoomsPage(this.events,after,limit); }
   async pendingDigestRooms(): Promise<ChannelScope[]> { this.assertOpen(); return pendingRooms(this.events); }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.serial(async () => {
+      this.assertOpen();
+      const { kept, dropped } = dropMatching(this.events, event => event.owner === scope.owner && event.tenantId === scope.tenantId, limit);
+      if (dropped) await this.persist(kept);
+      return dropped;
+    });
+  }
+  async handOverRoom(handover: RoomHandover, limit: number): Promise<number> {
+    return this.serial(async () => {
+      this.assertOpen();
+      let moved = 0;
+      const next = this.events.map(event => {
+        if (moved >= batchLimit(limit) || event.roomId !== handover.roomId || event.owner !== handover.from || event.tenantId !== handover.tenantId) return event;
+        moved += 1; return { ...event, owner: handover.to };
+      });
+      if (moved) await this.persist(next);
+      return moved;
+    });
+  }
   async close(): Promise<void> { await this.queue; this.loaded = false; if (this.lock) { await releaseFileWriter(`${this.filePath}.lock`,this.lock); this.lock = undefined; } }
 
   private assertOpen(): void { if (!this.loaded || !this.lock) throw new Error('Session event store is not open'); }
@@ -395,6 +436,24 @@ export class PostgresSessionEventRepository implements SessionEventRepository {
     const params: unknown[] = [roomId, targetEventId]; let query = `SELECT state FROM aeeis_session_events WHERE room_id=$1 AND state->>'targetEventId'=$2`;
     if (scope) { params.push(scope.tenantId); query += ` AND tenant_id=$${params.length}`; if (scope.owner) { params.push(scope.owner); query += ` AND owner=$${params.length}`; } }
     query += ' ORDER BY sequence ASC'; const result = await this.pool.query<{ state: SessionEvent }>(query, params); return Promise.all(result.rows.map(row => openEvent(row.state)));
+  }
+  /** Deleted by tenant_id and owner (the room owner). */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_session_events', scope, limit); }
+  /** Rewrites owner on the row and inside the (possibly sealed) event, a batch at a time, under both rooms' locks. */
+  async handOverRoom(handover: RoomHandover, limit: number): Promise<number> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const owner of [handover.from, handover.to].sort()) await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`${handover.tenantId}:${owner}:${handover.roomId}`]);
+      const rows = await client.query<{ id: string; state: unknown }>('SELECT id, state FROM aeeis_session_events WHERE tenant_id=$1 AND owner=$2 AND room_id=$3 ORDER BY sequence LIMIT $4 FOR UPDATE', [handover.tenantId, handover.from, handover.roomId, batchLimit(limit)]);
+      for (const row of rows.rows) {
+        const event = await openEvent(row.state);
+        await client.query('UPDATE aeeis_session_events SET owner=$2, state=$3 WHERE id=$1 AND tenant_id=$4 AND owner=$5', [row.id, handover.to, await sealEvent({ ...event, owner: handover.to }), handover.tenantId, handover.from]);
+      }
+      await client.query('COMMIT');
+      return rows.rows.length;
+    } catch (error) { await client.query('ROLLBACK').catch(() => undefined); throw error; }
+    finally { client.release(); }
   }
   async close(): Promise<void> { await this.pool.end(); }
 }

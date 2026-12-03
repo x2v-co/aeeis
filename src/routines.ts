@@ -9,6 +9,7 @@ import { calendarScheduleSchema, nextCalendarOccurrence } from './reminder-sched
 import { requestSchema } from './runtime/contracts.js';
 import type { Ownership } from './security/principal.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropFromMap, type PersonScope } from './person-purge.js';
 
 /**
  * A routine is work the owner wrote down once: a prompt for one person,
@@ -118,6 +119,8 @@ export interface RoutineStore {
   claimDelivery(routineId: string, deliveryId: string, now: string, leaseUntil: string): Promise<RoutineDelivery | undefined>;
   deliveries(routineId: string, scope: Ownership, limit: number): Promise<RoutineDelivery[]>;
   pendingDeliveries(limit: number): Promise<RoutineDelivery[]>;
+  /** Stage 4c: deletes up to `limit` of one person's deliveries, then routines. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
 }
 
 // Only the secret is sealed: scheduling and ownership fields remain queryable.
@@ -207,6 +210,13 @@ export class InMemoryRoutineStore implements RoutineStore {
   async pendingDeliveries(limit: number): Promise<RoutineDelivery[]> {
     return [...this.deliveryMap.values()].filter(item => item.state === 'pending').sort((a, b) => a.receivedAt.localeCompare(b.receivedAt)).slice(0, limit).map(item => structuredClone(item));
   }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    const mine = (item: { owner: string; tenantId: string }) => item.owner === scope.owner && item.tenantId === scope.tenantId;
+    let dropped = dropFromMap(this.deliveryMap, mine, limit);
+    if (dropped < limit) dropped += dropFromMap(this.routines, mine, limit - dropped);
+    if (dropped) this.changed();
+    return dropped;
+  }
   /** Persistence hook for the JSON store. */
   protected changed(): void {}
 }
@@ -266,6 +276,11 @@ export class PostgresRoutineStore implements RoutineStore {
         CREATE TABLE IF NOT EXISTS aeeis_routine_deliveries (routine_id text NOT NULL, delivery_id text NOT NULL, owner text NOT NULL, tenant_id text NOT NULL, state jsonb NOT NULL, status text NOT NULL, received_at timestamptz NOT NULL, PRIMARY KEY (routine_id, delivery_id));
         CREATE INDEX IF NOT EXISTS aeeis_routine_deliveries_pending_idx ON aeeis_routine_deliveries(received_at) WHERE status = 'pending';`);
     });
+  }
+  /** Deliveries, then routines; both by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    const deliveries = await deleteOwned(this.pool, 'aeeis_routine_deliveries', scope, limit);
+    return deliveries || deleteOwned(this.pool, 'aeeis_routines', scope, limit);
   }
   async close(): Promise<void> { await this.pool.end(); }
   async create(routine: Routine): Promise<Routine> {

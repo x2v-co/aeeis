@@ -42,6 +42,10 @@ export class InMemoryShareStore<T extends Share> {
     if (!share) return false;
     share.revokedAt ??= at; return true;
   }
+  /** Stage 4c: drops every share of these Runs or threads. */
+  async purgeFor(resourceIds: readonly string[]): Promise<void> {
+    for (const [hash, share] of [...this.shares]) if (resourceIds.some(id => this.belongsTo(share, id))) this.shares.delete(hash);
+  }
 }
 export class InMemoryRunShareStore extends InMemoryShareStore<RunShare> implements RunShareStore {
   constructor() { super((share, id) => share.runId === id); }
@@ -74,6 +78,11 @@ export class FileShareStore<T extends Share> {
   async list(resourceId: string): Promise<T[]> { await this.queue; return (await this.read()).filter(s => this.belongsTo(s, resourceId)); }
   revoke(resourceId: string, id: string, at: string): Promise<boolean> {
     return this.mutate(shares => { const share = shares.find(s => this.belongsTo(s, resourceId) && s.id === id); if (!share) return false; share.revokedAt ??= at; return true; });
+  }
+  /** Stage 4c: drops every share of these Runs or threads. */
+  async purgeFor(resourceIds: readonly string[]): Promise<void> {
+    if (!resourceIds.length) return;
+    await this.mutate(shares => { shares.splice(0, shares.length, ...shares.filter(share => !resourceIds.some(id => this.belongsTo(share, id)))); });
   }
 }
 export class FileRunShareStore extends FileShareStore<RunShare> implements RunShareStore {

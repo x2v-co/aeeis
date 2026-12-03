@@ -1784,6 +1784,14 @@ body.gb.conversation-mode #conversation-status:empty, body.gb.conversation-mode 
 .member-usage { grid-column: 2; color: var(--muted, #737373); font-size: 0.85rem; }
 .member-limit { grid-column: 2; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .member-limit input { width: 12em; }
+/* Stage 4c: 移出中 and the on-page 「移出」 confirmation (dialogs get dismissed by some browsers). */
+.member-removal { grid-column: 2; display: grid; gap: 6px; margin-top: 4px; padding: 8px 12px; border-radius: 10px; background: var(--surface, #f7f7f7); }
+.member-removal-confirm { border: 1px solid var(--red-line, #f0c2c2); background: var(--red-soft, #fdf3f3); }
+.member-removal .member-actions { grid-column: auto; align-items: center; }
+.member-removal-groups { margin: 0; padding-left: 1.2em; color: var(--ink, #171717); font-size: 0.9rem; }
+.member-row .danger-text { color: var(--red-ink, #a32020); }
+.member-removal button.danger { border-color: var(--red, #c62828); background: var(--red, #c62828); color: #fff; }
+.member-removal button.danger:disabled { opacity: .5; }
 
 /* 消息: one list of Bots and group chats. The avatar opens the profile; a small corner mark says Bot. */
 .chat-avatar { position: relative; display: inline-grid; width: 28px; height: 28px; cursor: pointer; }

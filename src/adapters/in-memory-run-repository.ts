@@ -5,6 +5,7 @@ import { InMemoryThreadShareStore } from '../runtime/thread-shares.js';
 import { assertFollowupParent, assertMembershipUnchanged, assertUnthreaded, prepareAttachment, threadSchema, ThreadConflict, validateThreadSequence, type Thread } from '../runtime/threads.js';
 import { isOwnedBy, type Ownership } from '../security/principal.js';
 import { scopedRecent, validateCollectionLimit } from './collection-query.js';
+import { batchLimit } from '../person-purge.js';
 import { assertWorkingMemoryUnchanged } from '../runtime/working-memory.js';
 import { assertThreadHistoryUnchanged } from '../runtime/thread-history.js';
 import { assertFollowupCheckpoint, assertFollowupCommit, assertSameFollowup, FollowupLocks, type ThreadFollowup } from '../runtime/thread-followups.js';
@@ -37,6 +38,22 @@ export class InMemoryRunRepository implements RunRepository {
   }
   async list(scope?: Ownership, limit?: number): Promise<AgentRun[]> {
     return structuredClone(scopedRecent([...this.runs.values()], run => run.updatedAt, scope, limit));
+  }
+  purgePerson(scope: Ownership, limit: number, forget?: (runIds: string[]) => Promise<void>): Promise<number> {
+    return this.serial(async () => {
+      const runs = [...this.runs.values()].filter(run => isOwnedBy(run, scope)).slice(0, batchLimit(limit)).map(run => run.id);
+      if (runs.length) {
+        await forget?.(runs);
+        await this.shares.purgeFor(runs);
+        for (const id of runs) this.runs.delete(id);
+        return runs.length;
+      }
+      const threads = [...this.threads.values()].filter(thread => isOwnedBy(thread, scope)).slice(0, batchLimit(limit)).map(thread => thread.id);
+      await this.threadShares.purgeFor(threads);
+      for (const [key, followup] of [...this.followups]) if (threads.includes(followup.threadId)) this.followups.delete(key);
+      for (const id of threads) this.threads.delete(id);
+      return threads.length;
+    });
   }
   createThread(thread: Thread, initialRunId?: string): Promise<void> {
     return this.serial(async () => {

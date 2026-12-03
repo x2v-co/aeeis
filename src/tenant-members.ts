@@ -43,6 +43,12 @@ const recordSchema = z.object({
   /** When and by whom this person was last suspended (stage 4b). Kept after a restore, for the record. */
   suspendedAt: z.string().optional(),
   suspendedBy: identity.optional(),
+  /** Stage 4c: when and by whom 「移出」 was chosen. Kept on the tombstone, without any name or address. */
+  removalRequestedAt: z.string().optional(),
+  removedAt: z.string().optional(),
+  removedBy: identity.optional(),
+  /** The removed person's Bots, so their lines in other people's groups read 「已移出成员的 Bot」. Ids only. */
+  removedBotIds: z.array(identity).max(1000).optional(),
   firstSignInAt: z.string().optional(),
   lastSignInAt: z.string().optional(),
   updatedAt: z.string(),
@@ -84,6 +90,8 @@ export interface TenantMemberStore {
   listInvites(tenantId: string): Promise<TenantInvite[]>;
   getInvite(tenantId: string, inviteId: string): Promise<TenantInvite | undefined>;
   updateInvite(tenantId: string, inviteId: string, change: (current: TenantInvite | undefined) => TenantInvite): Promise<TenantInvite>;
+  /** Stage 4c: the invite a removed person joined with holds their address; it goes with them. */
+  deleteInvite(tenantId: string, inviteId: string): Promise<boolean>;
   /** The tenant's own settings, or undefined when none were ever set. */
   getSettings(tenantId: string): Promise<TenantSettings | undefined>;
   updateSettings(tenantId: string, change: (current: TenantSettings | undefined) => TenantSettings): Promise<TenantSettings>;
@@ -148,6 +156,11 @@ export class InMemoryTenantMemberStore implements TenantMemberStore {
     this.invites = [...this.invites.filter(row => !sameInvite(row, tenantId, inviteId)), next];
     return structuredClone(next);
   }
+  async deleteInvite(tenantId: string, inviteId: string): Promise<boolean> {
+    const before = this.invites.length;
+    this.invites = this.invites.filter(row => !sameInvite(row, tenantId, inviteId));
+    return this.invites.length !== before;
+  }
 }
 
 export class JsonTenantMemberStore implements TenantMemberStore {
@@ -182,6 +195,15 @@ export class JsonTenantMemberStore implements TenantMemberStore {
       const next = checkedInvite(change(current ? structuredClone(current) : undefined), tenantId, inviteId);
       await this.save(this.rows, [...this.invites.filter(row => !sameInvite(row, tenantId, inviteId)), next], this.settings);
       return structuredClone(next);
+    });
+  }
+  async deleteInvite(tenantId: string, inviteId: string): Promise<boolean> {
+    return this.serial(async () => {
+      await this.load();
+      const kept = this.invites.filter(row => !sameInvite(row, tenantId, inviteId));
+      if (kept.length === this.invites.length) return false;
+      await this.save(this.rows, kept, this.settings);
+      return true;
     });
   }
   async getSettings(tenantId: string): Promise<TenantSettings | undefined> { await this.init(); const row = this.settings.find(item => item.tenantId === tenantId); return row ? structuredClone(row) : undefined; }
@@ -269,6 +291,10 @@ export class PostgresTenantMemberStore implements TenantMemberStore {
       return next;
     });
   }
+  /** By tenant_id and invite_id: the invite the removed person joined with. */
+  async deleteInvite(tenantId: string, inviteId: string): Promise<boolean> {
+    return ((await this.pool.query('DELETE FROM aeeis_tenant_invites WHERE tenant_id=$1 AND invite_id=$2', [tenantId, inviteId])).rowCount ?? 0) > 0;
+  }
   async getSettings(tenantId: string): Promise<TenantSettings | undefined> {
     const result = await this.pool.query<{ state: unknown }>('SELECT state FROM aeeis_tenant_settings WHERE tenant_id=$1', [tenantId]);
     return result.rows[0] ? settingsSchema.parse(result.rows[0].state) : undefined;
@@ -326,6 +352,8 @@ export interface MemberView {
   isSelf: boolean;
   /** This person's own daily token limit, when one was set. Only administrators and the person see it. */
   dailyTokenLimit?: number;
+  /** Stage 4c, 移出中: when 「移出」 was chosen. Administrators only. */
+  removalRequestedAt?: string;
 }
 export interface InviteView {
   inviteId: string;
@@ -344,6 +372,11 @@ export class MemberProblem extends Error {
 }
 
 export const INVITE_TTL_MS = 14 * 86_400_000;
+/** Stage 4c: how a removed person, and their Bots, are named in what stays (other people's groups, usage). */
+export const REMOVED_MEMBER = '已移出的成员';
+export const REMOVED_MEMBER_BOT = '已移出成员的 Bot';
+/** Stage 4c: 「移出」 deletes the person's data 30 days later, unless an administrator takes it back first. */
+export const REMOVAL_GRACE_MS = 30 * 86_400_000;
 /**
  * How long a member's sign-in row and status are cached in one process: 5 seconds. A suspension made in this process
  * clears the cache at once; another API process sees it within these 5 seconds.
@@ -390,7 +423,8 @@ export class TenantMembers implements SignInMembers, PersonLimits {
   }
 
   async list(viewer: Principal): Promise<MemberView[]> {
-    const records = new Map((await this.store.list(viewer.tenantId)).filter(record => record.tenantId === viewer.tenantId).map(record => [record.principalId, record]));
+    // A removed person's tombstone is not a member any more (stage 4c); `removedPeople` names them for old lines.
+    const records = new Map((await this.store.list(viewer.tenantId)).filter(record => record.tenantId === viewer.tenantId && statusOf(record) !== 'removed').map(record => [record.principalId, record]));
     const listed = new Map<string, ListedMember>();
     for (const entry of this.listed) if (entry.tenantId === viewer.tenantId && !listed.has(entry.principalId)) listed.set(entry.principalId, entry);
     const ids = new Set([...listed.keys(), ...records.keys(), viewer.id]);
@@ -409,7 +443,9 @@ export class TenantMembers implements SignInMembers, PersonLimits {
 
   /** The name to show for someone in a tenant, for lines that name someone other than the reader. */
   async label(principalId: string, tenantId: string): Promise<string | undefined> {
-    const own = memberLabel(await this.store.get(tenantId, principalId).catch(() => undefined));
+    const record = await this.store.get(tenantId, principalId).catch(() => undefined);
+    if (record && statusOf(record) === 'removed') return REMOVED_MEMBER;
+    const own = memberLabel(record);
     if (own) return own;
     return (await this.directory?.lookup(principalId, tenantId).catch(() => undefined))?.displayName;
   }
@@ -556,6 +592,7 @@ export class TenantMembers implements SignInMembers, PersonLimits {
       const person = await this.find(viewer, principalId);
       if (!person) throw new MemberProblem(404, '这个租户里没有这个人');
       if (person.configured) throw new MemberProblem(409, '这个人在配置的登录名单（AEEIS_GOOGLE_USERS）里，不能在这里停用。要让这个人进不来，请改配置。');
+      if (person.status === 'removing' || person.status === 'removed') throw new MemberProblem(409, person.status === 'removing' ? '这个人正在移出。要留下这个人，请先「撤回移出」，撤回后是已停用。' : '这个人已经移出了。');
       if (status === 'suspended') {
         if (principalId === viewer.id) throw new MemberProblem(409, '不能停用自己。');
         if (person.status !== 'active' && person.status !== 'suspended') throw new MemberProblem(409, '只有已加入的成员能停用');
@@ -574,6 +611,85 @@ export class TenantMembers implements SignInMembers, PersonLimits {
       this.statuses.delete(`${viewer.tenantId}\u0000${principalId}`);
       return this.view(viewer, principalId, record, undefined);
     });
+  }
+
+  /**
+   * Stage 4c: whether this person may be removed by the viewer, and the record as it is. People on the configured
+   * list, yourself and the tenant's last administrator cannot be removed. An invite that was never used is revoked
+   * instead, not removed.
+   */
+  async checkRemovable(viewer: Principal, principalId: string): Promise<MemberView> {
+    if (!isTenantAdmin(viewer)) throw new MemberProblem(403, '只有管理员能移出成员');
+    const person = await this.find(viewer, principalId);
+    if (!person || person.status === 'removed') throw new MemberProblem(404, '这个租户里没有这个人');
+    if (person.configured) throw new MemberProblem(409, '这个人在配置的登录名单（AEEIS_GOOGLE_USERS）里，不能在这里移出。要让这个人进不来，请改配置。');
+    if (principalId === viewer.id) throw new MemberProblem(409, '不能移出自己。');
+    if (person.status !== 'active' && person.status !== 'suspended' && person.status !== 'removing') throw new MemberProblem(409, '只有已加入或已停用的成员能移出');
+    if (person.admin && (await this.list(viewer)).filter(item => item.admin && item.status === 'active' && item.principalId !== principalId).length === 0) throw new MemberProblem(409, '一个租户至少要留一位管理员，最后一位管理员不能移出。');
+    return person;
+  }
+
+  /** 「移出」: the person is signed out like a suspension, and stays 移出中 until their data is deleted. */
+  async beginRemoval(viewer: Principal, principalId: string, now = new Date().toISOString()): Promise<MemberView> {
+    return this.serialTenant(viewer.tenantId, async () => {
+      const person = await this.checkRemovable(viewer, principalId);
+      const record = await this.store.update(viewer.tenantId, principalId, current => ({
+        ...(current ?? { tenantId: viewer.tenantId, principalId }), status: 'removing',
+        ...(current?.status === 'removing' ? {} : { removalRequestedAt: now, removedBy: viewer.id }),
+        ...(current?.status === 'active' || current?.status === undefined ? { suspendedAt: now, suspendedBy: viewer.id } : {}), updatedAt: now,
+      }));
+      await this.indexStatus(viewer.tenantId, principalId, record, 'removing', now);
+      return this.view(viewer, person.principalId, record, undefined);
+    });
+  }
+
+  /** 「撤回移出」 during the grace period: back to suspended, nothing was deleted. */
+  async undoRemoval(viewer: Principal, principalId: string, now = new Date().toISOString()): Promise<MemberView> {
+    if (!isTenantAdmin(viewer)) throw new MemberProblem(403, '只有管理员能撤回移出');
+    return this.serialTenant(viewer.tenantId, async () => {
+      const current = await this.store.get(viewer.tenantId, principalId);
+      if (!current || statusOf(current) !== 'removing') throw new MemberProblem(409, '这个人不在移出中');
+      const { removalRequestedAt: _requested, removedBy: _by, ...rest } = current;
+      const record = await this.store.update(viewer.tenantId, principalId, () => ({ ...rest, status: 'suspended', updatedAt: now }));
+      await this.indexStatus(viewer.tenantId, principalId, record, 'suspended', now);
+      return this.view(viewer, principalId, record, undefined);
+    });
+  }
+
+  /**
+   * The last step of a removal, once everything else of theirs is deleted: the invite they joined with (it holds
+   * their address) and their sign-in index rows go, and the record becomes a tombstone with no name or address. A
+   * domain account keeps a `removed` index row, so the allowed domain does not let them straight back in.
+   */
+  async finishRemoval(tenantId: string, principalId: string, removedBy: string, botIds: readonly string[], now = new Date().toISOString()): Promise<void> {
+    const current = await this.store.get(tenantId, principalId);
+    if (!current) return;
+    if (current.inviteId) await this.store.deleteInvite(tenantId, current.inviteId);
+    const sub = current.sub ?? googleSub(principalId);
+    await withSystemScope(async () => {
+      if (sub) await this.index.updateAccount(sub, row => row && row.tenantId === tenantId && row.principalId === principalId ? (row.via === 'domain' ? { ...row, status: 'removed', roles: [], updatedAt: now } : undefined) : row);
+      if (current.email) await this.index.updateAddress(addressKey(current.email), row => row && row.tenantId === tenantId && (row.principalId === undefined || row.principalId === principalId) ? undefined : row);
+    });
+    await this.store.update(tenantId, principalId, () => ({
+      tenantId, principalId, status: 'removed', ...(current.removalRequestedAt ? { removalRequestedAt: current.removalRequestedAt } : {}),
+      removedAt: now, removedBy, ...(botIds.length ? { removedBotIds: [...new Set(botIds)].slice(0, 1000) } : {}), updatedAt: now,
+    }));
+    if (sub) this.accounts.delete(sub);
+    this.statuses.delete(`${tenantId}\u0000${principalId}`);
+  }
+
+  /** Removed people of the viewer's tenant and their Bots: ids only, so old lines can say who they were not. */
+  async removedPeople(viewer: Principal): Promise<Array<{ principalId: string; botIds: string[] }>> {
+    return (await this.store.list(viewer.tenantId)).filter(record => statusOf(record) === 'removed').map(record => ({ principalId: record.principalId, botIds: record.removedBotIds ?? [] }));
+  }
+
+  private async indexStatus(tenantId: string, principalId: string, record: TenantMemberRecord, status: MemberStatus, now: string): Promise<void> {
+    const sub = record.sub ?? googleSub(principalId);
+    if (sub) {
+      await withSystemScope(() => this.index.updateAccount(sub, current => current && current.tenantId === tenantId && current.principalId === principalId ? { ...current, status, updatedAt: now } : current));
+      this.accounts.delete(sub);
+    }
+    this.statuses.delete(`${tenantId}\u0000${principalId}`);
   }
 
   /** Take an open invite back. The address can be invited again later. */
@@ -615,7 +731,7 @@ export class TenantMembers implements SignInMembers, PersonLimits {
       if (!identity.safeParse(principalId).success) return undefined;
       const googleName = identityClaims.name?.trim().slice(0, 200);
       await this.store.update(row.tenantId, principalId, current => ({
-        ...(current ?? { firstSignInAt: at }), tenantId: row.tenantId, principalId, email, ...(googleName ? { googleName } : {}), ...(invite.displayName ? { displayName: invite.displayName } : {}),
+        ...(current && statusOf(current) !== 'removed' ? current : { firstSignInAt: at }), tenantId: row.tenantId, principalId, email, ...(googleName ? { googleName } : {}), ...(invite.displayName ? { displayName: invite.displayName } : {}),
         via: 'invite', status: 'active', roles: current?.roles ?? [], inviteId: invite.inviteId, sub: identityClaims.sub, lastSignInAt: at, updatedAt: at,
       }));
       // Written in this order, each step can be done again: a sign-in that fails part way through leaves the invite
@@ -713,7 +829,7 @@ export class TenantMembers implements SignInMembers, PersonLimits {
     const admin = entry ? listedAdmin(entry) : record?.roles?.includes('admin') === true || (isSelf && viewer.roles.includes('operator'));
     return {
       principalId,
-      name: memberLabel(record) ?? directoryName ?? email ?? principalId,
+      name: statusOf(record) === 'removed' ? REMOVED_MEMBER : memberLabel(record) ?? directoryName ?? email ?? principalId,
       ...(record?.displayName ? { displayName: record.displayName } : {}),
       ...(record?.googleName ? { googleName: record.googleName } : {}),
       ...(email ? { email } : {}),
@@ -724,6 +840,7 @@ export class TenantMembers implements SignInMembers, PersonLimits {
       ...(record?.lastSignInAt ? { lastSignInAt: record.lastSignInAt } : {}),
       isSelf,
       ...(record?.dailyTokenLimit !== undefined && (isSelf || isTenantAdmin(viewer)) ? { dailyTokenLimit: record.dailyTokenLimit } : {}),
+      ...(record?.removalRequestedAt && statusOf(record) === 'removing' && isTenantAdmin(viewer) ? { removalRequestedAt: record.removalRequestedAt } : {}),
     };
   }
 }

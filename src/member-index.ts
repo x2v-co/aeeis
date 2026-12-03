@@ -18,7 +18,9 @@ import { createPostgresPool, withSystemScope } from './adapters/postgres-pool.js
  * One row per Google account and one row per address is what keeps "one Google account, one tenant".
  */
 const identity = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/);
-export const memberStatusSchema = z.enum(['invited', 'active', 'suspended', 'removed']);
+/** `removing` (移出中, stage 4c): signed out like `suspended`, and the person's data is deleted when the grace period
+ * ends. `removed`: the data is gone; only a tombstone with no name or address is left. */
+export const memberStatusSchema = z.enum(['invited', 'active', 'suspended', 'removing', 'removed']);
 export type MemberStatus = z.infer<typeof memberStatusSchema>;
 /** Roles a tenant gives on its own member record. Never from configuration. */
 export const tenantRoleSchema = z.enum(['admin']);

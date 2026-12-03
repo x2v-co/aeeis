@@ -253,6 +253,27 @@ export class GovernedBrain {
     this.record('import', principal, principal.id, bundle.scopeRef, bundle.contentHash);
     return { imported, skipped, contentHash: bundle.contentHash };
   }
+  /**
+   * Stage 4c, removing a member: drops every claim the person owns in their tenant, the grants they issued or were
+   * given there, and the access log lines about their claims or by them. Returns how many items went. The change log
+   * (`changeAudit`) is append-only and hash-chained, so it is not rewritten here (see the add-users design, 4c).
+   */
+  forgetPerson(scope: { owner: string; tenantId: string }): number {
+    let removed = 0;
+    for (const [key, claims] of [...this.claims]) {
+      const kept = claims.filter(claim => !(claim.owner === scope.owner && (claim.tenantId ?? 'local') === scope.tenantId));
+      removed += claims.length - kept.length;
+      if (kept.length) this.claims.set(key, kept); else if (kept.length !== claims.length) this.claims.delete(key);
+    }
+    for (const [id, grant] of [...this.grants]) {
+      if ((grant.tenantId ?? 'local') !== scope.tenantId) continue;
+      if (grant.owner === scope.owner || grant.subject === scope.owner) { this.grants.delete(id); removed += 1; }
+    }
+    const audit = this.audit.filter(entry => !((entry.tenantId ?? 'local') === scope.tenantId && (entry.owner === scope.owner || entry.actor === scope.owner)));
+    removed += this.audit.length - audit.length;
+    this.audit = audit;
+    return removed;
+  }
   deleteScope(scopeRef: string, actor: Principal | string, context?: ChangeContext): void {
     const principal = brainActor(actor);
     if (!principal.roles.includes('owner')) throw new BrainAccessDenied('Only the owner can delete a Brain scope');

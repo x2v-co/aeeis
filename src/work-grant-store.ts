@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { postgresAdvisoryXactLock } from './adapters/postgres-lock.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropFromMap, dropMatching, type PersonScope } from './person-purge.js';
 import { digestProtocol } from './protocol.js';
 import type { Ownership } from './security/principal.js';
 
@@ -96,6 +97,8 @@ export interface WorkGrantStore {
   settle?(scope: Ownership, grantId: string, runId: string, spent: WorkGrantSpend, now?: string): Promise<WorkGrant>;
   /** Restores a settled Run's reservation before it runs again. */
   reopen?(scope: Ownership, grantId: string, runId: string, reserved: WorkGrantSpend): Promise<WorkGrant>;
+  /** Stage 4c: deletes up to `limit` of one person's grants. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close?(): Promise<void>;
 }
 
@@ -222,6 +225,7 @@ export class InMemoryWorkGrantStore implements WorkGrantStore {
     const next = reopenWorkGrant(owned(this.grants.get(grantId), scope, grantId), runId, reserved);
     this.grants.set(grantId, next); return structuredClone(next);
   }
+  async purgePerson(scope: PersonScope, limit: number) { return dropFromMap(this.grants, item => item.owner === scope.owner && item.tenantId === scope.tenantId, limit); }
 }
 
 /** Durable single-writer JSON store. */
@@ -299,6 +303,13 @@ export class JsonWorkGrantStore implements WorkGrantStore {
     if (this.lockOwned) { try { unlinkSync(`${this.filePath}.lock`); } catch { /* already gone */ } this.lockOwned = false; }
     this.loaded = false;
   }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.serial(async () => {
+      const { kept, dropped } = dropMatching(this.grants, item => item.owner === scope.owner && item.tenantId === scope.tenantId, limit);
+      if (dropped) this.persist(kept);
+      return dropped;
+    });
+  }
   private replace(next: WorkGrant) { this.persist(this.grants.map(item => item.grantId === next.grantId ? next : item)); }
   private async serial<T>(operation: () => Promise<T>): Promise<T> {
     const previous = this.queue;
@@ -355,6 +366,8 @@ export class PostgresWorkGrantStore implements WorkGrantStore {
   async reopen(scope: Ownership, grantId: string, runId: string, reserved: WorkGrantSpend) {
     return this.change(scope, grantId, current => { const next = reopenWorkGrant(current, runId, reserved); return { next, result: next }; });
   }
+  /** Deleted by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_work_grants', scope, limit); }
   async close(): Promise<void> { await this.pool.end(); }
   private async change<T>(scope: Ownership, grantId: string, apply: (current: WorkGrant) => { next: WorkGrant; result: T }): Promise<T> {
     const client = await this.pool.connect();

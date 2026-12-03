@@ -96,6 +96,7 @@ import { sendInviteMail } from '../mail/invite-mail.js';
 import { MemoryProblem, PersonalMemories, memorySecretKind, rememberedText } from '../personal-memories.js';
 import { InMemoryTenantMemberStore, MemberProblem, TenantMembers, canNameMembers, displayNameSchema, isTenantAdmin } from '../tenant-members.js';
 import { privacyPage, type PrivacyPageOptions } from '../privacy-page.js';
+import type { MemberRemovals } from '../member-removal.js';
 
 declare module 'fastify' { interface FastifyInstance { aeeisBoard?: ChannelBoardService; aeeisBoardScan?: () => Promise<boolean>; aeeisBoardRecover?: (scope: Ownership) => Promise<void>; aeeisRunNotice?: (run: AgentRun) => Promise<boolean>; aeeisSeedThreadIndex?: () => Promise<number>; aeeisRoutines?: RoutineService; aeeisBots?: BotTeam; aeeisPushMessages?: (scope: Ownership) => Promise<PushMessage[]> } interface FastifyRequest { aeeisPrincipal: Principal | null; aeeisDeviceId?: string; aeeisRawBody?: string; aeeisRequestId: string; aeeisDbTenant?: string; aeeisStartedAt?: bigint } }
 
@@ -115,7 +116,10 @@ interface Options { /** Sends invite mails (SMTP). Without it the inviting page 
   /** 我的记忆 and each Bot's memory (stage 5a). Without it the memory routes answer 404 and 「记住」 is an ordinary message. */
   memories?: PersonalMemories;
   /** Releases every Bot computer one person holds, when they are suspended (stage 4b). Returns how many. */
-  releaseMachines?: (scope: Ownership) => Promise<number> }
+  releaseMachines?: (scope: Ownership) => Promise<number>;
+  /** Removing members (stage 4c): the grace period, the background deletion and the groups handed over. Without it
+   * 「移出」 answers 404. */
+  memberRemovals?: MemberRemovals }
 function matches(expected: string | undefined, received: string | undefined): boolean {
   if (!expected || !received) return false;
   const a = Buffer.from(`Bearer ${expected}`), b = Buffer.from(received);
@@ -1259,6 +1263,8 @@ export function buildApp(options: Options) {
       .catch(error => { console.error('AEEIS: could not release machines of a suspended person', error instanceof Error ? error.message : error); return 0; });
     return { cancelledRuns, releasedMachines };
   }
+  // Stage 4c: 「移出」 starts as a suspension.
+  if (options.memberRemovals) options.memberRemovals.suspend = scope => suspendEffects(scope);
   // The people of the viewer's tenant (stage 3a), and since stage 4a the invites: an administrator invites an address,
   // and the Google account that proves it owns that address joins. Invites need Google sign-in to prove the address.
   const memberProblem = (reply: FastifyReply, error: unknown) => {
@@ -1328,7 +1334,48 @@ export function buildApp(options: Options) {
       ...(admin && googleSignIn ? { address: googleSignIn.publicAddress() } : {}),
       canManage: admin, defaultDailyTokenLimit: defaultLimit, usage,
       members, invites: await tenantMembers.invites(principal),
+      // Stage 4c: 移出中 and how far a deletion got (administrators only), and the removed people and their Bots, so
+      // their old lines in groups read 「已移出的成员」 and 「已移出成员的 Bot」. Ids only.
+      ...(options.memberRemovals ? { canRemove: admin, removals: await options.memberRemovals.views(principal) } : {}),
+      removedPeople: await tenantMembers.removedPeople(principal),
     };
+  });
+  const removals = () => {
+    if (!options.memberRemovals) throw new NotFound('Member removal is not configured');
+    return options.memberRemovals;
+  };
+  /** What 「移出」 will do: the groups that get archived and who will hold them. Administrators only. */
+  app.get<{ Params: { principalId: string } }>('/api/members/:principalId/removal', async (request, reply) => {
+    const principal = principalOf(request);
+    if (!isTenantAdmin(principal)) return reply.code(403).send({ error: '只有管理员能移出成员' });
+    try { return await removals().preview(principal, request.params.principalId); }
+    catch (error) { return memberProblem(reply, error); }
+  });
+  /**
+   * 「移出」: signed out at once, Runs cancelled, Bot computers released, owned groups archived; the data is deleted
+   * after 30 days. `immediately` (「立即删除」) starts deleting now and needs `confirm: '删除'`, the second
+   * confirmation that says it cannot be recovered except from backups.
+   */
+  app.post<{ Params: { principalId: string } }>('/api/members/:principalId/removal', async (request, reply) => {
+    const principal = principalOf(request);
+    if (!isTenantAdmin(principal)) return reply.code(403).send({ error: '只有管理员能移出成员' });
+    try {
+      const body = z.object({ immediately: z.boolean().optional(), confirm: z.literal('删除').optional() }).strict().parse(request.body ?? {});
+      if (body.immediately && body.confirm !== '删除') return reply.code(400).send({ error: '「立即删除」要再确认一次：删了就找不回（备份除外）。' });
+      const { member, job } = await removals().remove(principal, request.params.principalId, { immediately: body.immediately === true });
+      if (body.immediately) void removals().pump().catch(error => console.error('AEEIS member removal failed', error instanceof Error ? error.message : error));
+      return reply.code(202).send({ member, removal: { status: job.status, requestedAt: job.requestedAt, purgeAfter: job.purgeAfter, groups: job.groups.length } });
+    } catch (error) {
+      if (error instanceof z.ZodError) return reply.code(400).send({ error: '移出的请求不对' });
+      return memberProblem(reply, error);
+    }
+  });
+  /** 「撤回移出」 during the grace period: back to suspended, nothing deleted, the groups reopen. */
+  app.delete<{ Params: { principalId: string } }>('/api/members/:principalId/removal', async (request, reply) => {
+    const principal = principalOf(request);
+    if (!isTenantAdmin(principal)) return reply.code(403).send({ error: '只有管理员能撤回移出' });
+    try { return { member: await removals().undo(principal, request.params.principalId) }; }
+    catch (error) { return memberProblem(reply, error); }
   });
   /**
    * Suspend someone or bring them back (stage 4b). Suspending also cancels the person's running and pending-approval

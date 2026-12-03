@@ -5,6 +5,7 @@ import pg from 'pg';
 import { z } from 'zod';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropMatching, type PersonScope } from './person-purge.js';
 import type { Ownership } from './security/principal.js';
 
 /** Interaction-design §18.2 events that only the browser sees. Everything else in §18 is read from the room's events,
@@ -32,6 +33,8 @@ export interface UiEventCountStore {
   record(scope: Ownership, input: UiEventInput, at?: string): Promise<void>;
   /** Counts for one room over the inclusive UTC day range. */
   counts(scope: Ownership, roomId: string, fromDay: string, toDay: string): Promise<UiEventCounts>;
+  /** Stage 4c: deletes up to `limit` of one person's count rows. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close?(): Promise<void>;
 }
 
@@ -52,7 +55,9 @@ export class InMemoryUiEventCountStore implements UiEventCountStore {
   private rows: CountRow[] = [];
   async record(scope: Ownership, input: UiEventInput, at = new Date().toISOString()): Promise<void> { this.rows = bump(this.rows, scope, uiEventInputSchema.parse(input), uiEventDay(at)); }
   async counts(scope: Ownership, roomId: string, fromDay: string, toDay: string): Promise<UiEventCounts> { return sum(this.rows, scope, roomId, fromDay, toDay); }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { const { kept, dropped } = dropMatching(this.rows, row => row.owner === scope.owner && row.tenantId === scope.tenantId, limit); this.rows = kept; return dropped; }
 }
+
 
 export class JsonUiEventCountStore implements UiEventCountStore {
   private rows: CountRow[] = [];
@@ -66,6 +71,7 @@ export class JsonUiEventCountStore implements UiEventCountStore {
     await this.serial(async () => { await this.load(); await this.save(bump(this.rows, scope, parsed, uiEventDay(at))); });
   }
   async counts(scope: Ownership, roomId: string, fromDay: string, toDay: string): Promise<UiEventCounts> { await this.init(); return sum(this.rows, scope, roomId, fromDay, toDay); }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return this.serial(async () => { await this.load(); const { kept, dropped } = dropMatching(this.rows, row => row.owner === scope.owner && row.tenantId === scope.tenantId, limit); if (dropped) await this.save(kept); return dropped; }); }
   async close(): Promise<void> { await this.queue; }
   private async load(): Promise<void> {
     if (this.loaded) return;
@@ -102,5 +108,7 @@ export class PostgresUiEventCountStore implements UiEventCountStore {
     for (const row of result.rows) { const name = uiEventNameSchema.safeParse(row.name); if (name.success) counts[name.data] = Number(row.total); }
     return counts;
   }
+  /** Deleted by tenant_id and owner. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_ui_event_counts', scope, limit); }
   async close(): Promise<void> { await this.pool.end(); }
 }

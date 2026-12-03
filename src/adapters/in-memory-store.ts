@@ -5,6 +5,8 @@ import { afterCollectionCursor, afterVersionCursor, decodeCollectionCursor, deco
 import { isOwnedBy, type Ownership } from '../security/principal.js';
 import type { ContextManifest, Goal, Id, MemoryEntry, Plan, ProjectionIntent, RunReceipt, Room } from "../contracts.js";
 import { assertMemoryCommit, assertRoomCommit, assertTaskCommit } from './task-commit.js';
+import { domainHandover, domainPurgeBatch, handoverSize } from '../domain-purge.js';
+import type { PersonScope, RoomHandover } from '../person-purge.js';
 
 export interface AeeisStore {
   commitRoomCreation(room: Room, intents?: ProjectionIntent[]): Promise<void>;
@@ -35,6 +37,12 @@ export interface AeeisStore {
   getContextManifest(id: Id): Promise<ContextManifest | undefined>;
   listProjectionIntents(): Promise<ProjectionIntent[]>;
   markProjectionIntentDispatched(id: Id, dispatchedAt?: string): Promise<void>;
+  /**
+   * Stage 4c: deletes a batch of the removed person's domain rows (see domain-purge.ts for what stays), and moves a
+   * group handed to an administrator: the room, the person's goals in it, and their manifests and Goal memory.
+   */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
+  handOverRoom?(handover: RoomHandover, limit: number): Promise<number>;
   close(): Promise<void>;
 }
 export interface GoalPage { goals: Goal[]; nextCursor?: string }
@@ -212,5 +220,31 @@ export class InMemoryStore implements AeeisStore {
     this.projectionIntents.set(id, { ...intent, status: 'dispatched', dispatchedAt });
   }
 
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    const batch = domainPurgeBatch({
+      rooms: [...this.rooms.values()], goals: [...this.goals.values()], plans: [...this.plans.values()], receipts: [...this.receipts.values()].flat(),
+      memories: [...this.memories.values()], manifests: [...this.manifests.values()], projectionIntents: [...this.projectionIntents.values()],
+    }, scope, limit);
+    const ids = new Set(batch.ids);
+    switch (batch.kind) {
+      case 'receipts': for (const [planId, list] of [...this.receipts]) this.receipts.set(planId, list.filter(receipt => !ids.has(receipt.id))); break;
+      case 'plans': for (const id of ids) { this.plans.delete(id); this.receipts.delete(id); } break;
+      case 'memories': for (const id of ids) this.memories.delete(id); break;
+      case 'manifests': for (const id of ids) this.manifests.delete(id); break;
+      case 'goals': for (const id of ids) this.goals.delete(id); break;
+      case 'projectionIntents': for (const id of ids) this.projectionIntents.delete(id); break;
+      case 'rooms': for (const id of ids) this.rooms.delete(id); break;
+      case undefined: break;
+    }
+    return batch.ids.length;
+  }
+  async handOverRoom(handover: RoomHandover, _limit: number): Promise<number> {
+    const changes = domainHandover({ rooms: [...this.rooms.values()], goals: [...this.goals.values()], manifests: [...this.manifests.values()], memories: [...this.memories.values()] }, handover, new Date().toISOString());
+    for (const room of changes.rooms) this.rooms.set(room.id, room);
+    for (const goal of changes.goals) this.goals.set(goal.id, goal);
+    for (const manifest of changes.manifests) this.manifests.set(manifest.id, manifest);
+    for (const memory of changes.memories) this.memories.set(memory.id, memory);
+    return handoverSize(changes);
+  }
   async close(): Promise<void> {}
 }

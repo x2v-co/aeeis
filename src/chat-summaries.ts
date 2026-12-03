@@ -10,6 +10,7 @@ import type { Room } from './contracts.js';
 import { openField, sealField } from './content-encryption.js';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { deleteOwned, dropFromMap, type PersonScope, type RoomHandover } from './person-purge.js';
 
 /**
  * One row per chat for the 消息 list, written when the chat is written, so the
@@ -101,6 +102,10 @@ export interface ChatSummaryStore {
   markRead(marker: ReadMarker): Promise<void>;
   seeded(): Promise<boolean>;
   markSeeded(): Promise<void>;
+  /** Stage 4c: deletes up to `limit` of the removed person's summaries, then their read markers. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
+  /** Stage 4c: a group handed to an administrator keeps its summary under the new owner. */
+  handOverRoom?(handover: RoomHandover, limit: number): Promise<number>;
 }
 
 const mine = (summary: ChatSummary | undefined, scope: Ownership) => summary && summary.owner === scope.owner && summary.tenantId === scope.tenantId ? structuredClone(summary) : undefined;
@@ -127,6 +132,18 @@ export class InMemoryChatSummaryStore implements ChatSummaryStore {
   }
   async seeded(): Promise<boolean> { return this.done; }
   async markSeeded(): Promise<void> { this.done = true; await this.persist(); }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    let dropped = dropFromMap(this.summaries, item => item.owner === scope.owner && item.tenantId === scope.tenantId, limit);
+    if (!dropped) dropped = dropFromMap(this.markers, item => item.principalId === scope.owner && item.tenantId === scope.tenantId, limit);
+    if (dropped) await this.persist();
+    return dropped;
+  }
+  async handOverRoom(handover: RoomHandover, _limit: number): Promise<number> {
+    const current = this.summaries.get(handover.roomId);
+    if (!current || current.owner !== handover.from || current.tenantId !== handover.tenantId) return 0;
+    this.summaries.set(handover.roomId, { ...current, owner: handover.to }); await this.persist();
+    return 1;
+  }
   protected async persist(): Promise<void> {}
 }
 
@@ -148,6 +165,8 @@ export class FileChatSummaryStore extends InMemoryChatSummaryStore {
   override put(summary: ChatSummary): Promise<void> { return this.serial(() => super.put(summary)); }
   override markRead(marker: ReadMarker): Promise<void> { return this.serial(() => super.markRead(marker)); }
   override markSeeded(): Promise<void> { return this.serial(() => super.markSeeded()); }
+  override purgePerson(scope: PersonScope, limit: number): Promise<number> { return this.serial(() => super.purgePerson(scope, limit)); }
+  override handOverRoom(handover: RoomHandover, limit: number): Promise<number> { return this.serial(() => super.handOverRoom(handover, limit)); }
   protected override async persist(): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
     const temp = `${this.path}.${randomUUID()}.tmp`;
@@ -176,6 +195,13 @@ export class PostgresChatSummaryStore implements ChatSummaryStore {
       )`);
       await client.query('CREATE TABLE IF NOT EXISTS aeeis_chat_summary_seed (name text PRIMARY KEY)');
     });
+  }
+  /** Summaries by tenant_id and owner, then read markers by tenant_id and principal_id. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return await deleteOwned(this.pool, 'aeeis_chat_summaries', scope, limit) || deleteOwned(this.pool, 'aeeis_chat_reads', scope, limit, { owner: 'principal_id' });
+  }
+  async handOverRoom(handover: RoomHandover, _limit: number): Promise<number> {
+    return (await this.pool.query('UPDATE aeeis_chat_summaries SET owner=$4 WHERE tenant_id=$1 AND owner=$2 AND chat_id=$3', [handover.tenantId, handover.from, handover.roomId, handover.to])).rowCount ?? 0;
   }
   async close(): Promise<void> { await this.pool.end(); }
   async put(summary: ChatSummary): Promise<void> {
@@ -328,4 +354,8 @@ export class SummarizingConversationStore implements ConversationStore {
     return next;
   }
   pending(): AsyncIterable<Conversation> { return this.inner.pending(); }
+  purgePerson(scope: Ownership, limit: number): Promise<number> {
+    if (!this.inner.purgePerson) throw new Error('This conversation store cannot delete a person');
+    return this.inner.purgePerson(scope, limit);
+  }
 }

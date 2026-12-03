@@ -96,6 +96,7 @@ import { ApnsSender, FcmSender, JsonPushStore, PostgresPushStore, PushPump, WebP
 import { readFile } from 'node:fs/promises';
 import { FileResourceRegistry, type ResourceRegistry } from './runtime/resources.js';
 import { createPostgresPool, withSystemScope, withTenantScope } from './adapters/postgres-pool.js';
+import { JsonMemberRemovalStore, MemberRemovals, PostgresMemberRemovalStore, type MemberRemovalStore } from './member-removal.js';
 
 // Validate credentials before opening stores and acquiring writer locks.
 loadFileEnvironment();
@@ -687,6 +688,34 @@ try {
   const defaultAllowedTools = await resolveToolDefaults(process.env.AEEIS_DEFAULT_ALLOWED_TOOLS, localToolkit?.config.defaultAllowedTools ?? [], remoteToolkit, localToolkit?.toolRefs());
   const sandboxGateway = localToolkit;
   const previewProxy = localToolkit?.previewProxy();
+  // Stage 4c: removing a member. The job rows say how far each deletion got, so a restart carries on.
+  const memberRemovalStore: MemberRemovalStore = process.env.DATABASE_URL
+    ? new PostgresMemberRemovalStore(process.env.DATABASE_URL)
+    : new JsonMemberRemovalStore(`${process.env.AEEIS_DATA_DIR ?? 'data/runs'}/member-removals.json`);
+  await memberRemovalStore.init?.();
+  const backupDays = process.env.AEEIS_BACKUP_KEEP_DAYS ? Number(process.env.AEEIS_BACKUP_KEEP_DAYS) : undefined;
+  const memberRemovals = new MemberRemovals({
+    members: tenantMembers,
+    store: memberRemovalStore,
+    ...(backupDays && Number.isFinite(backupDays) ? { backupDays } : {}),
+    rooms: {
+      owned: scope => domainStore.getRooms(scope),
+      members: (roomId, tenantId) => roomMemberships.list(roomId, tenantId),
+      setStatus: async (roomId, status, scope) => { await domain.updateRoom(roomId, { status }, undefined, scope.owner, scope.tenantId); },
+    },
+    targets: {
+      domain: domainStore, sessionEvents: sessionEventRepository, channelNoise, chatSummaries: chatSummaryStore, taskBoard: taskBoardControls,
+      roomMemberships: roomMemberships as JsonRoomMembershipRepository | PostgresRoomMembershipRepository, runs: repository, conversations: conversationStore,
+      conversationThreads, botDialogues, ownedBots, openBotUsage, routines: routineStore, reminders: reminderStore, deviceSessions, push: pushStore,
+      uiEvents, actionPolicies, workGrants, taskDispatches: taskDispatchRepository, collaboration: collaborationRepository, collaborationTriggers: collaborationTriggerStore,
+      projection, rsiClaims: rsiProposalClaims, ...(globalBudgetLedger ? { globalBudget: globalBudgetLedger } : {}), personUsage: personUsageStore,
+      personalMemories: personalMemoryStore,
+      // One row for the whole installation: the person's claims leave through the state's compare-and-swap save.
+      brain: { forget: async scope => { const removed = brain.forgetPerson(scope); await brainStore.save(brain); return removed; } },
+      ...(brainSemanticIndex ? { brainEmbeddings: brainSemanticIndex } : {}),
+      runFiles: async runIds => { await localToolkit?.forgetRuns(runIds); },
+    },
+  });
   // Every store has migrated: turn on row-level security and check the app role before serving.
   const { secured } = await databaseSecurity.finalize();
   if (secured.length) console.log(JSON.stringify({ protocol: 'aeeis-row-level-security/1', tables: secured.length }));
@@ -710,6 +739,7 @@ try {
     tenantMembers,
     personQuota,
     memories: personalMemories,
+    memberRemovals,
     ...(localToolkit ? { releaseMachines: (scope: { owner: string; tenantId: string }) => localToolkit!.releasePrincipal(scope.owner, scope.tenantId) } : {}),
     ...(mailer ? { mailer } : {}),
     privacy: { contact: process.env.AEEIS_PRIVACY_CONTACT?.trim() || undefined, backupDays: process.env.AEEIS_BACKUP_KEEP_DAYS ? Number(process.env.AEEIS_BACKUP_KEEP_DAYS) : undefined, encrypted: Boolean(databaseSecurity.cipher) },
@@ -1040,6 +1070,14 @@ try {
   const routineIntervalMs = Number(process.env.AEEIS_ROUTINE_INTERVAL_MS ?? 15_000);
   if (!Number.isFinite(routineIntervalMs) || (routineIntervalMs !== 0 && routineIntervalMs < 1000)) throw new Error('AEEIS_ROUTINE_INTERVAL_MS must be 0 or at least 1000 milliseconds');
   let routineWork: Promise<unknown> | undefined;
+  // Stage 4c: deletes the data of people whose grace period ended (or who were deleted at once), a batch at a time.
+  const memberRemovalIntervalMs = Number(process.env.AEEIS_MEMBER_REMOVAL_INTERVAL_MS ?? 60_000);
+  if (!Number.isFinite(memberRemovalIntervalMs) || (memberRemovalIntervalMs !== 0 && memberRemovalIntervalMs < 1000)) throw new Error('AEEIS_MEMBER_REMOVAL_INTERVAL_MS must be 0 or at least 1000 milliseconds');
+  const memberRemovalTimer = memberRemovalIntervalMs > 0 ? setInterval(() => {
+    if (closing) return;
+    trackBackground(memberRemovals.pump().catch(error => console.error('AEEIS member removal pump failed', error instanceof Error ? error.message : error)));
+  }, memberRemovalIntervalMs) : undefined;
+  memberRemovalTimer?.unref();
   const routinePumpTimer = routineIntervalMs > 0 && app.aeeisRoutines ? setInterval(() => {
     if (closing || routineWork) return;
     const work = app.aeeisRoutines!.pump().catch(error => console.error('AEEIS routine pump failed', error instanceof Error ? error.message : error)).finally(() => { routineWork = undefined; });
@@ -1136,11 +1174,11 @@ try {
     // persist before the process exits (compose stop_grace_period covers it).
     const drainMs = Number(process.env.AEEIS_SHUTDOWN_DRAIN_MS ?? 240_000);
     if (engine && !(await engine.drain(Number.isFinite(drainMs) && drainMs > 0 ? drainMs : 240_000))) console.error('AEEIS: shutdown drain timed out; in-flight runs will be recovered on boot');
-    clearInterval(sandboxReaper); clearInterval(projectionPump); clearInterval(digestTimer); clearInterval(boardTimer); clearInterval(noticeTimer); clearInterval(pushTimer); clearInterval(collaborationTriggerPumpTimer); if (rsiProposalPumpTimer) clearInterval(rsiProposalPumpTimer); if (rsiAutomationTimer) clearInterval(rsiAutomationTimer); if (taskSchedulerPump) clearInterval(taskSchedulerPump); if (reminderPumpTimer) clearInterval(reminderPumpTimer); if (routinePumpTimer) clearInterval(routinePumpTimer); if (botPumpTimer) clearInterval(botPumpTimer); if (knowledgeReindexPump) clearInterval(knowledgeReindexPump);
+    clearInterval(sandboxReaper); clearInterval(memberRemovalTimer); clearInterval(projectionPump); clearInterval(digestTimer); clearInterval(boardTimer); clearInterval(noticeTimer); clearInterval(pushTimer); clearInterval(collaborationTriggerPumpTimer); if (rsiProposalPumpTimer) clearInterval(rsiProposalPumpTimer); if (rsiAutomationTimer) clearInterval(rsiAutomationTimer); if (taskSchedulerPump) clearInterval(taskSchedulerPump); if (reminderPumpTimer) clearInterval(reminderPumpTimer); if (routinePumpTimer) clearInterval(routinePumpTimer); if (botPumpTimer) clearInterval(botPumpTimer); if (knowledgeReindexPump) clearInterval(knowledgeReindexPump);
     // Detach change notifications before draining pumps. A callback already
     // in flight is covered by the pump drains; no callback can start another
     // scan after this point.
-    await unsubscribeRunChanges?.(); await localToolkit?.close(); await app.close(); await app.aeeisBots?.drain(); await Promise.allSettled([...backgroundWork]); await reminderPump.drain(); await rsiProposalPump.drain(); await rsiAutomation?.drain(); await collaborationTriggerPump.drain(); await dispatcher?.close(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await personalMemoryStore.close?.(); await memberIndex.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close();
+    await unsubscribeRunChanges?.(); await localToolkit?.close(); await app.close(); await app.aeeisBots?.drain(); await Promise.allSettled([...backgroundWork]); await reminderPump.drain(); await rsiProposalPump.drain(); await rsiAutomation?.drain(); await collaborationTriggerPump.drain(); await dispatcher?.close(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await personalMemoryStore.close?.(); await memberRemovalStore.close?.(); await memberIndex.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close();
   };
   process.once('SIGINT', () => void close()); process.once('SIGTERM', () => void close());
 } catch (error) { await localToolkit?.close(); await dispatcher?.close(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await personalMemoryStore.close?.(); await memberIndex.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close(); throw error; }

@@ -7,6 +7,7 @@ import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { createPostgresPool } from './postgres-pool.js';
+import { deleteOwned, dropMatching, type PersonScope, type RoomHandover } from '../person-purge.js';
 import { withPostgresMigrationLock } from './postgres-migration.js';
 
 export const taskBoardMigration = `-- PR3: relation and rebuildable control projection; audit stays in SessionEvent.
@@ -64,6 +65,13 @@ export interface TaskBoardStore {
   inRoom(roomId: string, tenantId: string, options?: RoomTaskQuery): Promise<RoomTask[]>;
   /** Bounded cyclic recovery inventory, including inactive rooms. */
   page(after?: string, limit?: number): Promise<{ items: RoomTask[]; next?: string }>;
+  /**
+   * Stage 4c: deletes up to `limit` of the removed person's cards (relations in their scope, in any room), then the
+   * board controls of the rooms they still own (owner = the room owner there).
+   */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
+  /** Stage 4c: a group handed to an administrator keeps its board controls under the new owner. */
+  handOverRoom?(handover: RoomHandover, limit: number): Promise<number>;
   close(): Promise<void>;
 }
 const key = (row: RoomTask) => JSON.stringify([row.tenantId, row.owner, row.roomId, row.conversationId, row.taskId]);
@@ -82,6 +90,14 @@ export class InMemoryTaskBoardStore implements TaskBoardStore {
     const rows = this.rows.filter(row => !after || key(row) > after).sort((a,b) => key(a) < key(b) ? -1 : 1);
     const items = structuredClone(rows.slice(0, limit)); return { items, ...(rows.length > limit ? { next: key(items.at(-1)!) } : {}) };
   }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    const { kept, dropped } = dropMatching(this.rows, row => row.owner === scope.owner && row.tenantId === scope.tenantId, limit);
+    if (dropped) await this.replaceRows(kept);
+    return dropped;
+  }
+  /** Board controls live only in PostgreSQL; relations are always the card owner's. */
+  async handOverRoom(_handover: RoomHandover, _limit: number): Promise<number> { return 0; }
+  protected async replaceRows(rows: RoomTask[]): Promise<void> { this.rows = rows; }
   async close(): Promise<void> {}
 }
 /** SessionEvent is the durable operation journal. A crash between that atomic
@@ -107,6 +123,19 @@ export class FileTaskBoardStore extends InMemoryTaskBoardStore {
         try { await file.writeFile(JSON.stringify(rows)); await file.sync(); } finally { await file.close(); }
         await rename(temp, this.path);
         const directory = await open(dirname(this.path), 'r'); try { await directory.sync(); } finally { await directory.close(); }
+        this.rows = rows;
+      } finally { await unlink(temp).catch(() => undefined); }
+    });
+    this.queue = work.catch(() => undefined); return work;
+  }
+  protected override replaceRows(rows: RoomTask[]): Promise<void> {
+    const work = this.queue.then(async () => {
+      if (!this.lock) throw new Error('Task board store is closed');
+      const temp = `${this.path}.${randomUUID()}.tmp`;
+      try {
+        const file = await open(temp, 'wx', 0o600);
+        try { await file.writeFile(JSON.stringify(rows)); await file.sync(); } finally { await file.close(); }
+        await rename(temp, this.path);
         this.rows = rows;
       } finally { await unlink(temp).catch(() => undefined); }
     });
@@ -146,6 +175,13 @@ export class PostgresTaskBoardStore implements TaskBoardStore {
     const parts = after ? z.array(z.string()).length(5).parse(JSON.parse(after)) : ['', '', '', '', ''];
     const result = await this.pool.query(`SELECT * FROM aeeis_room_tasks WHERE (tenant_id,owner,room_id,conversation_id,task_id)>($1,$2,$3,$4,$5) ORDER BY tenant_id,owner,room_id,conversation_id,task_id LIMIT $6`, [...parts,limit + 1]);
     const items = result.rows.slice(0,limit).map(decode); return { items, ...(result.rows.length > limit ? { next: key(items.at(-1)!) } : {}) };
+  }
+  /** Relations by tenant_id and owner (the card owner), then controls by tenant_id and owner (the room owner). */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return await deleteOwned(this.pool, 'aeeis_room_tasks', scope, limit) || deleteOwned(this.pool, 'aeeis_task_board_controls', scope, limit);
+  }
+  async handOverRoom(handover: RoomHandover, _limit: number): Promise<number> {
+    return (await this.pool.query('UPDATE aeeis_task_board_controls SET owner=$4 WHERE tenant_id=$1 AND owner=$2 AND room_id=$3', [handover.tenantId, handover.from, handover.roomId, handover.to])).rowCount ?? 0;
   }
   async close(): Promise<void> { await this.pool.end(); }
 }

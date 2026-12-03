@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import { z } from 'zod';
 import type pg from 'pg';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { batchLimit, deleteOwned, type PersonScope, type RoomHandover } from './person-purge.js';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { postgresAdvisoryXactLock } from './adapters/postgres-lock.js';
 import type { Ownership } from './security/principal.js';
@@ -44,6 +45,10 @@ export interface ChannelNoiseStore {
   put(scope: ChannelScope, input: unknown): Promise<ChannelNoiseSettings>;
   /** Serializes the gate, the digest pump and setting changes for a channel, including across server processes. */
   withRoom<T>(scope: ChannelScope, work: (settings: ChannelNoiseSettings) => Promise<T>): Promise<T>;
+  /** Stage 4c: deletes up to `limit` of the removed person's rooms' settings. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
+  /** Stage 4c: a group handed to an administrator keeps its settings under the new owner. */
+  handOverRoom?(handover: RoomHandover, limit: number): Promise<number>;
   close?(): Promise<void>;
 }
 const keyOf = (scope: ChannelScope) => JSON.stringify([scope.tenantId, scope.owner, scope.roomId]);
@@ -58,6 +63,19 @@ export class InMemoryChannelNoiseStore implements ChannelNoiseStore {
   withRoom<T>(_scope: ChannelScope, work: (settings: ChannelNoiseSettings) => Promise<T>): Promise<T> {
     const next = this.queue.then(async () => work(await this.get(_scope)));
     this.queue = next.catch(() => undefined); return next;
+  }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    const doomed = Object.keys(this.rows).filter(key => { const [tenantId, owner] = JSON.parse(key) as [string, string, string]; return tenantId === scope.tenantId && owner === scope.owner; }).slice(0, batchLimit(limit));
+    if (doomed.length) await this.persist(Object.fromEntries(Object.entries(this.rows).filter(([key]) => !doomed.includes(key))));
+    return doomed.length;
+  }
+  async handOverRoom(handover: RoomHandover, _limit: number): Promise<number> {
+    const from = keyOf({ tenantId: handover.tenantId, owner: handover.from, roomId: handover.roomId });
+    const settings = this.rows[from];
+    if (!settings) return 0;
+    const { [from]: _moved, ...rest } = this.rows;
+    await this.persist({ ...rest, [keyOf({ tenantId: handover.tenantId, owner: handover.to, roomId: handover.roomId })]: settings });
+    return 1;
   }
   protected async persist(rows: Record<string, ChannelNoiseSettings>): Promise<void> { this.rows = rows; }
   async close(): Promise<void> { await this.queue; }
@@ -119,6 +137,13 @@ export class PostgresChannelNoiseStore implements ChannelNoiseStore {
       await postgresAdvisoryXactLock(client, 'aeeis:channel-noise', keyOf(scope));
       const result = await work(client); await client.query('COMMIT'); return result;
     } catch (error) { await client.query('ROLLBACK').catch(() => undefined); throw error; } finally { client.release(); }
+  }
+  /** Deleted by tenant_id and owner (the room owner). */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> { return deleteOwned(this.pool, 'aeeis_channel_noise_settings', scope, limit); }
+  async handOverRoom(handover: RoomHandover, _limit: number): Promise<number> {
+    const result = await this.pool.query(`UPDATE aeeis_channel_noise_settings SET owner=$4 WHERE tenant_id=$1 AND owner=$2 AND room_id=$3
+      AND NOT EXISTS (SELECT 1 FROM aeeis_channel_noise_settings taken WHERE taken.tenant_id=$1 AND taken.owner=$4 AND taken.room_id=$3)`, [handover.tenantId, handover.from, handover.roomId, handover.to]);
+    return result.rowCount ?? 0;
   }
   async close(): Promise<void> { await this.pool.end(); }
 }

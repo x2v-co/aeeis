@@ -1059,7 +1059,10 @@ void loadActionPolicy();
 /** Settings → 成员: the people of this tenant (stage 3a), their status, administrators and invites (stage 4a). An
  * administrator invites an address and passes the sign-in line on themselves; AEEIS sends no mail. Display names are
  * the same for everyone in the tenant. People on the configured list are managed by configuration, not here. */
-interface MemberView { principalId: string; name: string; displayName?: string; googleName?: string; email?: string; source: 'listed' | 'domain' | 'invite' | 'self'; status?: 'invited' | 'active' | 'suspended' | 'removed'; admin?: boolean; configured?: boolean; lastSignInAt?: string; isSelf: boolean; dailyTokenLimit?: number }
+interface MemberView { principalId: string; name: string; displayName?: string; googleName?: string; email?: string; source: 'listed' | 'domain' | 'invite' | 'self'; status?: 'invited' | 'active' | 'suspended' | 'removing' | 'removed'; admin?: boolean; configured?: boolean; lastSignInAt?: string; isSelf: boolean; dailyTokenLimit?: number; removalRequestedAt?: string }
+/** Stage 4c: one person's removal, as administrators see it. */
+interface RemovalView { status: 'waiting' | 'running' | 'done'; requestedAt: string; purgeAfter: string; groups: number; step?: string }
+interface RemovalPreview { member: MemberView; groups: Array<{ id: string; title: string; members: number }>; holder: { principalId: string; name: string }; graceDays: number; backupDays?: number }
 /** Stage 4b: what one person used today and this month (UTC), and the limit that applies to them. No content. */
 interface MemberUsage { today: { tokens: number; runs: number }; month: { tokens: number; runs: number }; dailyTokenLimit: number }
 interface InviteView { inviteId: string; email: string; displayName?: string; invitedAt: string; expiresAt: string; state: 'pending' | 'expired'; configured: boolean }
@@ -1067,7 +1070,19 @@ interface InviteView { inviteId: string; email: string; displayName?: string; in
 type InviteMailResult = { sent: true } | { sent: false; error: string };
 interface PersonView extends MemberView { sharedGroups: Array<{ id: string; title: string }> }
 const MEMBER_SOURCE: Record<MemberView['source'], string> = { listed: '登录名单', domain: '域名登录', invite: '邀请加入', self: '你自己' };
-const MEMBER_STATUS: Record<NonNullable<MemberView['status']>, string> = { invited: '邀请中', active: '已加入', suspended: '已停用', removed: '移出中' };
+const MEMBER_STATUS: Record<NonNullable<MemberView['status']>, string> = { invited: '邀请中', active: '已加入', suspended: '已停用', removing: '移出中', removed: '已移出' };
+/** Stage 4c: how what stays of a removed person is named. */
+const REMOVED_MEMBER = '已移出的成员', REMOVED_MEMBER_BOT = '已移出成员的 Bot';
+let removedPeopleIds = new Set<string>();
+let removedBotIds = new Set<string>();
+function rememberRemoved(people: Array<{ principalId: string; botIds: string[] }> | undefined): void {
+  removedPeopleIds = new Set((people ?? []).map(person => person.principalId));
+  removedBotIds = new Set((people ?? []).flatMap(person => person.botIds));
+}
+/** Whether the viewer may remove people, each 移出中 person's removal, and the open 「移出」 confirmation. */
+let membersRemovable = false;
+let memberRemovals: Record<string, RemovalView> = {};
+let removalPanel: { principalId: string; preview?: RemovalPreview; stage: 'confirm' | 'delete'; error?: string } | undefined;
 let memberViews: MemberView[] = [];
 let inviteViews: InviteView[] = [];
 let membersNameable = false;
@@ -1098,8 +1113,11 @@ async function loadMembers(): Promise<void> {
   const list = $('member-list');
   if (!list) return;
   try {
-    const result = await api<{ canName: boolean; canInvite?: boolean; inviteMail?: boolean; signIn?: 'google' | 'token'; address?: string; members: MemberView[]; invites?: InviteView[]; canManage?: boolean; usage?: Record<string, MemberUsage>; defaultDailyTokenLimit?: number }>('/members');
+    const result = await api<{ canName: boolean; canInvite?: boolean; inviteMail?: boolean; signIn?: 'google' | 'token'; address?: string; members: MemberView[]; invites?: InviteView[]; canManage?: boolean; usage?: Record<string, MemberUsage>; defaultDailyTokenLimit?: number; canRemove?: boolean; removals?: Record<string, RemovalView>; removedPeople?: Array<{ principalId: string; botIds: string[] }> }>('/members');
     membersManageable = result.canManage === true;
+    membersRemovable = result.canRemove === true;
+    memberRemovals = result.removals ?? {};
+    rememberRemoved(result.removedPeople);
     memberUsage = result.usage ?? {};
     membersDefaultLimit = result.defaultDailyTokenLimit ?? 300_000_000;
     memberViews = result.members ?? [];
@@ -1223,7 +1241,15 @@ function renderMembers(): void {
         status.addEventListener('click', () => { void setMemberStatus(member, suspended ? 'active' : 'suspended'); });
         actions.append(status);
       }
+      if (membersRemovable && !member.configured && !member.isSelf && (member.status === 'active' || member.status === 'suspended' || member.status === undefined) && removalPanel?.principalId !== member.principalId) {
+        const remove = element('button', '移出', 'quiet-button danger-text') as HTMLButtonElement;
+        remove.type = 'button';
+        remove.addEventListener('click', () => { void openRemoval(member); });
+        actions.append(remove);
+      }
       if (actions.childElementCount) row.append(actions);
+      if (member.status === 'removing') row.append(removingNote(member));
+      if (removalPanel?.principalId === member.principalId) row.append(removalConfirmation(member));
       if (membersManageable) {
         const limit = element('form', '', 'member-limit');
         const field = document.createElement('input');
@@ -1257,6 +1283,102 @@ async function setMemberAdmin(member: MemberView, admin: boolean): Promise<void>
     memberViews = memberViews.map(item => item.principalId === next.principalId ? next : item);
     renderMembers();
     if (note) note.textContent = admin ? `${member.name} 现在是管理员了。` : `${member.name} 不再是管理员。`;
+  } catch (error) { if (note) note.textContent = errorMessage(error); }
+}
+/** Stage 4c, 移出中: when deleting starts, and the two ways out (撤回, 立即删除). */
+function removingNote(member: MemberView): HTMLElement {
+  const box = element('div', '', 'member-removal');
+  const removal = memberRemovals[member.principalId];
+  if (removal?.status === 'running') { box.append(element('small', '正在删除这个人的数据，删完后从列表里消失。')); return box; }
+  const when = removal ? new Date(removal.purgeAfter).toLocaleString() : '';
+  box.append(element('small', removal ? `已移出，进不来。${when} 开始删除这个人的数据；在那之前可以撤回。${removal.groups ? `这个人的 ${removal.groups} 个群已归档，删除开始时交给做移出的管理员保管。` : ''}` : '已移出，进不来。'));
+  if (membersRemovable && removalPanel?.principalId !== member.principalId) {
+    const actions = element('div', '', 'member-actions');
+    const undo = element('button', '撤回移出', 'quiet-button') as HTMLButtonElement;
+    undo.type = 'button';
+    undo.addEventListener('click', () => { void undoRemoval(member); });
+    const now = element('button', '立即删除…', 'quiet-button danger-text') as HTMLButtonElement;
+    now.type = 'button';
+    now.addEventListener('click', () => { removalPanel = { principalId: member.principalId, stage: 'delete' }; renderMembers(); });
+    actions.append(undo, now);
+    box.append(actions);
+  }
+  return box;
+}
+async function openRemoval(member: MemberView): Promise<void> {
+  removalPanel = { principalId: member.principalId, stage: 'confirm' };
+  renderMembers();
+  try { removalPanel = { ...removalPanel, preview: await api<RemovalPreview>(`/members/${encodeURIComponent(member.principalId)}/removal`) }; }
+  catch (error) { removalPanel = { principalId: member.principalId, stage: 'confirm', error: errorMessage(error) }; }
+  if (removalPanel?.principalId === member.principalId) renderMembers();
+}
+/**
+ * The confirmation is on the page, not a dialog: it lists the groups that will be archived and who will hold them,
+ * and 「立即删除」 asks a second time, saying the data cannot be recovered except from backups.
+ */
+function removalConfirmation(member: MemberView): HTMLElement {
+  const panel = element('div', '', 'member-removal member-removal-confirm');
+  const state = removalPanel!;
+  const cancel = element('button', '取消', 'quiet-button') as HTMLButtonElement;
+  cancel.type = 'button';
+  cancel.addEventListener('click', () => { removalPanel = undefined; renderMembers(); });
+  if (state.error) { panel.append(element('small', state.error), cancel); return panel; }
+  if (state.stage === 'delete') {
+    panel.append(element('strong', `立即删除 ${member.name} 的数据？`));
+    panel.append(element('small', '不等 30 天，马上开始删除这个人的对话、Bot、例程、只有自己的群、Run 记录、上传和产出、记忆和用量记录。删了就找不回（备份除外）。'));
+    const input = document.createElement('input');
+    input.placeholder = '输入「删除」确认';
+    input.setAttribute('aria-label', '输入删除确认');
+    const go = element('button', '立即删除', 'danger') as HTMLButtonElement;
+    go.type = 'button';
+    go.disabled = true;
+    input.addEventListener('input', () => { go.disabled = input.value.trim() !== '删除'; });
+    go.addEventListener('click', () => { void removeMember(member, true); });
+    const actions = element('div', '', 'member-actions');
+    actions.append(input, go, cancel);
+    panel.append(actions);
+    return panel;
+  }
+  const preview = state.preview;
+  if (!preview) { panel.append(element('small', '正在看这个人拥有哪些群…'), cancel); return panel; }
+  panel.append(element('strong', `移出 ${member.name}？`));
+  panel.append(element('small', `这个人马上进不来：正在跑和等批准的 Run 会取消，Bot 电脑会释放。${preview.graceDays} 天后删除这个人范围里的数据；在那之前可以撤回，撤回后是已停用。`));
+  if (preview.groups.length) {
+    panel.append(element('small', `这个人拥有的 ${preview.groups.length} 个群会归档（只读），删除开始时交给 ${preview.holder.name} 保管，群里其他人照旧能读历史：`));
+    const list = element('ul', '', 'member-removal-groups');
+    for (const group of preview.groups) list.append(element('li', `${group.title}（${group.members} 人）`));
+    panel.append(list);
+  } else panel.append(element('small', '这个人没有和别人一起的群。'));
+  panel.append(element('small', `这个人在别人群里说过的话会留着，显示「${REMOVED_MEMBER}」。${preview.backupDays ? `备份里还会留 ${preview.backupDays} 天。` : ''}`));
+  const actions = element('div', '', 'member-actions');
+  const go = element('button', `移出（${preview.graceDays} 天后删除）`, 'danger') as HTMLButtonElement;
+  go.type = 'button';
+  go.addEventListener('click', () => { void removeMember(member, false); });
+  const now = element('button', '立即删除…', 'quiet-button danger-text') as HTMLButtonElement;
+  now.type = 'button';
+  now.addEventListener('click', () => { removalPanel = { ...state, stage: 'delete' }; renderMembers(); });
+  actions.append(go, now, cancel);
+  panel.append(actions);
+  return panel;
+}
+async function removeMember(member: MemberView, immediately: boolean): Promise<void> {
+  const note = $('member-note');
+  try {
+    await api(`/members/${encodeURIComponent(member.principalId)}/removal`, immediately ? { immediately: true, confirm: '删除' } : {}, 'POST');
+    removalPanel = undefined;
+    await loadMembers();
+    if (note) note.textContent = immediately ? `已移出 ${member.name}，正在删除这个人的数据。` : `已移出 ${member.name}。30 天后删除这个人的数据，在那之前可以撤回。`;
+  } catch (error) {
+    if (removalPanel?.principalId === member.principalId) { removalPanel = { ...removalPanel, error: errorMessage(error) }; renderMembers(); }
+    else if (note) note.textContent = errorMessage(error);
+  }
+}
+async function undoRemoval(member: MemberView): Promise<void> {
+  const note = $('member-note');
+  try {
+    await api(`/members/${encodeURIComponent(member.principalId)}/removal`, undefined, 'DELETE');
+    await loadMembers();
+    if (note) note.textContent = `已撤回移出 ${member.name}。现在是已停用：数据都在，可以恢复。`;
   } catch (error) { if (note) note.textContent = errorMessage(error); }
 }
 async function setMemberStatus(member: MemberView, status: 'active' | 'suspended'): Promise<void> {
@@ -2650,7 +2772,8 @@ function aeeisThread(): { id: string; revision: number } | undefined {
 function participantLabel(principalId: string): string {
   // A Bot no longer on the roster (retired, or no longer opened to you) keeps the name its chat was given.
   const chatTitle = conversation && lifeAgent(conversation) === principalId && principalId.startsWith('bot_') ? conversation.title : undefined;
-  return botById(principalId)?.name ?? chatTitle ?? groupMembers.find(member => member.principalId === principalId)?.displayName ?? agentSummaries.find(agent => agent.agentId === principalId)?.card.name ?? principalId;
+  return botById(principalId)?.name ?? chatTitle ?? groupMembers.find(member => member.principalId === principalId)?.displayName ?? agentSummaries.find(agent => agent.agentId === principalId)?.card.name
+    ?? (removedBotIds.has(principalId) ? REMOVED_MEMBER_BOT : removedPeopleIds.has(principalId) ? REMOVED_MEMBER : principalId);
 }
 function eventWriter(event: SessionEventSummary): { id: string; type: 'principal' | 'agent' | 'system' } {
   return event.recordedBy ?? { id: event.actorId, type: event.actorType };
@@ -2677,7 +2800,7 @@ function eventAuthor(event: SessionEventSummary): string {
   // Only the reader's own lines are 你. The room owner is not a listed member, so for an editor their lines are named.
   if (sessionPrincipal && event.actorId === sessionPrincipal) return '你';
   if (groupMembers.some(member => member.principalId === event.actorId)) return participantLabel(event.actorId);
-  if (sessionPrincipal) return memberViews.find(member => member.principalId === event.actorId)?.name ?? event.actorId;
+  if (sessionPrincipal) return memberViews.find(member => member.principalId === event.actorId)?.name ?? (removedPeopleIds.has(event.actorId) ? REMOVED_MEMBER : event.actorId);
   return '你';
 }
 /** Names of the people in this tenant, read once, for group lines written by someone who is not a listed member. */
@@ -2685,7 +2808,7 @@ let peopleNamesRead = false;
 async function readPeopleNames(roomId: string): Promise<void> {
   if (peopleNamesRead || memberViews.length) return;
   peopleNamesRead = true;
-  try { memberViews = (await api<{ members: MemberView[] }>('/members')).members ?? []; }
+  try { const result = await api<{ members: MemberView[]; removedPeople?: Array<{ principalId: string; botIds: string[] }> }>('/members'); memberViews = result.members ?? []; rememberRemoved(result.removedPeople); }
   catch { peopleNamesRead = false; return; }
   if (openGroupId === roomId && channelLoadedRoomId === roomId && memberViews.length) renderGroupTranscript();
 }
