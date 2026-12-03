@@ -121,8 +121,12 @@ export class ThreadService {
   }
   /** Called before boot dispatch. Re-read under the same-key lock so another
    * API's completed reservation cannot be initialized a second time. */
-  async recover(): Promise<void> {
+  async recover(now = Date.now()): Promise<void> {
     for await (const pending of this.repository.pendingThreadFollowups()) {
+      // The caller was told when preparation failed and may retry with the same key; recovery retries it only for a
+      // day. After that, creating the Run at boot would start a task (a routine's daily run, say) days late, and
+      // retrying it at every boot only repeats the same failure in the log. The reservation stays as it is.
+      if (abandonedPreparation(pending, now)) continue;
       const thread = await this.repository.getThread(pending.threadId);
       const scope = { owner: thread.owner, tenantId: thread.tenantId };
       try {
@@ -133,8 +137,21 @@ export class ThreadService {
       } catch (error) {
         // Validation/ACL/provider failures remain reserved and undispatchable;
         // recovery of other committed Runs must still proceed.
-        console.error('Thread follow-up recovery failed', pending.runId, error instanceof Error ? error.name : 'Error');
+        console.error('Thread follow-up recovery failed', pending.runId, error instanceof Error ? `${error.name}: ${firstLine(error.message)}` : 'Error');
       }
     }
   }
 }
+
+/** How long recovery keeps retrying a follow-up whose preparation failed before any Run was prepared. */
+export const FAILED_FOLLOWUP_RECOVERY_MS = 24 * 60 * 60 * 1000;
+/** A reservation with no prepared Run whose last preparation attempt failed, made longer ago than the recovery window. */
+export function abandonedPreparation(record: ThreadFollowup, now = Date.now()): boolean {
+  if (record.state !== 'reserved' || record.contextSnapshot.run) return false;
+  const stages = Object.values(record.contextSnapshot.preparation ?? {});
+  if (!stages.some(stage => stage.state === 'failed') || stages.some(stage => stage.state === 'started')) return false;
+  const created = Date.parse(record.createdAt);
+  return Number.isFinite(created) && now - created > FAILED_FOLLOWUP_RECOVERY_MS;
+}
+/** The first line of an error message, short: enough to tell outages apart without logging content. */
+function firstLine(message: string): string { return message.split('\n', 1)[0]!.slice(0, 200); }

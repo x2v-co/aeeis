@@ -210,12 +210,17 @@ describe('gateway persistence and receipts (mocked sandbox)', () => {
     expect((await gateway.invoke(request())).status).toBe('unknown');
     expect(await readSnapshot(join(root, 'work', runId), 100)).toEqual([file('before')]);
   });
-  it('invalidates the catalog when sandbox image or policy changes', async () => {
+  it('invalidates the catalog when the sandbox policy changes, without asking the host for its image', async () => {
+    // Each Run's machine pins its own image (its record refuses a changed one); listing stays off the host.
     const identity = vi.spyOn(DockerSandbox.prototype, 'imageId').mockResolvedValue(image);
     const first = await gateway.listTools();
     expect(first[0]?.version).toBe('3');
     identity.mockResolvedValue(`sha256:${'b'.repeat(64)}`);
-    expect(await gateway.listTools()).not.toEqual(first);
+    expect(await gateway.listTools()).toEqual(first);
+    expect(identity).not.toHaveBeenCalled();
+    await writeFile(filename, JSON.stringify({ ...JSON.parse(await readFile(filename, 'utf8')), sandbox: { image: 'aeeis-sandbox:next' } }));
+    const changed = await LocalToolGateway.load(filename);
+    try { expect(await changed.listTools()).not.toEqual(first); } finally { await changed.close(); }
   });
   it('rejects stale versions, invalid grants and legacy host execution configuration', async () => {
     const execute = vi.spyOn(DockerSandbox.prototype, 'execute');

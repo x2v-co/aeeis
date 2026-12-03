@@ -1546,7 +1546,7 @@ export class AgentEngine {
     if (skillPolicy && (!skillSelection || skillSelection.methodId !== skillPolicy.methodId || skillSelection.version !== skillPolicy.version)) throw new Error('Active Skill policy does not match the governed Skill resolution');
     if (request.allowedTools.length && !this.tools) throw new Error('allowedTools were requested but no toolkit gateway is configured');
     if (request.allowedAgents.length && !this.agents) throw new Error('allowedAgents were requested but no Agent gateway is configured');
-    const toolApproval = request.allowedTools.length ? await prepare('tools', () => this.approveTools(request.allowedTools)) : await this.approveTools(request.allowedTools);
+    const toolApproval = request.allowedTools.length ? await prepare('tools', () => this.approveTools(request.allowedTools, { tenantId, owner })) : await this.approveTools(request.allowedTools, { tenantId, owner });
     const approvedAgents = request.allowedAgents.length ? await prepare('agents', () => this.agents!.describeApproved(request.allowedAgents, request.privacy)) : [];
     const resourceResolution = this.resourceRegistry ? await prepare('resources', () => this.resourceRegistry!.resolve({ ...(request.resources ? { resources: request.resources } : {}), ...(request.builtinSkill ? { builtinSkill: request.builtinSkill } : {}) })) : undefined;
     const resourceSnapshot = freezeResourceSnapshot(request, skillSelection, toolApproval.selected, toolApproval.digest, timestamp, resourceResolution);
@@ -4423,7 +4423,7 @@ export class AgentEngine {
     } while (cursor);
     return runs;
   }
-  private async approveTools(allowedTools: string[]): Promise<{ selected: ToolDescriptor[]; digest: string }> {
+  private async approveTools(allowedTools: string[], principal: { tenantId: string; owner: string }): Promise<{ selected: ToolDescriptor[]; digest: string }> {
     if (!this.tools || !allowedTools.length) return { selected: [], digest: digest([]) };
     const manifest = await this.tools.listTools();
     const requested = allowedTools.map(value => {
@@ -4436,6 +4436,9 @@ export class AgentEngine {
       if (matches.length > 1) throw new Error(`Requested tool ${item.id} has multiple manifest versions; pin an explicit version`);
       return matches[0]!;
     });
+    // Listing never reaches a sandbox host; a tool that runs in one is checked here, so a Run that asks for shell while
+    // its host is down fails before it is created, and a Run with only web tools still starts.
+    await this.tools.checkTools?.(selected.map(tool => tool.id), principal);
     return { selected: structuredClone(selected.map(({ id, version, capabilities, description, inputSchema, outputSchema }) => ({ id, version, capabilities, ...(description === undefined ? {} : { description }), inputSchema: inputSchema ?? {}, outputSchema: outputSchema ?? {} }))), digest: digest(manifest) };
   }
 

@@ -267,6 +267,31 @@ export function threadFollowupContract(name: string, setup: () => Promise<{ repo
       expect(run.context.sources.filter(source => source.kind === 'brain')).toMatchObject([{ id: first.id, content: first.content }]);
       expect(read).not.toHaveBeenCalled(); expect(persistence.save).not.toHaveBeenCalled();
     });
+    it('stops retrying a failed tools preparation at boot a day after it was reserved, and logs why it failed', async () => {
+      // A sandbox host refusing SSH used to fail tool listing; the reservation stayed and failed again at every boot.
+      const listTools = vi.fn(async () => { throw new Error('Sandbox host "instabox" refused SSH login\nsecret second line'); });
+      const tools = { listTools, invoke: vi.fn() };
+      const input = { ...body, request: { goal: 'next', allowedTools: ['web-search@1'] } };
+      service = new ThreadService(repository, new AgentEngine(repository, { model: followupModel(), tools }));
+      await expect(service.followUp(thread.id, input, threadScope)).rejects.toThrow('refused SSH login');
+      const reservation = (await repository.getThreadFollowup(thread.id, followupHash(key), threadScope))!;
+      expect(reservation.contextSnapshot.preparation?.tools).toEqual({ state: 'failed' });
+      const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      await service.recover();
+      expect(listTools).toHaveBeenCalledTimes(2);
+      expect(log).toHaveBeenCalledWith('Thread follow-up recovery failed', reservation.runId, 'Error: Sandbox host "instabox" refused SSH login');
+      log.mockClear();
+      const dayLater = Date.parse(reservation.createdAt) + 25 * 60 * 60 * 1000;
+      await service.recover(dayLater); await service.recover(dayLater);
+      expect(listTools).toHaveBeenCalledTimes(2); expect(log).not.toHaveBeenCalled();
+      // Left as it was: reserved, no Run, and the caller can still retry with the same key.
+      const after = (await repository.getThreadFollowup(thread.id, followupHash(key), threadScope))!;
+      expect(after.state).toBe('reserved'); expect(after.contextSnapshot.preparation?.tools).toEqual({ state: 'failed' });
+      await expect(repository.get(reservation.runId)).rejects.toThrow(NotFound);
+      listTools.mockResolvedValue([{ id: 'web-search', version: '1', capabilities: ['read'], inputSchema: {}, outputSchema: {} }] as never);
+      const run = await service.followUp(thread.id, input, threadScope);
+      expect(run.id).toBe(reservation.runId);
+    });
     it('keeps an unpublished connector result reserved and never automatically resends it', async () => {
       const search = vi.fn(async () => []);
       service = new ThreadService(repository, new AgentEngine(repository, { model: followupModel(), knowledge: { search } }));
