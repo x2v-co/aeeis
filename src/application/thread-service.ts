@@ -123,6 +123,10 @@ export class ThreadService {
    * API's completed reservation cannot be initialized a second time. */
   async recover(): Promise<void> {
     for await (const pending of this.repository.pendingThreadFollowups()) {
+      // A failed preparation was already reported to the caller, who may retry with the same key. Retrying it at boot
+      // would create the Run late and unasked (a routine's run, hours after its delivery was marked failed), or repeat
+      // the same failure in the log at every boot. Recovery only finishes a prepared Run or reports an interrupted step.
+      if (failedPreparation(pending)) continue;
       const thread = await this.repository.getThread(pending.threadId);
       const scope = { owner: thread.owner, tenantId: thread.tenantId };
       try {
@@ -133,8 +137,18 @@ export class ThreadService {
       } catch (error) {
         // Validation/ACL/provider failures remain reserved and undispatchable;
         // recovery of other committed Runs must still proceed.
-        console.error('Thread follow-up recovery failed', pending.runId, error instanceof Error ? error.name : 'Error');
+        console.error('Thread follow-up recovery failed', pending.runId, error instanceof Error ? `${error.name}: ${firstLine(error.message)}` : 'Error');
       }
     }
   }
 }
+
+/** A reservation with no prepared Run whose last preparation attempt failed, and no step whose outcome is unknown.
+ * It is the caller's to retry; boot recovery leaves it as it is. */
+export function failedPreparation(record: ThreadFollowup): boolean {
+  if (record.state !== 'reserved' || record.contextSnapshot.run) return false;
+  const stages = Object.values(record.contextSnapshot.preparation ?? {});
+  return stages.some(stage => stage.state === 'failed') && !stages.some(stage => stage.state === 'started');
+}
+/** The first line of an error message, short: enough to tell outages apart without logging content. */
+function firstLine(message: string): string { return message.split('\n', 1)[0]!.slice(0, 200); }

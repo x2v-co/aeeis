@@ -63,6 +63,10 @@ export interface ToolGateway {
   /** Tool ids whose every effect this gateway's own code confines to the Run's isolated workspace. It is never read
    * from tool metadata: a remote toolkit cannot claim it. A Work Grant lets only these run without asking. */
   workspaceContainedTools?(): Promise<string[]>;
+  /** Before a Run is created, given every approved tool id (each gateway checks only its own): throws, with a plain
+   * reason, when what those tools need to run (such as the user's sandbox host) is unreachable. Listing must not depend
+   * on it, so a Run that does not ask for these tools still starts. */
+  checkTools?(toolIds: string[], principal: { tenantId: string; owner: string }): Promise<void>;
   /** For a tool this gateway's own code runs against an outside system: the Work Grant entry that may pre-approve this
    * call (e.g. `repo-push:sandbox`) and what it would do, in one line. Never read from tool metadata. */
   outwardAction?(toolId: string, input: unknown): { scope: string; summary: string } | undefined;

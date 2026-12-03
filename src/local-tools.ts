@@ -190,11 +190,15 @@ export class LocalToolGateway implements ToolGateway {
     }
     if (!host) {
       const { owner, tenant } = await this.principalKey(runId);
-      const principals = this.config.assign?.principals ?? {};
-      host = principals[`${tenant}/${owner}`] ?? principals[owner] ?? this.defaultHost;
+      host = this.assignedHost(tenant, owner);
     }
     this.runHosts.set(runId, host);
     return host;
+  }
+  /** Where a new machine for this user goes. */
+  private assignedHost(tenant: string, owner: string): string {
+    const principals = this.config.assign?.principals ?? {};
+    return principals[`${tenant}/${owner}`] ?? principals[owner] ?? this.defaultHost;
   }
   private async sandboxFor(runId: string): Promise<DockerSandbox> { return this.sandboxes.get(await this.hostFor(runId))!; }
   /** Runs `work` after the calls already queued for this Run's user on this Run's host. */
@@ -348,11 +352,27 @@ export class LocalToolGateway implements ToolGateway {
   }
   /** The configured tools and versions, without reaching the sandbox host. */
   toolRefs(): { id: string; version: string }[] { return [...this.config.tools.map(id => ({ id, version: id === 'web-fetch' ? '1' : '3' })), ...(this.repoConnector ? [{ id: REPO_PUSH_TOOL, version: REPO_PUSH_VERSION }] : [])]; }
+  /** Built from the configuration alone, so listing never reaches a sandbox host: a host that is down must not stop
+   * Runs that only use web tools, and the manifest digest stays the same between approval and execution whatever the
+   * host is doing. The configured image name is part of the policy; the image each Run's machine actually runs is
+   * pinned by that machine's own record, which refuses a changed image (DockerSandbox.ensure). */
   async listTools(): Promise<ToolDescriptor[]> {
-    const image = this.config.tools.some(id => id !== 'web-fetch') ? await this.sandbox.imageId() : null;
-    const tools: ToolDescriptor[] = this.config.tools.map(id => ({ id, version: id === 'web-fetch' ? '1' : '3', description: `${descriptions[id]}${id === 'web-fetch' ? ` Allowed hosts: ${this.config.webHosts.join(', ') || '(none)'}.` : ''}${runsCode(id) ? this.networkNote() : ''}`, capabilities: this.capabilities(id), inputSchema: { ...z.toJSONSchema(schemas[id], { io: 'input' }), $comment: `Local policy ${fingerprint({ config: this.config, image })}` }, outputSchema: { type: 'object' } }));
+    const policy = `Local policy ${fingerprint({ config: this.config, image: null })}`;
+    const tools: ToolDescriptor[] = this.config.tools.map(id => ({ id, version: id === 'web-fetch' ? '1' : '3', description: `${descriptions[id]}${id === 'web-fetch' ? ` Allowed hosts: ${this.config.webHosts.join(', ') || '(none)'}.` : ''}${runsCode(id) ? this.networkNote() : ''}`, capabilities: this.capabilities(id), inputSchema: { ...z.toJSONSchema(schemas[id], { io: 'input' }), $comment: policy }, outputSchema: { type: 'object' } }));
     if (this.repoConnector) tools.push({ id: REPO_PUSH_TOOL, version: REPO_PUSH_VERSION, description: this.repoConnector.description(), capabilities: REPO_PUSH_CAPABILITIES, inputSchema: this.repoConnector.inputSchema(), outputSchema: { type: 'object' } });
     return tools;
+  }
+  /** Before a Run is created: the tools it asks for that need a machine (everything but web-fetch) can only run if
+   * the user's sandbox host answers. Web tools never reach the host. One image lookup per host per process, as before. */
+  async checkTools(toolIds: string[], principal: { tenantId: string; owner: string }): Promise<void> {
+    const needed = toolIds.filter(id => id === REPO_PUSH_TOOL ? Boolean(this.repoConnector) : id !== 'web-fetch' && (this.config.tools as string[]).includes(id));
+    if (!needed.length) return;
+    const host = this.principalOf ? this.assignedHost(principal.tenantId, principal.owner) : this.assignedHost('local', 'owner');
+    try { await this.sandboxes.get(host)!.imageId(); }
+    catch (error) {
+      const reason = (error instanceof Error ? error.message : 'unavailable').split('\n', 1)[0]!.slice(0, 300);
+      throw new ToolError(`Sandbox host "${host}" is unavailable, so ${needed.join(', ')} cannot run right now: ${reason}`);
+    }
   }
   /** What an outward call would do and which grant entry may pre-approve it. Only this gateway's own connector answers,
    * never tool metadata, so a remote toolkit cannot make its tool look pre-approved. */
@@ -564,6 +584,10 @@ export class CombinedToolGateway implements ToolGateway {
   async invoke(request: ToolInvocation, context?: ToolCallContext) { return (await this.gateway(request)).invoke(request, context); }
   async workspaceContainedTools(): Promise<string[]> {
     return (await Promise.all(this.gateways.map(gateway => gateway.workspaceContainedTools?.() ?? Promise.resolve([])))).flat();
+  }
+  /** Every gateway sees every id and checks only its own (ids are unique across gateways). */
+  async checkTools(toolIds: string[], principal: { tenantId: string; owner: string }): Promise<void> {
+    for (const gateway of this.gateways) await gateway.checkTools?.(toolIds, principal);
   }
   /** Tool IDs are unique across gateways (listTools refuses duplicates), so at most one gateway answers. */
   outwardAction(toolId: string, input: unknown): { scope: string; summary: string } | undefined {
