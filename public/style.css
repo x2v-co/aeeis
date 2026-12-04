@@ -1313,11 +1313,20 @@ body.conversation-mode #command-center .command-tools { width: 100%; max-width: 
 .entry-defaults { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin: 0; padding: 0 16px 10px; color: var(--muted); font: 500 11px/1.5 var(--mono); }
 .entry-defaults[hidden] { display: none; }
 .entry-defaults button { min-height: 24px; padding: 2px 8px; font: 500 11px var(--mono); }
-/* Settings page index: one pane, sections in order. */
-.settings-index { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 16px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
-.settings-index a { padding: 4px 8px; border: 1px solid var(--line-strong); border-radius: 4px; color: var(--ink); font-size: 12px; text-decoration: none; }
-.settings-index a:hover { border-color: var(--ink); }
+/* Settings: five tabs, one shown at a time. */
+.settings-tabs { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 16px; padding: 0 0 10px; border-bottom: 1px solid var(--line); background: var(--surface, #fff); }
+.settings-tabs button { min-height: 30px; padding: 4px 12px; border: 1px solid transparent; border-radius: 999px; color: var(--ink-soft); background: transparent; font-size: 13px; }
+.settings-tabs button:hover { color: var(--ink); border-color: var(--line-strong); }
+.settings-tabs button.is-selected { color: var(--ink); border-color: var(--ink); font-weight: 600; }
+.settings-tab[hidden] { display: none; }
+.settings-tab > :first-child { margin-top: 0; }
 .settings-section, .settings-group { margin-top: 24px; }
+.settings-tab-note { margin: 0 0 8px; }
+/* The rest of a long explanation, folded under its first sentence. */
+.settings-more { margin: -4px 0 10px; }
+.settings-more summary { width: fit-content; color: var(--muted); font-size: 12px; cursor: pointer; }
+.settings-more summary:hover { color: var(--ink); }
+.settings-more p { margin: 6px 0 0; }
 /* Inline plan card: the plan for one task, under the message that started it. */
 .plan-card { display: grid; gap: 10px; max-width: 76ch; margin: 10px 0 4px; padding: 14px 16px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--surface); }
 .plan-card[data-state="awaiting"] { border-color: var(--ink); }

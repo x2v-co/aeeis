@@ -957,17 +957,118 @@
 </section>
 </div>
 <div class="gb-pane" data-pane="setup">
-<nav class="settings-index" aria-label="设置分区">
-<a href="#new-run-panel">默认与边界</a>
-<a href="#settings-actions">动作清单</a>
-<a href="#settings-grants">授权</a>
-<a href="#settings-access">访问</a>
-<a href="#settings-members">成员</a>
-<a href="#settings-memory">我的记忆</a>
-<a href="#settings-goals">目标、Room 与提醒</a>
-<a href="#rsi-panel">自我改进</a>
-<a href="#collaboration-panel">协作</a>
-</nav>
+<div class="settings-tabs" role="tablist" aria-label="设置分区">
+<button type="button" role="tab" id="settings-tab-account" data-settings-tab-button="account" aria-controls="settings-panel-account">账号</button>
+<button type="button" role="tab" id="settings-tab-memory" data-settings-tab-button="memory" aria-controls="settings-panel-memory">我的记忆</button>
+<button type="button" role="tab" id="settings-tab-members" data-settings-tab-button="members" aria-controls="settings-panel-members">成员</button>
+<button type="button" role="tab" id="settings-tab-permissions" data-settings-tab-button="permissions" aria-controls="settings-panel-permissions">权限</button>
+<button type="button" role="tab" id="settings-tab-advanced" data-settings-tab-button="advanced" aria-controls="settings-panel-advanced">高级</button>
+</div>
+<div class="settings-tab" id="settings-panel-account" data-settings-tab="account" role="tabpanel" aria-labelledby="settings-tab-account">
+<section id="settings-access" class="settings-section" aria-labelledby="settings-access-title">
+<h2 id="settings-access-title">访问</h2>
+<div id="signin-panel" class="access" hidden>
+<p>已用 Google 登录：<strong id="signin-email"></strong></p>
+<button id="signout" type="button" class="quiet-button">退出登录</button>
+</div>
+<div id="access-panel" class="access">
+<label for="token">本地访问令牌（若已配置）</label>
+<input id="token" type="password" autocomplete="off">
+<button id="connect">连接</button>
+<button id="forget-token" type="button" class="quiet-button">忘记令牌</button>
+<p class="muted">连接后令牌记在这台浏览器上，新标签页和装到主屏幕的应用不用再填。公用设备用完请点「忘记令牌」。</p>
+</div>
+<p class="muted"><a href="/privacy" target="_blank" rel="noopener">隐私说明</a>：AEEIS 存了你什么、谁能看见、怎么删。</p>
+</section>
+<section id="settings-notify" class="settings-section" aria-labelledby="settings-notify-title">
+<h2 id="settings-notify-title">通知</h2>
+<p class="muted">只提醒要你决定的事：审批、提问和频道里的阻塞。</p>
+<details class="settings-more"><summary>详情</summary><p class="muted">收件箱和徽标一直都在。浏览器通知只给要你决定的事：审批、提问和频道里的阻塞。页面不在前台时才提醒，同一件事只提醒一次，不会催。只在这台浏览器上生效。</p></details>
+<label class="attention-notify"><input id="attention-notify" type="checkbox"> 有审批或提问时发浏览器通知</label>
+<p id="attention-notify-note" class="muted" role="status">默认关闭。</p>
+<label class="attention-notify"><input id="push-notify" type="checkbox"> 页面关着也推送到这台设备</label>
+<p id="push-notify-note" class="muted" role="status">默认关闭。</p>
+<p class="muted">想装成手机上的应用：Android 用 Chrome 菜单里的「安装应用」，iPhone 用 Safari 的「添加到主屏幕」。</p>
+</section>
+</div>
+<div class="settings-tab" id="settings-panel-memory" data-settings-tab="memory" role="tabpanel" aria-labelledby="settings-tab-memory">
+<section id="settings-memory" class="settings-section" aria-labelledby="settings-memory-title">
+<h2 id="settings-memory-title">我的记忆</h2>
+<p class="muted">关于你的事实、偏好和做事规矩，每条写成能单独读懂的一句话。</p>
+<details class="settings-more"><summary>详情</summary><p class="muted">你自己的对话和你的每个 Bot 替你干活时都会带上（可以标成只给某几个 Bot）；群聊里、别人和你开放的 Bot 聊天时一条都不带。每个 Run 最多带 2000 token：你的记忆和 Bot 的记忆各一半，置顶的先带，然后是最近常被查到的、最近确认的，带不下的在 Run 页上看得到，Run 里也能按词查到。90 天没用过的会标「很久没用了」，可以留着或撤回。在和 Bot 的私聊里说「记住：……」也会记下。像密钥、密码、身份证号的内容不会记下。</p></details>
+<div id="memory-panel"></div>
+</section>
+</div>
+<div class="settings-tab" id="settings-panel-members" data-settings-tab="members" role="tabpanel" aria-labelledby="settings-tab-members">
+<section id="settings-members" class="settings-section" aria-labelledby="settings-members-title">
+<h2 id="settings-members-title">成员</h2>
+<p class="muted">和你在同一个租户里的人。点名字看这个人的档案。</p>
+<details class="settings-more"><summary>详情</summary><p class="muted">包括登录名单里的地址、用允许的 Google Workspace 域登录过的人，和管理员邀请进来的人。别的租户的人不会出现在这里。点名字看这个人的档案和你们共同的群聊。</p></details>
+<p id="member-invite-hint" class="muted">要加人，请管理员在这里邀请对方的邮箱。</p>
+<form id="member-invite" class="member-invite" hidden>
+<input id="member-invite-email" type="email" required maxlength="320" placeholder="对方的 Google 邮箱" aria-label="要邀请的邮箱">
+<input id="member-invite-name" maxlength="80" placeholder="显示名（可不填）" aria-label="显示名">
+<button type="submit">邀请</button>
+</form>
+<p id="member-invite-line" class="member-invite-line" hidden><span id="member-invite-text"></span><button type="button" id="member-invite-copy" class="quiet-button">复制</button></p>
+<p id="member-invite-rule" class="muted" hidden>邀请 14 天内有效：对方用这个邮箱的 Google 账号登录就加入，以后靠这个 Google 账号登录。只接受 Gmail，或这个域名自己的 Google Workspace 账号。</p>
+<form id="member-default-limit" class="member-invite" hidden>
+<label for="member-default-limit-value">每人每天的模型额度（token，按 UTC 每天算）</label>
+<input id="member-default-limit-value" type="number" min="1" step="1" inputmode="numeric" placeholder="300000000">
+<button type="submit">保存</button>
+</form>
+<p id="member-default-limit-rule" class="muted" hidden>没单独设的人都用这个上限，到了上限新的模型调用会被拒绝，第二天恢复。改了马上生效。留空就回到默认的 3 亿。</p>
+<div id="member-invites" class="member-list"></div>
+<div id="member-list" class="member-list"></div>
+<p id="member-note" class="muted" role="status"></p>
+</section>
+</div>
+<div class="settings-tab" id="settings-panel-permissions" data-settings-tab="permissions" role="tabpanel" aria-labelledby="settings-tab-permissions">
+<section id="settings-actions" class="settings-section" aria-labelledby="settings-actions-title">
+<h2 id="settings-actions-title">动作清单</h2>
+<p class="muted">计划批准决定做哪些步骤；这里决定其中有副作用的动作要不要先问你。</p>
+<details class="settings-more"><summary>详情</summary><p class="muted">在「允许」里的动作直接执行，在「阻止」里的动作在任何档位都不执行。新的 Run 在创建时复制这两张清单，之后再改不影响已经开始的 Run。批准卡片上的「以后都允许」和「以后都阻止」也会加到这里。</p></details>
+<div id="action-policy-lists" class="action-policy-lists"></div>
+<form id="action-policy-add" class="action-policy-add">
+<label for="action-policy-ref">工具或代理</label>
+<input id="action-policy-ref" maxlength="200" placeholder="例如 web-fetch、publish@1 或 agent:partner.agent" autocomplete="off">
+<label for="action-policy-list">加到</label>
+<select id="action-policy-list"><option value="allow">允许</option><option value="block">阻止</option></select>
+<button type="submit">加入</button>
+</form>
+<p id="action-policy-note" class="muted" role="status"></p>
+</section>
+<section id="settings-grants" class="settings-section" aria-labelledby="settings-grants-title">
+<h2 id="settings-grants-title">授权</h2>
+<p class="muted">一份授权写明 Bot 可以用哪些工具和代理、能花多少、到什么时候。</p>
+<details class="settings-more"><summary>详情</summary><p class="muted">在发送框的「权限」里选它之后，计划在授权范围内就直接做，重新规划也不再等你。只在 Run 自己工作区里的动作直接执行；发消息、发布、推送、购买、删除这类对外的动作仍然先问你，授权不能覆盖。每件 Run 开始时预留一份预算；撤销后进行中的 Run 会暂停。</p></details>
+<div id="work-grant-list" class="work-grant-list"></div>
+<form id="work-grant-add" class="work-grant-add">
+<label for="work-grant-title">名称</label>
+<input id="work-grant-title" maxlength="200" required placeholder="例如：官网改版">
+<label for="work-grant-tools">工具</label>
+<input id="work-grant-tools" maxlength="2000" placeholder="逗号分隔，例如 read, write, shell, process" autocomplete="off">
+<label for="work-grant-agents">代理</label>
+<input id="work-grant-agents" maxlength="2000" placeholder="逗号分隔，可留空" autocomplete="off">
+<label for="work-grant-repos">不用问就能推送的仓库</label>
+<input id="work-grant-repos" maxlength="500" placeholder="仓库名，逗号分隔，可留空；工具里要有 repo-push" autocomplete="off">
+<label for="work-grant-run-tokens">每件 Run tokens 上限</label>
+<input id="work-grant-run-tokens" type="number" min="1" step="1" placeholder="例如 200000">
+<label for="work-grant-total-tokens">总 tokens 上限</label>
+<input id="work-grant-total-tokens" type="number" min="1" step="1" placeholder="例如 2000000">
+<label for="work-grant-run-usd">每件 Run 金额上限（USD）</label>
+<input id="work-grant-run-usd" type="number" min="0.01" step="0.01">
+<label for="work-grant-total-usd">总金额上限（USD）</label>
+<input id="work-grant-total-usd" type="number" min="0.01" step="0.01">
+<label for="work-grant-hours">有效期</label>
+<select id="work-grant-hours"><option value="8">8 小时</option><option value="24" selected>1 天</option><option value="72">3 天</option><option value="168">7 天</option></select>
+<button type="submit">创建授权</button>
+</form>
+<p id="work-grant-note" class="muted" role="status"></p>
+</section>
+</div>
+<div class="settings-tab" id="settings-panel-advanced" data-settings-tab="advanced" role="tabpanel" aria-labelledby="settings-tab-advanced">
+<p class="muted settings-tab-note">给开发和运维用的：每次运行的默认资料和边界、领域目标、Room、提醒，以及自我改进、外部 Agent 和协作。平时用不到。</p>
 <section id="new-run-panel" class="rail-primary new-run-card">
 <h2>新运行</h2>
 <form id="new-run">
@@ -977,13 +1078,16 @@
 <option value="project-pulse/1">Project Pulse · 项目进展与下一步</option>
 <option value="fillable-pdf/1">PDF 表单 · 根据资料填写</option>
 </select>
-<p class="muted">Project Pulse 可直接使用下方资料，生成带证据的进展、阻塞、风险和下一步。绑定领域目标后，审核通过的下一步会保存为待执行任务。</p>
+<p class="muted">Project Pulse 可直接使用下方资料，生成带证据的进展、阻塞、风险和下一步。</p>
+<details class="settings-more"><summary>详情</summary><p class="muted">绑定领域目标后，审核通过的下一步会保存为待执行任务。</p></details>
 <label for="acceptance">验收要求（可选，每行一条）</label>
 <textarea id="acceptance" rows="4" maxlength="15000" placeholder="例如：页面标题是「番茄钟」&#10;打开页面时倒计时显示 25:00"></textarea>
-<p class="muted">填了以后，做完会由另一个会话亲自打开成果逐条检查，全部通过才交付源码和预览。需要 Bot 电脑。只用于下一次执行，创建后清空。</p>
+<p class="muted">填了以后，做完会由另一个会话亲自打开成果逐条检查，全部通过才交付源码和预览。</p>
+<details class="settings-more"><summary>详情</summary><p class="muted">需要 Bot 电脑。只用于下一次执行，创建后清空。</p></details>
 <label for="publish-repo">检查通过后开 PR 到仓库（可选）</label>
 <input id="publish-repo" maxlength="40" placeholder="仓库名，例如 sandbox；要先填验收要求" autocomplete="off">
-<p class="muted">独立检查通过后，AEEIS 把项目推到这个仓库的 bot/ 分支并开 draft PR。批准计划就是批准这次推送；用授权时，授权里要有这个仓库。和验收要求一起，创建后清空。</p>
+<p class="muted">独立检查通过后，AEEIS 把项目推到这个仓库的 bot/ 分支并开 draft PR。</p>
+<details class="settings-more"><summary>详情</summary><p class="muted">批准计划就是批准这次推送；用授权时，授权里要有这个仓库。和验收要求一起，创建后清空。</p></details>
 <label for="goal">你想完成什么？</label>
 <textarea id="goal" rows="4" required="" maxlength="8000" placeholder="例如：根据下面的项目资料，梳理发布风险并提出下一周的具体行动计划">
 </textarea>
@@ -1016,13 +1120,15 @@
 <input id="project-source-query" maxlength="2000" placeholder="例如：本周阻塞、代码变更、负责人">
 <label for="memory-query">可选：检索 Goal 记忆</label>
 <input id="memory-query" maxlength="2000" placeholder="例如：发布回滚决策">
-<p class="muted">绑定领域目标时，AEEIS 默认按目标名称检索当前有效记忆；填写这里可以覆盖检索词。私人、已被替代和已撤回的记忆不会进入本次运行。</p>
+<p class="muted">绑定领域目标时，AEEIS 默认按目标名称检索当前有效记忆；填写这里可以覆盖检索词。</p>
+<details class="settings-more"><summary>详情</summary><p class="muted">私人、已被替代和已撤回的记忆不会进入本次运行。</p></details>
 <label for="allowed-tools">允许使用的 Tool</label>
 <input id="allowed-tools" maxlength="2000" placeholder="例如：read, write, glob, grep, python">
 <p id="tool-config-summary" class="muted">多个 Tool 用逗号分隔。只会冻结本次明确批准的版本；留空表示禁止外部 Tool。web-fetch 只读取网页，不会发送消息或修改外部系统。</p>
 <label for="allowed-agents">可选：允许委托的 Agent</label>
 <input id="allowed-agents" maxlength="2000" placeholder="例如：agent.research, agent.review">
-<p class="muted">只填写已批准的 Agent ID，多个 ID 用逗号分隔。留空表示本次 Run 禁止外部 Agent；实际委托仍受 Context Pack、Delegation Grant、隐私策略和预算约束。</p>
+<p class="muted">只填写已批准的 Agent ID，多个 ID 用逗号分隔。</p>
+<details class="settings-more"><summary>详情</summary><p class="muted">留空表示本次 Run 禁止外部 Agent；实际委托仍受 Context Pack、Delegation Grant、隐私策略和预算约束。</p></details>
 <label for="model-budget-tokens">可选：模型 token 停止阈值</label>
 <input id="model-budget-tokens" type="number" min="1" step="1" placeholder="例如：50000">
 <label for="model-budget-usd">可选：模型费用停止阈值（USD）</label>
@@ -1040,7 +1146,8 @@
 <option value="confidential">机密</option>
 <option value="private">私人</option>
 </select>
-<p class="muted">知识和项目源结果都会按租户边界过滤，并作为带来源 hash 的上下文交给 Agent。按模型返回的用量与锁定目录价结算，达到阈值后停止后续调用；单次请求可能超过阈值。主模型与外部执行分别限额；外部阈值覆盖本次 Run 的 Tool / Agent 调用，不含独立的 Competition / Debate。缺少所需用量时停止，外部费用仅接受明确的 USD 回执。</p>
+<p class="muted">知识和项目源结果都会按租户边界过滤，并作为带来源 hash 的上下文交给 Agent。</p>
+<details class="settings-more"><summary>详情</summary><p class="muted">按模型返回的用量与锁定目录价结算，达到阈值后停止后续调用；单次请求可能超过阈值。主模型与外部执行分别限额；外部阈值覆盖本次 Run 的 Tool / Agent 调用，不含独立的 Competition / Debate。缺少所需用量时停止，外部费用仅接受明确的 USD 回执。</p></details>
 </form>
 </section>
 <section class="advanced-panel">
@@ -1054,96 +1161,6 @@
 <label for="brain-query">只检索相关记忆</label>
 <input id="brain-query" maxlength="2000" placeholder="例如：发布回滚策略">
 <p class="muted">填写检索词后只注入匹配 claims，减少长期运行的上下文膨胀；必须同时填写 Brain scope。</p>
-</section>
-<section id="settings-actions" class="settings-section" aria-labelledby="settings-actions-title">
-<h2 id="settings-actions-title">动作清单</h2>
-<p class="muted">计划批准决定做哪些步骤；这里决定其中有副作用的动作要不要先问你。在「允许」里的动作直接执行，在「阻止」里的动作在任何档位都不执行。新的 Run 在创建时复制这两张清单，之后再改不影响已经开始的 Run。批准卡片上的「以后都允许」和「以后都阻止」也会加到这里。</p>
-<div id="action-policy-lists" class="action-policy-lists"></div>
-<form id="action-policy-add" class="action-policy-add">
-<label for="action-policy-ref">工具或代理</label>
-<input id="action-policy-ref" maxlength="200" placeholder="例如 web-fetch、publish@1 或 agent:partner.agent" autocomplete="off">
-<label for="action-policy-list">加到</label>
-<select id="action-policy-list"><option value="allow">允许</option><option value="block">阻止</option></select>
-<button type="submit">加入</button>
-</form>
-<p id="action-policy-note" class="muted" role="status"></p>
-</section>
-<section id="settings-grants" class="settings-section" aria-labelledby="settings-grants-title">
-<h2 id="settings-grants-title">授权</h2>
-<p class="muted">一份授权写明 Bot 可以用哪些工具和代理、能花多少、到什么时候。在发送框的「权限」里选它之后，计划在授权范围内就直接做，重新规划也不再等你。只在 Run 自己工作区里的动作直接执行；发消息、发布、推送、购买、删除这类对外的动作仍然先问你，授权不能覆盖。每件 Run 开始时预留一份预算；撤销后进行中的 Run 会暂停。</p>
-<div id="work-grant-list" class="work-grant-list"></div>
-<form id="work-grant-add" class="work-grant-add">
-<label for="work-grant-title">名称</label>
-<input id="work-grant-title" maxlength="200" required placeholder="例如：官网改版">
-<label for="work-grant-tools">工具</label>
-<input id="work-grant-tools" maxlength="2000" placeholder="逗号分隔，例如 read, write, shell, process" autocomplete="off">
-<label for="work-grant-agents">代理</label>
-<input id="work-grant-agents" maxlength="2000" placeholder="逗号分隔，可留空" autocomplete="off">
-<label for="work-grant-repos">不用问就能推送的仓库</label>
-<input id="work-grant-repos" maxlength="500" placeholder="仓库名，逗号分隔，可留空；工具里要有 repo-push" autocomplete="off">
-<label for="work-grant-run-tokens">每件 Run tokens 上限</label>
-<input id="work-grant-run-tokens" type="number" min="1" step="1" placeholder="例如 200000">
-<label for="work-grant-total-tokens">总 tokens 上限</label>
-<input id="work-grant-total-tokens" type="number" min="1" step="1" placeholder="例如 2000000">
-<label for="work-grant-run-usd">每件 Run 金额上限（USD）</label>
-<input id="work-grant-run-usd" type="number" min="0.01" step="0.01">
-<label for="work-grant-total-usd">总金额上限（USD）</label>
-<input id="work-grant-total-usd" type="number" min="0.01" step="0.01">
-<label for="work-grant-hours">有效期</label>
-<select id="work-grant-hours"><option value="8">8 小时</option><option value="24" selected>1 天</option><option value="72">3 天</option><option value="168">7 天</option></select>
-<button type="submit">创建授权</button>
-</form>
-<p id="work-grant-note" class="muted" role="status"></p>
-</section>
-<section id="settings-notify" class="settings-section" aria-labelledby="settings-notify-title">
-<h2 id="settings-notify-title">通知</h2>
-<p class="muted">收件箱和徽标一直都在。浏览器通知只给要你决定的事：审批、提问和频道里的阻塞。页面不在前台时才提醒，同一件事只提醒一次，不会催。只在这台浏览器上生效。</p>
-<label class="attention-notify"><input id="attention-notify" type="checkbox"> 有审批或提问时发浏览器通知</label>
-<p id="attention-notify-note" class="muted" role="status">默认关闭。</p>
-<label class="attention-notify"><input id="push-notify" type="checkbox"> 页面关着也推送到这台设备</label>
-<p id="push-notify-note" class="muted" role="status">默认关闭。</p>
-<p class="muted">想装成手机上的应用：Android 用 Chrome 菜单里的「安装应用」，iPhone 用 Safari 的「添加到主屏幕」。</p>
-</section>
-<section id="settings-access" class="settings-section" aria-labelledby="settings-access-title">
-<h2 id="settings-access-title">访问</h2>
-<div id="signin-panel" class="access" hidden>
-<p>已用 Google 登录：<strong id="signin-email"></strong></p>
-<button id="signout" type="button" class="quiet-button">退出登录</button>
-</div>
-<div id="access-panel" class="access">
-<label for="token">本地访问令牌（若已配置）</label>
-<input id="token" type="password" autocomplete="off">
-<button id="connect">连接</button>
-<button id="forget-token" type="button" class="quiet-button">忘记令牌</button>
-<p class="muted">连接后令牌记在这台浏览器上，新标签页和装到主屏幕的应用不用再填。公用设备用完请点「忘记令牌」。</p>
-</div>
-<p class="muted"><a href="/privacy" target="_blank" rel="noopener">隐私说明</a>：AEEIS 存了你什么、谁能看见、怎么删。</p>
-</section>
-<section id="settings-members" class="settings-section" aria-labelledby="settings-members-title">
-<h2 id="settings-members-title">成员</h2>
-<p class="muted">和你在同一个租户里的人：登录名单里的地址、用允许的 Google Workspace 域登录过的人，和管理员邀请进来的人。别的租户的人不会出现在这里。点名字看这个人的档案和你们共同的群聊。</p>
-<p id="member-invite-hint" class="muted">要加人，请管理员在这里邀请对方的邮箱。</p>
-<form id="member-invite" class="member-invite" hidden>
-<input id="member-invite-email" type="email" required maxlength="320" placeholder="对方的 Google 邮箱" aria-label="要邀请的邮箱">
-<input id="member-invite-name" maxlength="80" placeholder="显示名（可不填）" aria-label="显示名">
-<button type="submit">邀请</button>
-</form>
-<p id="member-invite-line" class="member-invite-line" hidden><span id="member-invite-text"></span><button type="button" id="member-invite-copy" class="quiet-button">复制</button></p>
-<p id="member-invite-rule" class="muted" hidden>邀请 14 天内有效：对方用这个邮箱的 Google 账号登录就加入，以后靠这个 Google 账号登录。只接受 Gmail，或这个域名自己的 Google Workspace 账号。</p>
-<form id="member-default-limit" class="member-invite" hidden>
-<label for="member-default-limit-value">每人每天的模型额度（token，按 UTC 每天算）</label>
-<input id="member-default-limit-value" type="number" min="1" step="1" inputmode="numeric" placeholder="300000000">
-<button type="submit">保存</button>
-</form>
-<p id="member-default-limit-rule" class="muted" hidden>没单独设的人都用这个上限，到了上限新的模型调用会被拒绝，第二天恢复。改了马上生效。留空就回到默认的 3 亿。</p>
-<div id="member-invites" class="member-list"></div>
-<div id="member-list" class="member-list"></div>
-<p id="member-note" class="muted" role="status"></p>
-</section>
-<section id="settings-memory" class="settings-section" aria-labelledby="settings-memory-title">
-<h2 id="settings-memory-title">我的记忆</h2>
-<p class="muted">关于你的事实、偏好和做事规矩，每条写成能单独读懂的一句话。你自己的对话和你的每个 Bot 替你干活时都会带上（可以标成只给某几个 Bot）；群聊里、别人和你开放的 Bot 聊天时一条都不带。每个 Run 最多带 2000 token：你的记忆和 Bot 的记忆各一半，置顶的先带，然后是最近常被查到的、最近确认的，带不下的在 Run 页上看得到，Run 里也能按词查到。90 天没用过的会标「很久没用了」，可以留着或撤回。在和 Bot 的私聊里说「记住：……」也会记下。像密钥、密码、身份证号的内容不会记下。</p>
-<div id="memory-panel"></div>
 </section>
 <div id="settings-goals" class="settings-group">
 <section class="rail-primary">
@@ -1163,7 +1180,8 @@
 </section>
 <section class="rail-secondary">
 <h2>协作 Room</h2>
-<p class="muted">Room 是 AEEIS 持有的长期 Shared Session 边界。成员、目标和规范事件都按租户与当前成员权限读取。</p>
+<p class="muted">Room 是 AEEIS 持有的长期 Shared Session 边界。</p>
+<details class="settings-more"><summary>详情</summary><p class="muted">成员、目标和规范事件都按租户与当前成员权限读取。</p></details>
 <form id="new-room">
 <label for="room-title">Room 名称</label>
 <input id="room-title" required="" maxlength="500" placeholder="例如：AEEIS 发布协作">
@@ -1253,6 +1271,7 @@
 <button id="reminders-more" hidden="">加载更早提醒</button>
 </section>
 </div>
+<div id="settings-operator">
 <section id="rsi-panel" class="advanced-panel">
 <h2>RSI 改进机会</h2>
 <nav id="improvement-signals" aria-label="RSI 改进机会">
@@ -1305,6 +1324,7 @@
 </form>
 <p class="muted">读取只产生 discovered 记录，不会自动批准；外部 HTTPS 是默认要求，loopback HTTP 仅用于本地开发。</p>
 </div>
+</div>
 <section id="collaboration-panel" class="advanced-panel">
 <h2>协作与投影</h2>
 <h3>Competition</h3>
@@ -1346,6 +1366,7 @@
 </nav>
 <p id="trigger-decisions-empty" class="muted">还没有 Trigger Decision。</p>
 </section>
+</div>
 </div>
 <div class="gb-pane" data-pane="status">
 <section class="system-status" aria-label="AEEIS 运行能力">

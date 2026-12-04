@@ -710,18 +710,36 @@ describe('single-entry conversation workbench', () => {
     }
     expect(doc().querySelectorAll('[data-computer-tab="goals"], [data-computer-tab="govern"]')).toHaveLength(0);
     const setup = doc().querySelector<HTMLElement>('#gb-computer .gb-pane[data-pane="setup"]')!;
-    const order = ['new-run-panel', 'access-panel', 'goals-panel', 'reminders-panel', 'rsi-panel', 'collaboration-panel'].map(id => {
-      const found = doc().getElementById(id)!;
-      expect(setup.contains(found), id).toBe(true);
-      return [...setup.querySelectorAll('[id]')].indexOf(found);
+    expect([...setup.querySelectorAll('[data-settings-tab-button]')].map(button => button.textContent)).toEqual(['账号', '我的记忆', '成员', '权限', '高级']);
+    // Every section sits in one tab; the developer tools are all under 高级.
+    const tabOf = (id: string) => el(id).closest<HTMLElement>('[data-settings-tab]')?.dataset.settingsTab;
+    expect(Object.fromEntries(['settings-access', 'settings-notify', 'settings-memory', 'settings-members', 'settings-actions', 'settings-grants', 'new-run-panel', 'run-options', 'goals-panel', 'reminders-panel', 'rsi-panel', 'collaboration-panel'].map(id => [id, tabOf(id)]))).toEqual({
+      'settings-access': 'account', 'settings-notify': 'account', 'settings-memory': 'memory', 'settings-members': 'members', 'settings-actions': 'permissions', 'settings-grants': 'permissions',
+      'new-run-panel': 'advanced', 'run-options': 'advanced', 'goals-panel': 'advanced', 'reminders-panel': 'advanced', 'rsi-panel': 'advanced', 'collaboration-panel': 'advanced',
     });
-    expect([...order].sort((a, b) => a - b)).toEqual(order);
-    expect([...setup.querySelectorAll('nav.settings-index a')].map(link => link.textContent)).toEqual(['默认与边界', '动作清单', '授权', '访问', '成员', '我的记忆', '目标、Room 与提醒', '自我改进', '协作']);
+    // One tab at a time, 账号 first.
+    const shown = () => [...setup.querySelectorAll<HTMLElement>('[data-settings-tab]')].filter(panel => !panel.hidden).map(panel => panel.dataset.settingsTab);
+    expect(shown()).toEqual(['account']);
+    setup.querySelector<HTMLButtonElement>('[data-settings-tab-button="permissions"]')!.click();
+    expect(shown()).toEqual(['permissions']);
+    expect(setup.querySelector('[data-settings-tab-button="permissions"]')!.getAttribute('aria-selected')).toBe('true');
+    expect(dom.window.localStorage.getItem('aeeis.settings-tab')).toBe('permissions');
+    // The old links still land on their section, in its tab.
     doc().querySelector<HTMLAnchorElement>('nav.workbench-nav a[href="#rsi-panel"]')!.click();
     expect(doc().body.classList.contains('computer-open')).toBe(true);
     expect(el('gb-computer').dataset.tab).toBe('setup');
     expect(el('gb-computer-title').textContent).toBe('设置');
+    expect(shown()).toEqual(['advanced']);
     expect(h.posts).toHaveLength(0);
+  });
+
+  it('folds long Settings explanations under 详情 and keeps the first sentence in view', async () => {
+    const h = harness(); start(h.fetch); await ready();
+    const memory = el('settings-memory');
+    expect(memory.querySelector(':scope > p.muted')!.textContent).toBe('关于你的事实、偏好和做事规矩，每条写成能单独读懂的一句话。');
+    const more = memory.querySelector<HTMLDetailsElement>('details.settings-more')!;
+    expect(more.open).toBe(false);
+    expect(more.textContent).toContain('90 天没用过的会标「很久没用了」');
   });
 
   it('keeps the owner action lists on the Settings page and changes them by revision', async () => {
@@ -4996,6 +5014,9 @@ describe('Google sign-in on the page', () => {
     await ready();
     expect(h.fetch.mock.calls.some(([url]) => String(url).startsWith('/api/runs'))).toBe(true);
     expect(h.fetch.mock.calls.some(([url]) => String(url).startsWith('/api/agents'))).toBe(false);
+    // Self-improvement and external agents are the operator's; a member's Settings leaves them out.
+    expect(el('settings-operator').hidden).toBe(true);
+    expect(el('collaboration-panel').closest('[hidden]')?.id ?? '').not.toBe('settings-operator');
   });
 });
 
