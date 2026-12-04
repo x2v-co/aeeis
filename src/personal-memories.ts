@@ -10,6 +10,7 @@ import { deleteOwned, dropMatching, type PersonScope } from './person-purge.js';
 import { brainBundleContentHash, type BrainBundle, type BrainClaim } from './brain.js';
 import { openAggregate, pick, sealAggregate } from './content-encryption.js';
 import type { Ownership } from './security/principal.js';
+import type { MemoryUse, MemoryUsageStore } from './memory-usage.js';
 
 /**
  * 我的记忆 and each Bot's own memory (stage 5a of docs/design/2026-12-02-memory.md). One row per memory version,
@@ -297,12 +298,65 @@ const KIND_LABEL: Record<PersonalMemory['kind'], string> = { fact: '事实', pre
 function summaryLine(memory: PersonalMemory): string {
   return `- [${memory.scopeRef.startsWith('bot:') ? '这个 Bot 的记忆' : '主人的记忆'}·${KIND_LABEL[memory.kind]}${memory.priority === 'pinned' ? '·置顶' : ''}] ${memory.text}`;
 }
-/** Pinned first, then the most recently confirmed or used, then the rest. */
-function byPriority(left: PersonalMemory, right: PersonalMemory): number {
+/** Stage 5c `memory.recall`: at most this many memories per call, and this many calls per task. */
+export const MEMORY_RECALL_MAX_RESULTS = 10;
+export const MEMORY_RECALL_CALLS_PER_TASK = 5;
+export interface MemoryRecall {
+  results: Array<{ memoryId: string; from: 'person' | 'bot'; kind: PersonalMemory['kind']; text: string }>;
+  /** Matches that are already in this Run's summary, so not repeated. */
+  alreadyInSummary: number;
+}
+/** Words to look for: Latin letters and digits as whole words, Chinese (and other unspaced scripts) as each pair of
+ * neighbouring characters, or the single character when that is all there is. */
+export function recallTerms(query: string): string[] {
+  const terms = new Set<string>();
+  for (const match of query.toLowerCase().matchAll(/[\p{L}\p{N}]+/gu)) {
+    const run = match[0];
+    if (/^[\p{Script=Latin}\p{N}]+$/u.test(run)) { if (run.length >= 2 || /\p{N}/u.test(run)) terms.add(run); continue; }
+    const chars = [...run];
+    if (chars.length === 1) terms.add(chars[0]!);
+    for (let i = 0; i + 1 < chars.length; i++) terms.add(chars[i]! + chars[i + 1]!);
+  }
+  return [...terms].slice(0, 40);
+}
+/** The memories that contain any term, most terms first, then in summary order. */
+export function matchMemories(rows: readonly PersonalMemory[], query: string, recall?: RecallRank): PersonalMemory[] {
+  const terms = recallTerms(query);
+  if (!terms.length) return [];
+  return rows.map(row => ({ row, hits: terms.filter(term => row.text.toLowerCase().includes(term)).length }))
+    .filter(item => item.hits > 0)
+    .sort((a, b) => b.hits - a.hits || byPriority(a.row, b.row, recall))
+    .map(item => item.row);
+}
+
+/** Stage 5c (§12.3): how long a `memory.recall` hit keeps lifting a memory in the summary. */
+export const RECALL_RANK_DAYS = 90;
+/** What ranking knows about use: `memory.recall` hits only. Landing in a summary does not count (§12.9 decision 2). */
+export type RecallRank = (memoryId: string) => { count: number; last: string } | undefined;
+/**
+ * Pinned first; then those `memory.recall` found in the last 90 days, the most found first, then the most recently
+ * found; then the most recently confirmed.
+ */
+function byPriority(left: PersonalMemory, right: PersonalMemory, recall?: RecallRank): number {
   const pinned = Number(right.priority === 'pinned') - Number(left.priority === 'pinned');
   if (pinned) return pinned;
-  const recent = (row: PersonalMemory) => [row.updatedAt, row.lastUsedAt ?? ''].sort().at(-1)!;
-  return recent(right).localeCompare(recent(left)) || left.id.localeCompare(right.id);
+  const found = (row: PersonalMemory) => recall?.(row.id);
+  const a = found(left), b = found(right);
+  if (a || b) {
+    if (!a) return 1;
+    if (!b) return -1;
+    if (a.count !== b.count) return b.count - a.count;
+    if (a.last !== b.last) return b.last.localeCompare(a.last);
+  }
+  return right.updatedAt.localeCompare(left.updatedAt) || left.id.localeCompare(right.id);
+}
+/** A rank from stored use: hits older than RECALL_RANK_DAYS no longer count. */
+export function recallRank(usage: Map<string, MemoryUse>, now: number): RecallRank {
+  const since = new Date(now - RECALL_RANK_DAYS * 86_400_000).toISOString();
+  return memoryId => {
+    const use = usage.get(memoryId);
+    return use?.lastRecalledAt && use.lastRecalledAt >= since && use.recallCount > 0 ? { count: use.recallCount, last: use.lastRecalledAt } : undefined;
+  };
 }
 export const usableToday = (memory: PersonalMemory, today: string) => memory.status === 'active' && (!memory.validUntil || memory.validUntil >= today);
 
@@ -322,9 +376,10 @@ export interface MemorySummary {
  * goes to what either side could not fit, still in priority order. A memory that does not fit is skipped and a
  * smaller one after it may still go in; nothing is cut in the middle.
  */
-export function selectMemorySummary(person: PersonalMemory[], bot: PersonalMemory[], budget = MEMORY_SUMMARY_TOKENS): MemorySummary {
+export function selectMemorySummary(person: PersonalMemory[], bot: PersonalMemory[], budget = MEMORY_SUMMARY_TOKENS, recall?: RecallRank): MemorySummary {
+  const byRank = (a: PersonalMemory, b: PersonalMemory) => byPriority(a, b, recall);
   const half = Math.floor(budget / 2);
-  const ranked = (rows: PersonalMemory[], side: 'person' | 'bot') => [...rows].sort(byPriority).map(memory => ({ memory, side, line: summaryLine(memory), tokens: estimateTokens(summaryLine(memory)) + 1 }));
+  const ranked = (rows: PersonalMemory[], side: 'person' | 'bot') => [...rows].sort(byRank).map(memory => ({ memory, side, line: summaryLine(memory), tokens: estimateTokens(summaryLine(memory)) + 1 }));
   const sides = { person: ranked(person, 'person'), bot: ranked(bot, 'bot') };
   const chosen = new Set<string>();
   let used = 0;
@@ -333,7 +388,7 @@ export function selectMemorySummary(person: PersonalMemory[], bot: PersonalMemor
     for (const item of sides[side]) if (own + item.tokens <= half) { own += item.tokens; chosen.add(item.memory.id); }
     used += own;
   }
-  const rest = [...sides.person, ...sides.bot].filter(item => !chosen.has(item.memory.id)).sort((a, b) => byPriority(a.memory, b.memory));
+  const rest = [...sides.person, ...sides.bot].filter(item => !chosen.has(item.memory.id)).sort((a, b) => byRank(a.memory, b.memory));
   for (const item of rest) if (used + item.tokens <= budget) { used += item.tokens; chosen.add(item.memory.id); }
   const all = [...sides.person, ...sides.bot];
   const entry = (item: (typeof all)[number]): MemorySummaryEntry => ({ id: item.memory.id, side: item.side, tokens: item.tokens, pinned: item.memory.priority === 'pinned' });
@@ -378,7 +433,11 @@ function chatMemoryId(scope: Ownership, sourceRef: string): string {
   return `mem_${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
-export interface MemoryView extends Omit<PersonalMemory, 'schemaVersion' | 'tenantId' | 'owner'> { expired: boolean }
+export interface MemoryView extends Omit<PersonalMemory, 'schemaVersion' | 'tenantId' | 'owner'> {
+  expired: boolean;
+  /** Stage 5c: last time it went into a Run's summary, and last time `memory.recall` found it (`useCount` counts those). */
+  lastSelectedAt?: string; lastRecalledAt?: string;
+}
 export interface MemoryPage { scope: string; limit: number; activeCount: number; memories: MemoryView[] }
 
 const today = (now: number) => new Date(now).toISOString().slice(0, 10);
@@ -428,7 +487,15 @@ export function importLines(text: string): { lines: string[]; skipped: number } 
 }
 
 export class PersonalMemories {
+  /** Stage 5c: when memories went into a summary or were recalled. Missing: nothing is recorded and ranking ignores use. */
+  usage?: MemoryUsageStore;
   constructor(readonly store: PersonalMemoryStore, private readonly bots: MemoryBotDirectory, private readonly now: () => number = Date.now) {}
+  /** A usage store that cannot be read ranks and shows as if nothing had been used; it never stops a page or a Run. */
+  private async uses(scope: Ownership): Promise<Map<string, MemoryUse>> {
+    if (!this.usage) return new Map();
+    try { return await this.usage.list(scope); }
+    catch (error) { console.error('AEEIS memory usage unavailable', error instanceof Error ? error.message : error); return new Map(); }
+  }
 
   limitFor(scopeRef: string): number { return scopeRef.startsWith('bot:') ? BOT_MEMORY_LIMIT : PERSON_MEMORY_LIMIT; }
 
@@ -450,19 +517,24 @@ export class PersonalMemories {
     const unknown = bots.filter(id => !owned.has(id));
     if (unknown.length) throw new MemoryProblem(400, '只能选你自己的 Bot');
   }
-  private view(memory: PersonalMemory): MemoryView {
-    const { schemaVersion: _version, tenantId: _tenant, owner: _owner, ...rest } = memory;
-    return { ...rest, expired: memory.status === 'active' && Boolean(memory.validUntil && memory.validUntil < today(this.now())) };
+  private view(memory: PersonalMemory, use?: MemoryUse): MemoryView {
+    const { schemaVersion: _version, tenantId: _tenant, owner: _owner, lastUsedAt: _last, useCount: _count, ...rest } = memory;
+    // Stage 5c: use comes from the usage store, not the memory row (which nothing ever wrote).
+    const last = [use?.lastSelectedAt, use?.lastRecalledAt].filter((at): at is string => Boolean(at)).sort().at(-1);
+    return { ...rest, useCount: use?.recallCount ?? 0, ...(last ? { lastUsedAt: last } : {}),
+      ...(use?.lastSelectedAt ? { lastSelectedAt: use.lastSelectedAt } : {}), ...(use?.lastRecalledAt ? { lastRecalledAt: use.lastRecalledAt } : {}),
+      expired: memory.status === 'active' && Boolean(memory.validUntil && memory.validUntil < today(this.now())) };
   }
 
   async page(scope: Ownership, scopeRef: string): Promise<MemoryPage> {
     const ref = await this.authorize(scope, scopeRef);
     const now = new Date(this.now()).toISOString();
     const rows = (await this.store.list(scope.tenantId, scope.owner, [ref])).filter(row => !candidateGone(row, now));
-    // Active ones by priority, then candidates, then history newest first.
+    const uses = await this.uses(scope), rank = recallRank(uses, this.now());
+    // Active ones by priority (the order the summary picks in), then candidates, then history newest first.
     const order = (row: PersonalMemory) => ({ active: 0, candidate: 1, superseded: 2, retracted: 2 })[row.status];
-    rows.sort((a, b) => order(a) - order(b) || (a.status === 'active' && b.status === 'active' ? byPriority(a, b) : b.updatedAt.localeCompare(a.updatedAt) || b.version - a.version));
-    return { scope: ref, limit: this.limitFor(ref), activeCount: rows.filter(row => row.status === 'active').length, memories: rows.map(row => this.view(row)) };
+    rows.sort((a, b) => order(a) - order(b) || (a.status === 'active' && b.status === 'active' ? byPriority(a, b, rank) : b.updatedAt.localeCompare(a.updatedAt) || b.version - a.version));
+    return { scope: ref, limit: this.limitFor(ref), activeCount: rows.filter(row => row.status === 'active').length, memories: rows.map(row => this.view(row, uses.get(row.id))) };
   }
 
   async create(scope: Ownership, input: z.input<typeof memoryInputSchema>, source?: string): Promise<MemoryView> {
@@ -789,7 +861,37 @@ export class PersonalMemories {
     const usable = rows.filter(row => usableToday(row, day));
     const person = usable.filter(row => row.scopeRef === `person:${scope.owner}` && (!row.bots || (options.botId !== undefined && row.bots.includes(options.botId))));
     const bot = botRef ? usable.filter(row => row.scopeRef === botRef) : [];
-    return selectMemorySummary(person, bot);
+    return selectMemorySummary(person, bot, MEMORY_SUMMARY_TOKENS, recallRank(await this.uses(scope), this.now()));
+  }
+
+  /** Stage 5c: these went into a Run's summary. Best effort: a failed write is logged and the Run goes on. */
+  async recordSelected(scope: Ownership, memoryIds: readonly string[]): Promise<void> {
+    if (!this.usage || !memoryIds.length) return;
+    await this.usage.selected(scope, memoryIds, new Date(this.now()).toISOString())
+      .catch(error => console.error('AEEIS memory use was not recorded', error instanceof Error ? error.message : error));
+  }
+
+  /**
+   * Stage 5c `memory.recall` (§12.2): searches only `allowed`, the memories this Run could use when it started (its
+   * Context Manifest's selected and omitted ids). Versions never change, so these read as they were then; one retracted
+   * since is left out (§12.9 decision 1). Those already in the summary are counted, not repeated.
+   */
+  async recall(scope: Ownership, input: { allowed: readonly string[]; inSummary: readonly string[]; query: string; limit: number }): Promise<MemoryRecall> {
+    const allowed = new Set(input.allowed), inSummary = new Set(input.inSummary);
+    if (!allowed.size) return { results: [], alreadyInSummary: 0 };
+    // My memory and my Bots' memory, kept to exactly the ids this Run could use.
+    const botScopes = (await this.bots.ownedBotIds(scope)).map(id => `bot:${id}`);
+    const rows = (await this.store.list(scope.tenantId, scope.owner, [`person:${scope.owner}`, ...botScopes]))
+      .filter(row => allowed.has(row.id) && row.status !== 'retracted');
+    const uses = await this.uses(scope);
+    const matched = matchMemories(rows, input.query, recallRank(uses, this.now()));
+    const fresh = matched.filter(row => !inSummary.has(row.id)).slice(0, Math.max(1, Math.min(MEMORY_RECALL_MAX_RESULTS, input.limit)));
+    const results = fresh.map(row => ({ memoryId: row.id, from: row.scopeRef.startsWith('bot:') ? 'bot' as const : 'person' as const, kind: row.kind, text: row.text }));
+    if (this.usage && results.length) {
+      await this.usage.recalled(scope, results.map(item => item.memoryId), new Date(this.now()).toISOString())
+        .catch(error => console.error('AEEIS memory recall was not recorded', error instanceof Error ? error.message : error));
+    }
+    return { results, alreadyInSummary: matched.filter(row => inSummary.has(row.id)).length };
   }
 
   /**
