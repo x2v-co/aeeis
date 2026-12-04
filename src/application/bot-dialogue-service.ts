@@ -11,6 +11,7 @@ import { OpenBotRefusal, publicBotProfile, type BorrowedBot, type OpenBots } fro
 import type { SessionEvent, SessionEventService } from '../session-events.js';
 import { BotReplyNotice, Conflict } from '../runtime/engine.js';
 import { NotFound } from '../runtime/repository.js';
+import { starterBot } from '../starter-bots.js';
 import type { AeeisService } from './aeeis-service.js';
 import type { ConversationService } from './conversation-service.js';
 
@@ -303,13 +304,25 @@ export class BotDialogueService {
       .map(item => ({ name: item.name, ...(item.role ? { role: item.role } : {}), ...(item.background ? { background: item.background.slice(0, 200) } : {}) }));
     return botId === 'aeeis' ? others : [{ name: 'AEEIS', role: '入口，负责接话、拆活和分派' }, ...others];
   }
+  /** The starter Bot of one of the owner's own plain conversations (no Room binding), if it is one. */
+  private async starterChat(conversationId: string, scope: Ownership): Promise<{ id: string; name: string; role: string; background: string; autonomy: 'reply' } | undefined> {
+    const current = await this.aggregates.get(conversationId, scope).catch(error => { if (error instanceof NotFound) return undefined; throw error; });
+    const starter = current && !current.botOwner ? starterBot(current.agentId) : undefined;
+    return starter ? { ...starter, autonomy: 'reply' } : undefined;
+  }
   async respond(conversationId: string, messageId: string, scope: Ownership, complete: (input: unknown, key: string, onUsage?: (tokens: number) => void) => Promise<unknown>, act?: (actions: DirectActions) => Promise<void>): Promise<void> {
     const actions = await this.store.withOwner(scope, async (): Promise<DirectActions | undefined> => {
       const binding = (await this.store.list(scope)).find(b => b.conversationId === conversationId);
-      if (!binding || binding.phase !== 'ready') return;
+      if (binding && binding.phase !== 'ready') return;
       let chat: Awaited<ReturnType<BotDialogueService['chatBot']>>;
-      try { chat = await this.chatBot(binding.botId, scope); }
-      catch (error) { if (error instanceof OpenBotRefusal) return; throw error; }
+      // A built-in starter Bot's chat is a plain conversation with no Room behind it: it answers as that profile, alone.
+      const starter = binding ? undefined : await this.starterChat(conversationId, scope);
+      if (!binding && !starter) return;
+      if (starter) chat = { bot: starter };
+      else {
+        try { chat = await this.chatBot(binding!.botId, scope); }
+        catch (error) { if (error instanceof OpenBotRefusal) return; throw error; }
+      }
       const { bot, borrowed } = chat;
       if (bot.autonomy === 'quiet') return;
       const key = `dialogue-reply:${messageId}:${bot.id}`;
@@ -322,7 +335,8 @@ export class BotDialogueService {
       let tokens = 0;
       try {
         // Someone else's Bot knows only its public profile here: no standing instruction, no team, no owner memory.
-        const team = borrowed ? [] : await this.team(bot.id, scope);
+        // Nor does a starter Bot: it cannot ask or hand work to the owner's team.
+        const team = borrowed || starter ? [] : await this.team(bot.id, scope);
         const transcript = visibleConversationMessages(current.messages).slice(-30).map(m => ({ speaker: m.speaker, text: m.text }));
         // The owner's memory only in the owner's own chat, said by the owner: never a borrowed Bot's chat.
         const ownChat = !borrowed && !current.botOwner && (!trigger.speaker || (trigger.speaker.role === 'user' && trigger.speaker.id === scope.owner));

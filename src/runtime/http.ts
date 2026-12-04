@@ -95,6 +95,7 @@ import type { Mailer } from '../mail/smtp-mailer.js';
 import { sendInviteMail } from '../mail/invite-mail.js';
 import { MemoryProblem, PersonalMemories, memorySecretKind, rememberedText } from '../personal-memories.js';
 import { MEMORY_PROPOSAL_MAX_TOKENS, MEMORY_PROPOSAL_SYSTEM, MemoryProposer, type MemoryProposalQueue } from '../memory-proposals.js';
+import { starterBot } from '../starter-bots.js';
 import { InMemoryTenantMemberStore, MemberProblem, TenantMembers, canNameMembers, displayNameSchema, isTenantAdmin } from '../tenant-members.js';
 import { privacyPage, type PrivacyPageOptions } from '../privacy-page.js';
 import type { MemberRemovals } from '../member-removal.js';
@@ -232,7 +233,9 @@ export function buildApp(options: Options) {
     complete: (input, key, scope) => options.engine!.completeForBot({ system: MEMORY_PROPOSAL_SYSTEM, input, idempotencyKey: key, maxTokens: MEMORY_PROPOSAL_MAX_TOKENS }, scope),
     botProfile: async (botId, owner) => {
       const bot = await options.ownedBots?.get(botId).catch(() => undefined);
-      return bot && bot.owner === owner.owner && bot.tenantId === owner.tenantId ? { name: bot.name, ...(bot.role ? { role: bot.role } : {}) } : undefined;
+      if (bot && bot.owner === owner.owner && bot.tenantId === owner.tenantId) return { name: bot.name, ...(bot.role ? { role: bot.role } : {}) };
+      const starter = starterBot(botId);
+      return starter ? { name: starter.name, role: starter.role } : undefined;
     },
   }) : undefined;
   if (dialogues && proposer) dialogues.afterReply = (scope, conversationId, messageId) => proposer.chatTouched(scope, conversationId, messageId);
