@@ -162,6 +162,27 @@ describe('Bot dialogue canonical dataflow', () => {
       await f.request(`/rooms/${binding.roomId}/dialogue/messages`, execute, 'execute'); await f.app.aeeisBots?.drain(); expect(f.calls).toHaveLength(callCount); expect(await f.runs.list(scope)).toHaveLength(1);
     } finally { await f.close(); }
   });
+  it('a built-in starter Bot answers in its own plain chat, as its profile, with no team; other unbound chats stay silent', async () => {
+    const f = await dialogueFixture({ replies: true });
+    try {
+      const chat = (await f.request('/conversations', { title: '纪要', agentId: 'demo.brief' })).json();
+      const body = { text: '以后纪要都用三段式', expectedRevision: chat.revision, unassigned: true, intent: 'discuss' };
+      expect((await f.request(`/conversations/${chat.id}/messages`, body, 'starter-note')).statusCode).toBe(200); await f.app.aeeisBots?.drain();
+      const view = (await f.request(`/conversations/${chat.id}`)).json();
+      expect(view.messages).toHaveLength(2);
+      expect(view.messages[1]).toMatchObject({ speaker: { role: 'agent', id: 'demo.brief' }, replyTo: view.messages[0].id, intent: 'discuss' });
+      const asked = f.calls.at(-1) as { input: { bot: { name: string; role: string }; team?: unknown } };
+      expect(asked.input.bot).toMatchObject({ name: '纪要', role: '把讨论收成纪要' });
+      expect(asked.input.team).toBeUndefined();
+      // The same message again, an execution request, and a chat with an agent that is not a starter Bot: no reply.
+      const before = f.calls.length;
+      await f.service.respond(chat.id, view.messages[0].id, scope, (input, key) => f.engine.completeForBot({ system: '只讨论，不执行', input, idempotencyKey: key }, scope));
+      const other = (await f.request('/conversations', { title: '外部', agentId: 'agent.outside' })).json();
+      await f.request(`/conversations/${other.id}/messages`, { ...body, expectedRevision: other.revision }, 'other-note'); await f.app.aeeisBots?.drain();
+      expect(f.calls).toHaveLength(before);
+      expect((await f.request(`/conversations/${other.id}`)).json().messages).toHaveLength(1);
+    } finally { await f.close(); }
+  });
   it('says so in the conversation, once, when the model service refused the account; other failures stay quiet', async () => {
     const refused = await dialogueFixture({ replies: true, reply: async () => { throw new ModelAccountRefused('InvalidSubscription', 400); } });
     try {
