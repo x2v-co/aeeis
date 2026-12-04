@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { contextDecisionSchema, workingMemoryOptionSchema, type WorkingMemory } from './working-memory.js';
+import { contextDecisionSchema, memoryRecallDecisionSchema, workingMemoryOptionSchema, type WorkingMemory } from './working-memory.js';
 import { csvQueryDecisionSchema } from './csv-query.js';
 import { structuredSourceDecisionSchemas } from './source-readers.js';
 import { pdfDecisionSchemas, pdfValueSchema, type PdfOutput } from './fillable-pdf.js';
@@ -139,6 +139,7 @@ export const decisionSchema = z.discriminatedUnion('type', [
     z.object({ type: z.literal('tool'), tool: z.enum(['sources.search', 'sources.read']), argument: z.string().min(1).max(1000), offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(), limit: z.number().int().min(1).max(100).optional(), characterOffset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional() }).strip(),
     csvQueryDecisionSchema,
     contextDecisionSchema,
+    memoryRecallDecisionSchema,
     ...structuredSourceDecisionSchemas,
     ...pdfDecisionSchemas,
   ]),

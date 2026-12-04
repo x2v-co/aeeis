@@ -1488,7 +1488,7 @@ $('member-invite-copy')?.addEventListener('click', () => {
 document.querySelector<HTMLAnchorElement>('nav.settings-index a[href="#settings-members"]')?.addEventListener('click', () => { void loadMembers(); });
 void loadMembers();
 // 我的记忆 and each Bot's 记忆 (stage 5a). The owner writes, revises, pins and retracts; the server checks everything.
-interface PersonalMemoryView { id: string; rootId: string; version: number; scopeRef: string; status: 'candidate' | 'active' | 'superseded' | 'retracted'; kind: 'fact' | 'preference' | 'practice'; text: string; priority: 'pinned' | 'normal'; bots?: string[]; validUntil?: string; sourceRefs: string[]; lastUsedAt?: string; useCount: number; createdAt: string; updatedAt: string; retractReason?: string; expired: boolean;
+interface PersonalMemoryView { id: string; rootId: string; version: number; scopeRef: string; status: 'candidate' | 'active' | 'superseded' | 'retracted'; kind: 'fact' | 'preference' | 'practice'; text: string; priority: 'pinned' | 'normal'; bots?: string[]; validUntil?: string; sourceRefs: string[]; lastUsedAt?: string; useCount: number; lastSelectedAt?: string; lastRecalledAt?: string; createdAt: string; updatedAt: string; retractReason?: string; expired: boolean;
   /** Stage 5b: who proposed it, what its words came from besides the owner, when an unhandled candidate goes, and a Bot's own recorded practice. */
   proposedBy?: { kind: 'person'; id: string } | { kind: 'bot'; botId: string; runId?: string }; origins?: string[]; expiresAt?: string; conversationId?: string; recorded?: true }
 interface PersonalMemoryPage { scope: string; limit: number; activeCount: number; memories: PersonalMemoryView[] }
@@ -1513,8 +1513,16 @@ function memoryProposer(memory: PersonalMemoryView): string {
 function memorySourceLine(memory: PersonalMemoryView): string {
   const bot = memoryProposer(memory);
   const from = memory.recorded ? `${bot} 自己记下的做法` : bot ? `${bot} 提议` : memory.origins?.includes('import') ? '从文件导入' : memory.sourceRefs.some(ref => ref.startsWith('conversation:')) ? '对话里说「记住」' : '手写';
-  const used = memory.lastUsedAt ? `最后用到 ${new Date(memory.lastUsedAt).toLocaleDateString()}` : '';
-  return [from, `${new Date(memory.updatedAt).toLocaleDateString()} 确认`, used].filter(Boolean).join(' · ');
+  return [from, `${new Date(memory.updatedAt).toLocaleDateString()} 确认`, memory.status === 'active' ? memoryUseLine(memory) : ''].filter(Boolean).join(' · ');
+}
+/** Stage 5c: when it last went into a Run and how often memory.recall found it, or that it has not been used yet. */
+function memoryUseLine(memory: PersonalMemoryView): string {
+  const ago = (at: string) => {
+    const days = Math.floor((Date.now() - Date.parse(at)) / 86_400_000);
+    return days <= 0 ? '今天' : days === 1 ? '昨天' : `${days} 天前`;
+  };
+  const parts = [memory.lastSelectedAt ? `上次进 Run：${ago(memory.lastSelectedAt)}` : '', memory.useCount ? `被查到 ${memory.useCount} 次` : ''].filter(Boolean);
+  return parts.length ? parts.join(' · ') : '还没用过';
 }
 /**
  * One proposal card (stage 5b): 「想记住：……」 with 确认, 改了再确认 and 不要, or 「记下了：……」 with 撤回 for a practice a
