@@ -1,11 +1,12 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.js';
 import { AgentEngine } from '../src/runtime/engine.js';
 import type { ModelRequest, ModelResponse } from '../src/runtime/model.js';
-import { InMemoryMemoryUsageStore, JsonMemoryUsageStore } from '../src/memory-usage.js';
+import { InMemoryMemoryUsageStore, JsonMemoryUsageStore, PostgresMemoryUsageStore } from '../src/memory-usage.js';
+import { isolatedPostgres } from './support/postgres.js';
 import {
   InMemoryPersonalMemoryStore, MEMORY_RECALL_CALLS_PER_TASK, PersonalMemories, matchMemories, recallRank, recallTerms, selectMemorySummary, type PersonalMemory,
 } from '../src/personal-memories.js';
@@ -116,6 +117,32 @@ describe('the usage store', () => {
       expect((await reopened.list(alice)).size).toBe(0);
       expect((await reopened.list({ owner: 'bob', tenantId: 'team-a' })).size).toBe(1);
     } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+});
+
+const databaseUrl = process.env.AEEIS_TEST_DATABASE_URL;
+const cleanup: Array<() => Promise<void>> = [];
+afterEach(async () => { while (cleanup.length) await cleanup.pop()!().catch(() => undefined); });
+describe('the usage table in PostgreSQL', () => {
+  it.skipIf(!databaseUrl)('keeps the latest times, counts each recall, keeps people apart and forgets one person', async () => {
+    const db = await isolatedPostgres(databaseUrl!);
+    cleanup.push(() => db.close());
+    const first = new PostgresMemoryUsageStore(db.url), second = new PostgresMemoryUsageStore(db.url);
+    cleanup.push(() => first.close(), () => second.close());
+    await first.init(); await second.init();
+    const bob = { owner: 'bob', tenantId: 'team-a' }, otherAlice = { owner: 'alice', tenantId: 'team-b' };
+    await first.selected(alice, ['mem_a', 'mem_a'], '2026-12-04T08:00:00.000Z');
+    await second.selected(alice, ['mem_a'], '2026-12-03T08:00:00.000Z');
+    await Promise.all([first.recalled(alice, ['mem_a', 'mem_b'], '2026-12-04T09:00:00.000Z'), second.recalled(alice, ['mem_a'], '2026-12-04T07:00:00.000Z')]);
+    await first.recalled(bob, ['mem_a'], '2026-12-04T09:00:00.000Z');
+    await first.recalled(otherAlice, ['mem_a'], '2026-12-04T09:00:00.000Z');
+    const uses = await second.list(alice);
+    expect(uses.get('mem_a')).toEqual({ memoryId: 'mem_a', lastSelectedAt: '2026-12-04T08:00:00.000Z', lastRecalledAt: '2026-12-04T09:00:00.000Z', recallCount: 2 });
+    expect(uses.get('mem_b')).toEqual({ memoryId: 'mem_b', lastRecalledAt: '2026-12-04T09:00:00.000Z', recallCount: 1 });
+    expect(await first.purgePerson!(alice, 100)).toBe(2);
+    expect((await first.list(alice)).size).toBe(0);
+    expect((await first.list(bob)).size).toBe(1);
+    expect((await first.list(otherAlice)).size).toBe(1);
   });
 });
 
