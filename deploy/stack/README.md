@@ -354,6 +354,13 @@ for exact limits, backups and reservation/dispatch recovery.
   Version, then waits for API readiness. `.current.<stack>.env` is written only after
   success; `.previous.<stack>.env` records the preceding release. A failed deploy may
   already have changed running containers or schemas.
+- Before building or pulling, `bin/deploy.sh` removes this release repository's
+  commit tags that no `.current.*`/`.previous.*` file records and no container
+  (running or stopped) uses, dangling images, and build cache older than
+  `AEEIS_BUILD_CACHE_KEEP` (default `72h`). It then refuses to deploy with less
+  than `AEEIS_DEPLOY_MIN_FREE_GB` (default 5; `0` skips) free where Docker keeps
+  images. Every build adds about 1 GB; without this the disk filled on
+  2026-12-04 and both Postgres servers stopped.
 - Worker Deployment name equals `AEEIS_TASK_QUEUE`. `AUTO_UPGRADE` keeps workflows
   following the current worker on this single-worker host. Candidate histories
   must replay before upgrades. The gate cannot be bypassed with

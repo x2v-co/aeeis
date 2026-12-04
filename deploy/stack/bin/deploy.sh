@@ -6,7 +6,7 @@
 # readiness, and only then record it in .current.<stack>.env.
 #   bin/deploy.sh --env-file ./stack.env             # build aeeis:<sha> from this checkout
 #   AEEIS_DEPLOY_IMAGE=registry/aeeis:<sha> bin/deploy.sh --env-file ./stack.env --no-build
-# Env: AEEIS_ALLOW_DIRTY=1. Bootstrap Temporal before the first replay gate.
+# Env: AEEIS_ALLOW_DIRTY=1, AEEIS_DEPLOY_MIN_FREE_GB (default 5, 0 skips), AEEIS_BUILD_CACHE_KEEP (default 72h). Bootstrap Temporal before the first replay gate.
 set -euo pipefail
 build=1
 deploy_env_file=
@@ -41,6 +41,9 @@ image="${AEEIS_DEPLOY_IMAGE:-aeeis:$sha}"
 AEEIS_IMAGE="$image" AEEIS_BUILD_ID="$AEEIS_STACK-$sha" dc config --quiet
 AEEIS_IMAGE="$image" AEEIS_BUILD_ID="$AEEIS_STACK-$sha" stack_guard
 release_ref="${AEEIS_IMAGE_REGISTRY:+$AEEIS_IMAGE_REGISTRY/}$image"
+# Make room before adding an image: old release tags and build cache otherwise pile up until the disk is full.
+prune_release_images "$release_ref"
+require_free_space
 if (( build )); then
   export AEEIS_GIT_COMMIT="${AEEIS_CONFIG_GIT_COMMIT:-$checkout_commit}"
   # shellcheck disable=SC2086
