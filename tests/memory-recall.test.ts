@@ -139,6 +139,9 @@ describe('the usage table in PostgreSQL', () => {
     const uses = await second.list(alice);
     expect(uses.get('mem_a')).toEqual({ memoryId: 'mem_a', lastSelectedAt: '2026-12-04T08:00:00.000Z', lastRecalledAt: '2026-12-04T09:00:00.000Z', recallCount: 2 });
     expect(uses.get('mem_b')).toEqual({ memoryId: 'mem_b', lastRecalledAt: '2026-12-04T09:00:00.000Z', recallCount: 1 });
+    await second.reviewed(alice, ['mem_b'], '2026-12-04T10:00:00.000Z');
+    await first.reviewed(alice, ['mem_b'], '2026-12-01T10:00:00.000Z');
+    expect((await first.list(alice)).get('mem_b')).toMatchObject({ reviewedAt: '2026-12-04T10:00:00.000Z', recallCount: 1 });
     expect(await first.purgePerson!(alice, 100)).toBe(2);
     expect((await first.list(alice)).size).toBe(0);
     expect((await first.list(bob)).size).toBe(1);

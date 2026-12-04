@@ -1488,10 +1488,10 @@ $('member-invite-copy')?.addEventListener('click', () => {
 document.querySelector<HTMLAnchorElement>('nav.settings-index a[href="#settings-members"]')?.addEventListener('click', () => { void loadMembers(); });
 void loadMembers();
 // 我的记忆 and each Bot's 记忆 (stage 5a). The owner writes, revises, pins and retracts; the server checks everything.
-interface PersonalMemoryView { id: string; rootId: string; version: number; scopeRef: string; status: 'candidate' | 'active' | 'superseded' | 'retracted'; kind: 'fact' | 'preference' | 'practice'; text: string; priority: 'pinned' | 'normal'; bots?: string[]; validUntil?: string; sourceRefs: string[]; lastUsedAt?: string; useCount: number; lastSelectedAt?: string; lastRecalledAt?: string; createdAt: string; updatedAt: string; retractReason?: string; expired: boolean;
+interface PersonalMemoryView { id: string; rootId: string; version: number; scopeRef: string; status: 'candidate' | 'active' | 'superseded' | 'retracted'; kind: 'fact' | 'preference' | 'practice'; text: string; priority: 'pinned' | 'normal'; bots?: string[]; validUntil?: string; sourceRefs: string[]; lastUsedAt?: string; useCount: number; lastSelectedAt?: string; lastRecalledAt?: string; audience?: 'owner' | 'open'; stale?: true; createdAt: string; updatedAt: string; retractReason?: string; expired: boolean;
   /** Stage 5b: who proposed it, what its words came from besides the owner, when an unhandled candidate goes, and a Bot's own recorded practice. */
   proposedBy?: { kind: 'person'; id: string } | { kind: 'bot'; botId: string; runId?: string }; origins?: string[]; expiresAt?: string; conversationId?: string; recorded?: true }
-interface PersonalMemoryPage { scope: string; limit: number; activeCount: number; memories: PersonalMemoryView[] }
+interface PersonalMemoryPage { scope: string; limit: number; activeCount: number; staleCount?: number; memories: PersonalMemoryView[] }
 const PERSONAL_MEMORY_KIND: Record<PersonalMemoryView['kind'], string> = { fact: '事实', preference: '偏好', practice: '做法' };
 function memoryBotName(id: string): string { return ownedBotRecords.find(bot => bot.id === id)?.name ?? id; }
 function memoryTags(memory: PersonalMemoryView): HTMLElement {
@@ -1501,6 +1501,9 @@ function memoryTags(memory: PersonalMemoryView): HTMLElement {
   if (memory.bots?.length) tags.append(memberTag(`只给 ${memory.bots.map(memoryBotName).join('、')}`));
   if (memory.validUntil) tags.append(memberTag(memory.expired ? '已过期' : `${memory.validUntil} 到期`, memory.expired ? 'pending' : undefined));
   if (memory.version > 1) tags.append(memberTag(`第 ${memory.version} 版`));
+  // Stage 5c-2.
+  if (memory.audience === 'open') tags.append(memberTag('开放时也可用'));
+  if (memory.stale) tags.append(memberTag('很久没用了', 'pending'));
   return tags;
 }
 /** Stage 5b: what a candidate's words came from besides the owner, as the card says it. */
@@ -1513,7 +1516,8 @@ function memoryProposer(memory: PersonalMemoryView): string {
 function memorySourceLine(memory: PersonalMemoryView): string {
   const bot = memoryProposer(memory);
   const from = memory.recorded ? `${bot} 自己记下的做法` : bot ? `${bot} 提议` : memory.origins?.includes('import') ? '从文件导入' : memory.sourceRefs.some(ref => ref.startsWith('conversation:')) ? '对话里说「记住」' : '手写';
-  return [from, `${new Date(memory.updatedAt).toLocaleDateString()} 确认`, memory.status === 'active' ? memoryUseLine(memory) : ''].filter(Boolean).join(' · ');
+  // When this version was written, which pinning or 「开放时也可用」 do not change; 「很久没用了」 counts from it too.
+  return [from, `${new Date(memory.createdAt).toLocaleDateString()} 确认`, memory.status === 'active' ? memoryUseLine(memory) : ''].filter(Boolean).join(' · ');
 }
 /** Stage 5c: when it last went into a Run and how often memory.recall found it, or that it has not been used yet. */
 function memoryUseLine(memory: PersonalMemoryView): string {
@@ -1601,6 +1605,8 @@ async function loadMemoryCards(force = false): Promise<void> {
 function renderMemoryPanel(host: HTMLElement, scopeRef?: string): void {
   const isPerson = !scopeRef || scopeRef.startsWith('person:');
   let importSaid = '';
+  // Stage 5c-2: show only the ones marked 「很久没用了」.
+  let onlyStale = false;
   const note = element('p', '', 'muted');
   note.setAttribute('role', 'status');
   const load = async (): Promise<void> => {
@@ -1608,7 +1614,7 @@ function renderMemoryPanel(host: HTMLElement, scopeRef?: string): void {
     try { page = await api<PersonalMemoryPage>(scopeRef ? `/memories?scope=${encodeURIComponent(scopeRef)}` : '/memories'); }
     catch (error) { host.replaceChildren(element('p', `读不到记忆：${errorMessage(error)}`, 'muted')); return; }
     // An unexpected answer reads as an empty page, never as an error in the page.
-    draw({ scope: page?.scope ?? scopeRef ?? '', limit: page?.limit ?? 0, activeCount: page?.activeCount ?? 0, memories: Array.isArray(page?.memories) ? page.memories : [] });
+    draw({ scope: page?.scope ?? scopeRef ?? '', limit: page?.limit ?? 0, activeCount: page?.activeCount ?? 0, staleCount: page?.staleCount ?? 0, memories: Array.isArray(page?.memories) ? page.memories : [] });
   };
   const run = async (work: () => Promise<unknown>, done: string): Promise<void> => {
     try { await work(); await load(); note.textContent = done; }
@@ -1660,7 +1666,17 @@ function renderMemoryPanel(host: HTMLElement, scopeRef?: string): void {
       for (const memory of waiting) box.append(memoryProposalCard(memory, (work, said) => run(work, said || '好。')));
       host.append(box);
     }
-    const active = page.memories.filter(memory => memory.status === 'active');
+    const stale = page.staleCount ?? 0;
+    if (!stale) onlyStale = false;
+    if (stale) {
+      const review = element('p', '', 'muted memory-review');
+      review.append(document.createTextNode(onlyStale ? `只看很久没用的（${stale} 条）：确认超过 90 天，90 天里没进过 Run，也没被查到。 ` : `有 ${stale} 条很久没用了。 `));
+      const toggle = element('button', onlyStale ? '看全部' : '只看这些', 'quiet-button') as HTMLButtonElement; toggle.type = 'button';
+      toggle.addEventListener('click', () => { onlyStale = !onlyStale; draw(page); });
+      review.append(toggle);
+      host.append(review);
+    }
+    const active = page.memories.filter(memory => memory.status === 'active' && (!onlyStale || memory.stale));
     const list = element('div', '', 'member-list');
     if (!active.length) list.append(element('p', isPerson ? '还没有记忆。' : '这个 Bot 还没有自己的记忆。', 'muted'));
     for (const memory of active) {
@@ -1682,7 +1698,24 @@ function renderMemoryPanel(host: HTMLElement, scopeRef?: string): void {
         const reason = window.prompt('撤回的原因（会留在历史里）', '')?.trim();
         if (reason) void run(() => api(`/memories/${encodeURIComponent(memory.id)}/retract`, { reason }, 'POST'), '撤回了，以后的 Run 不再带上。');
       });
-      actions.append(edit, pinned, retract);
+      const extra: HTMLButtonElement[] = [];
+      if (memory.stale) {
+        const keep = element('button', '留着', 'quiet-button') as HTMLButtonElement; keep.type = 'button';
+        keep.addEventListener('click', () => { void run(() => api(`/memories/${encodeURIComponent(memory.id)}/keep`, {}, 'POST'), '好，留着。90 天内不再标「很久没用了」。'); });
+        extra.push(keep);
+      }
+      // Stage 5c-2 (§12.5): a Bot's memory may go with it when it is opened to others; off unless the owner turns it on.
+      if (!isPerson) {
+        const open = memory.audience === 'open';
+        const share = element('button', open ? '开放时不用' : '开放时也可用', 'quiet-button') as HTMLButtonElement; share.type = 'button';
+        share.title = open ? '别人和这个 Bot 聊天时不再带上这条' : '别人和这个 Bot 聊天时也带上这条';
+        share.addEventListener('click', () => {
+          if (!open && !window.confirm('开放给别人时，和它聊天的人可能从回答里看到这条。确定开放时也带上它吗？')) return;
+          void run(() => api(`/memories/${encodeURIComponent(memory.id)}`, { open: !open }, 'PUT'), open ? '好，别人和它聊天时不再带上这条，下一次回话就生效。' : '好，别人和它聊天时也会带上这条。');
+        });
+        extra.push(share);
+      }
+      actions.append(edit, pinned, ...extra, retract);
       item.append(actions);
       list.append(item);
     }
@@ -3903,7 +3936,7 @@ function renderOpenForm(host: HTMLElement, botId: string, state: { open?: BotOpe
   const limitRow = element('label', '每人每月最多 ');
   limitRow.append(limit, document.createTextNode(' 个 Run'));
   const intro = element('fieldset');
-  intro.append(element('legend', '别人看得到的介绍'), element('small', '名字、角色和这段背景。常驻嘱咐、你和它的对话、记忆、例程都不给别人。', 'muted'), background);
+  intro.append(element('legend', '别人看得到的介绍'), element('small', '名字、角色和这段背景。常驻嘱咐、你和它的对话、例程都不给别人；记忆只给你在记忆里标了「开放时也可用」的那几条。', 'muted'), background);
   fields.append(audience, tools, intro, limitRow, element('small', '常驻嘱咐在有别人的群里也会用到，别写不想让群友知道的事。别人和它一对一时不用。', 'muted'));
   const sync = () => { fields.hidden = !enabled.input.checked; pickers.hidden = !some.input.checked; };
   enabled.input.addEventListener('change', sync); everyone.input.addEventListener('change', sync); some.input.addEventListener('change', sync);

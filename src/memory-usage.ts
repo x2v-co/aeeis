@@ -20,6 +20,8 @@ export interface MemoryUsageStore {
   selected(scope: Ownership, memoryIds: readonly string[], at: string): Promise<void>;
   /** `memory.recall` returned these at `at`. */
   recalled(scope: Ownership, memoryIds: readonly string[], at: string): Promise<void>;
+  /** The owner chose 「留着」 for these at `at` (stage 5c-2 review). */
+  reviewed(scope: Ownership, memoryIds: readonly string[], at: string): Promise<void>;
   list(scope: Ownership): Promise<Map<string, MemoryUse>>;
   /** Stage 4c. */
   purgePerson?(scope: PersonScope, limit: number): Promise<number>;
@@ -61,6 +63,9 @@ export class InMemoryMemoryUsageStore implements MemoryUsageStore {
   }
   recalled(scope: Ownership, memoryIds: readonly string[], at: string): Promise<void> {
     return this.touch(scope, memoryIds, row => ({ ...row, lastRecalledAt: later(row.lastRecalledAt, at), recallCount: row.recallCount + 1 }));
+  }
+  reviewed(scope: Ownership, memoryIds: readonly string[], at: string): Promise<void> {
+    return this.touch(scope, memoryIds, row => ({ ...row, reviewedAt: later(row.reviewedAt, at) }));
   }
   async list(scope: Ownership): Promise<Map<string, MemoryUse>> {
     await this.ready();
@@ -128,6 +133,13 @@ export class PostgresMemoryUsageStore implements MemoryUsageStore {
     await this.pool.query(`INSERT INTO aeeis_memory_usage(tenant_id, owner, memory_id, last_recalled_at, recall_count) SELECT $1, $2, id, $4, 1 FROM unnest($3::text[]) AS id
       ON CONFLICT (tenant_id, owner, memory_id) DO UPDATE SET last_recalled_at = GREATEST(aeeis_memory_usage.last_recalled_at, EXCLUDED.last_recalled_at),
         recall_count = aeeis_memory_usage.recall_count + 1`, [scope.tenantId, scope.owner, ids, at]);
+  }
+  async reviewed(scope: Ownership, memoryIds: readonly string[], at: string): Promise<void> {
+    const ids = unique(memoryIds);
+    if (!ids.length) return;
+    await this.pool.query(`INSERT INTO aeeis_memory_usage(tenant_id, owner, memory_id, reviewed_at) SELECT $1, $2, id, $4 FROM unnest($3::text[]) AS id
+      ON CONFLICT (tenant_id, owner, memory_id) DO UPDATE SET reviewed_at = GREATEST(aeeis_memory_usage.reviewed_at, EXCLUDED.reviewed_at)`,
+    [scope.tenantId, scope.owner, ids, at]);
   }
   async list(scope: Ownership): Promise<Map<string, MemoryUse>> {
     const result = await this.pool.query<{ memory_id: string; last_selected_at: Date | null; last_recalled_at: Date | null; recall_count: number; reviewed_at: Date | null }>(

@@ -245,6 +245,12 @@ export function buildApp(options: Options) {
   if (openBots) openBots.ownerActive = memberActive;
   if (conversations && openBots) conversations.openBots = openBots;
   if (dialogues && openBots) dialogues.openBots = openBots;
+  // Stage 5c-2 (§12.5): a Bot opened to someone brings its memories marked 「开放时也可用」, while it is open to them.
+  if (openBots && options.memories) {
+    const memories = options.memories;
+    memories.openBotOwner = async (botId, who) => { const found = await openBots.access(botId, who); return found ? { owner: found.bot.owner, tenantId: found.bot.tenantId } : undefined; };
+    if (dialogues) dialogues.openMemorySummary = async (requester, botId) => (await memories.openSummary(requester, botId))?.summary;
+  }
   if (dialogues) conversations!.writeGate = (id, scope, work) => dialogues.conversationWrite(id, scope, work);
   // A group whose owner is suspended stays readable but takes no writes from anyone (stage 4b): 「群主已停用」.
   const roomOwnerSuspended = async (roomId: string, actor: string, tenantId: string): Promise<boolean> => {
@@ -1320,6 +1326,11 @@ export function buildApp(options: Options) {
     catch (error) { return memoryFailure(reply, error); }
   });
   // Move between 我的记忆 (`person`) and one of my own Bots (`bot:<id>`): the memory design lets 「记住」 change scope.
+  // Stage 5c-2 「留着」 for a memory marked 「很久没用了」.
+  app.post<{ Params: { id: string } }>('/api/memories/:id/keep', async (request, reply) => {
+    try { return await memories().keep(conversationScope(request), request.params.id); }
+    catch (error) { return memoryFailure(reply, error); }
+  });
   app.post<{ Params: { id: string } }>('/api/memories/:id/move', async (request, reply) => {
     try {
       const body = z.object({ scope: z.union([z.literal('person'), z.string().regex(/^bot:[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/)]) }).strict().parse(request.body);
