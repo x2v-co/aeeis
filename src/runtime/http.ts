@@ -94,7 +94,7 @@ import { previewServerFactory, type PreviewProxy } from '../preview-proxy.js';
 import type { Mailer } from '../mail/smtp-mailer.js';
 import { sendInviteMail } from '../mail/invite-mail.js';
 import { MemoryProblem, PersonalMemories, memorySecretKind, rememberedText } from '../personal-memories.js';
-import { MEMORY_PROPOSAL_SYSTEM, MemoryProposer, type MemoryProposalQueue } from '../memory-proposals.js';
+import { MEMORY_PROPOSAL_MAX_TOKENS, MEMORY_PROPOSAL_SYSTEM, MemoryProposer, type MemoryProposalQueue } from '../memory-proposals.js';
 import { InMemoryTenantMemberStore, MemberProblem, TenantMembers, canNameMembers, displayNameSchema, isTenantAdmin } from '../tenant-members.js';
 import { privacyPage, type PrivacyPageOptions } from '../privacy-page.js';
 import type { MemberRemovals } from '../member-removal.js';
@@ -229,7 +229,7 @@ export function buildApp(options: Options) {
   // Stage 5b: Bots propose memories after a Run in a chat and after a private chat goes quiet, paid by whoever started it.
   const proposer = options.memories && options.memoryProposals && options.engine && options.conversationStore ? new MemoryProposer({
     queue: options.memoryProposals, memories: options.memories, conversations: options.conversationStore, runs: options.repository, active: memberActive,
-    complete: (input, key, scope) => options.engine!.completeForBot({ system: MEMORY_PROPOSAL_SYSTEM, input, idempotencyKey: key, maxTokens: 600 }, scope),
+    complete: (input, key, scope) => options.engine!.completeForBot({ system: MEMORY_PROPOSAL_SYSTEM, input, idempotencyKey: key, maxTokens: MEMORY_PROPOSAL_MAX_TOKENS }, scope),
     botProfile: async (botId, owner) => {
       const bot = await options.ownedBots?.get(botId).catch(() => undefined);
       return bot && bot.owner === owner.owner && bot.tenantId === owner.tenantId ? { name: bot.name, ...(bot.role ? { role: bot.role } : {}) } : undefined;
