@@ -205,7 +205,7 @@ describe('Google sign-in over HTTP', () => {
       const status = await app.inject({ method: 'GET', url: '/api/status', headers: { cookie: session } });
       expect(status.statusCode).toBe(200);
       expect(status.json()).toMatchObject({ principal: 'owner', tenantId: 'local', mode: 'google-principal-scoped' });
-      expect((await app.inject({ method: 'GET', url: '/auth/session', headers: { cookie: session } })).json()).toEqual({ mode: 'google', signedIn: true, email: 'owner@x2v.co' });
+      expect((await app.inject({ method: 'GET', url: '/auth/session', headers: { cookie: session } })).json()).toEqual({ mode: 'google', signedIn: true, email: 'owner@x2v.co', operator: true });
       // The sign-in is now in the tenant's member list, with the address it came from.
       expect((await app.inject({ method: 'GET', url: '/api/members', headers: { cookie: session } })).json()).toMatchObject({ signIn: 'google', members: [{ principalId: 'owner', email: 'owner@x2v.co', source: 'listed', isSelf: true, lastSignInAt: expect.any(String) }] });
       // A cross-site request never rides on the cookie.
@@ -214,6 +214,21 @@ describe('Google sign-in over HTTP', () => {
       const out = await app.inject({ method: 'POST', url: '/auth/signout', headers: { cookie: session } });
       expect(out.statusCode).toBe(204);
       expect(String(out.headers['set-cookie'])).toMatch(/^__Host-aeeis_session=; Path=\/; Max-Age=0/);
+    } finally { await app.close(); }
+  });
+
+  it('tells the page a member is not an operator, so it can skip the operator-only agent list', async () => {
+    const users = { 'owner@x2v.co': { id: 'owner', tenantId: 'local', roles: ['owner'] as Array<'owner' | 'operator'> } };
+    const app = buildApp({ repository: new InMemoryRunRepository(), googleSignIn: new GoogleSignIn(config({ users })), authMode: 'google-principal-scoped' });
+    try {
+      const started = await app.inject({ method: 'GET', url: '/auth/google/start' });
+      const google = new URL(started.headers.location as string);
+      pendingNonce = google.searchParams.get('nonce')!;
+      const callback = await app.inject({ method: 'GET', url: `/auth/google/callback?code=abc&state=${google.searchParams.get('state')}`, headers: { cookie: String(started.headers['set-cookie']).split(';')[0]! } });
+      const session = sessionFrom([callback.headers['set-cookie']].flat() as string[])!;
+      expect((await app.inject({ method: 'GET', url: '/auth/session', headers: { cookie: session } })).json()).toEqual({ mode: 'google', signedIn: true, email: 'owner@x2v.co', operator: false });
+      // The list stays operator-only; the page just no longer asks for it.
+      expect((await app.inject({ method: 'GET', url: '/api/agents', headers: { cookie: session } })).statusCode).toBe(403);
     } finally { await app.close(); }
   });
 
