@@ -1556,7 +1556,12 @@ function memoryProposalCard(memory: PersonalMemoryView, done: (work: () => Promi
   return card;
 }
 /** The proposal cards of the open chat. Someone else's open Bot's chat shows none: its proposals go to the Bot's owner. */
-let memoryCardsLoadedAt = 0, memoryCardsChat = '', memoryCardsSignature = '';
+let memoryCardsLoadedAt = 0, memoryCardsChat = '', memoryCardsSignature = '', memoryCardsTriggerSeen = '';
+/** What can bring new cards at once: another chat, a new line in it, or a task reaching another status (a Run ending).
+ * A Run's progress (its steps) cannot, and changes on every refresh while it runs; the 45-second refresh covers the rest. */
+function memoryCardsTrigger(view: ConversationView | undefined): string {
+  return view ? JSON.stringify([view.id, view.messages.at(-1)?.id ?? '', view.tasks.map(task => [task.id, task.status])]) : '';
+}
 async function loadMemoryCards(force = false): Promise<void> {
   const host = document.getElementById('conversation-memory-cards');
   if (!host) return;
@@ -6385,7 +6390,9 @@ function renderConversation(): void {
   select.value = conversation?.id ?? '';
   $('conversation-focus').textContent = `讨论焦点：${conversation?.focusTaskId ? conversationTaskName(conversation.focusTaskId) : '未选择任务（一般讨论）'}`;
   const signature = JSON.stringify(conversation);
-  void loadMemoryCards(signature !== conversationRenderSignature);
+  const memoryTrigger = memoryCardsTrigger(conversation);
+  void loadMemoryCards(memoryTrigger !== memoryCardsTriggerSeen);
+  memoryCardsTriggerSeen = memoryTrigger;
   if (signature !== conversationRenderSignature) {
     conversationRenderSignature = signature ?? '';
     const target = $<HTMLSelectElement>('conversation-target'), previousTarget = target.value;

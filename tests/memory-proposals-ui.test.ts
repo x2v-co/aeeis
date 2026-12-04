@@ -36,4 +36,30 @@ describe('memory proposal cards in a chat', () => {
     await vi.waitFor(() => expect(host().querySelector('[data-memory="mem_wanted"]')).toBeNull());
     expect(doc().getElementById('conversation-status')?.textContent).toContain('不记');
   });
+
+  it('does not fetch the cards again on every progress update of a Run; a status change or a new line does', async () => {
+    const view = fixture('bot') as ReturnType<typeof fixture> & { tasks: Array<Record<string, unknown>> };
+    view.tasks[0] = { ...view.tasks[0], status: 'running', execution: { steps: [{ title: '第 1 步', state: 'current' }] } };
+    let fetched = 0;
+    const h = harness(view, { owned: true, handler(url) {
+      if (url === `/api/memories/proposals?conversation=${encodeURIComponent(view.id)}`) { fetched++; return response({ memories: [] }); }
+    } });
+    start(h.fetch, { local: { 'aeeis.bot': ownedBot.id } }); await ready();
+    await vi.waitFor(() => expect(fetched).toBe(1));
+    const refresh = async (change: () => void) => {
+      change();
+      doc().getElementById('conversation-refresh')!.click();
+      await vi.waitFor(() => expect(doc().getElementById('conversation-status')?.textContent).toContain('已刷新'));
+      doc().getElementById('conversation-status')!.textContent = '';
+      await new Promise(resolve => setTimeout(resolve, 20));
+    };
+    for (let step = 2; step <= 6; step++) {
+      await refresh(() => { view.tasks[0] = { ...view.tasks[0], execution: { steps: [{ title: `第 ${step} 步`, state: 'current' }] } }; });
+    }
+    expect(fetched).toBe(1);
+    await refresh(() => { view.tasks[0] = { ...view.tasks[0], status: 'succeeded', execution: undefined }; });
+    expect(fetched).toBe(2);
+    await refresh(() => { view.messages.push({ id: 'message_new', role: 'user', text: '只记下来', createdAt: '2026-12-04T08:00:00.000Z', route: { status: 'general', reason: 'unassigned', taskIds: [], candidateTaskIds: [], focusEffect: 'keep' } }); });
+    expect(fetched).toBe(3);
+  });
 });
