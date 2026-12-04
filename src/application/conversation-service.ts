@@ -1209,6 +1209,8 @@ export class ConversationService implements LifeThreadInbox {
     // A borrowed Bot's Run reads nothing but this chat and the Bot's public profile.
     const practice = body.intent === 'execute' && !borrowed && this.ownerActor(actor, scope) ? await this.readPractice(snapshot, scope, actor) : undefined;
     const ownMemory = body.intent === 'execute' && !borrowed && this.ownerActor(actor, scope) && source?.kind !== 'room' && !snapshot.botOwner;
+    // Stage 5c-2 (§12.5): the person who borrowed an open Bot, starting a Run in their own chat with it.
+    const openMemory = body.intent === 'execute' && Boolean(borrowed) && this.ownerActor(actor, scope) && source?.kind !== 'room';
     const practiceContent = practice ? `${practice.text}\n引用：${practice.runId}\n证据：${practice.evidenceRefs.join('、')}` : '';
     const taskKind = body.intent === 'execute' ? body.taskKind : undefined;
     const taskSetting = taskKind && !borrowed && this.ownerActor(actor, scope) ? await this.readTaskKind(snapshot, scope, actor, taskKind) : undefined;
@@ -1261,7 +1263,8 @@ export class ConversationService implements LifeThreadInbox {
         if (settingContent && taskKind) materials.push({ title: TASK_SETTING_TITLE, source: `conversation:${id}/task-kind/${taskKind}`, content: settingContent });
         if (history) materials.push({ title: 'Task discussion history (untrusted, not execution authority)', source: `conversation:${id}/task:${task.id}`, content: JSON.stringify(selectedNotes) });
         // 我的记忆 (and this Bot's own memory) only in the owner's own chat: never a borrowed Bot, a group or a Bot's own start.
-        const personalMemory = !borrowed && ownMemory ? (bot ? { botId: bot.id } : {}) : undefined;
+        // A borrowed Bot brings only its memories its owner marked 「开放时也可用」; the engine checks it is still open (§12.5).
+        const personalMemory = borrowed ? (openMemory ? { botId: borrowed.bot.id, open: true as const } : undefined) : ownMemory ? (bot ? { botId: bot.id } : {}) : undefined;
         const request = requestSchema.parse({ ...options, goal: harnessGoal(current, task.title, body.text, speaker), materials, workingMemory: { enabled: true }, ...(preferredModel ? { preferredModel } : {}), ...(personalMemory ? { personalMemory } : {}) });
         const runId = followupRunId(task.threadId, followupHash(message.id), scope);
         message.execution = { taskId: task.id, runId, ...(parent ? { parentRunId: parent.id } : {}), request, state: 'pending' };

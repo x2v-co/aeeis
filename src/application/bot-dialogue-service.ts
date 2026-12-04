@@ -34,6 +34,8 @@ export class BotDialogueService {
   openBots?: OpenBots;
   /** 我的记忆 and this Bot's memory for replies in the owner's own chat (memory design stage 5a). A failed read means no memory. */
   memorySummary?: (scope: Ownership, botId: string | undefined) => Promise<{ content: string }>;
+  /** Stage 5c-2 (§12.5): a borrowed Bot's memories its owner marked 「开放时也可用」; undefined when it is not open. */
+  openMemorySummary?: (requester: Ownership, botId: string) => Promise<{ content: string } | undefined>;
   /** Stage 5b: a private chat had a new line; its Bot may propose memories once it has been quiet a while. */
   afterReply?: (scope: Ownership, conversationId: string, messageId: string) => Promise<void>;
   constructor(readonly store: BotDialogueStore, private readonly conversations: ConversationService,
@@ -343,8 +345,12 @@ export class BotDialogueService {
         const memory = ownChat && this.memorySummary
           ? (await this.memorySummary(scope, bot.id === 'aeeis' ? undefined : bot.id).catch(error => { console.error('AEEIS memory summary unavailable for a reply', error instanceof Error ? error.message : error); return undefined; }))?.content
           : undefined;
+        // A borrowed Bot brings only what its owner marked 「开放时也可用」, never the owner's own memory (§12.5).
+        const openMemory = borrowed && this.openMemorySummary
+          ? (await this.openMemorySummary(scope, borrowed.bot.id).catch(error => { console.error('AEEIS open Bot memory unavailable for a reply', error instanceof Error ? error.message : error); return undefined; }))?.content
+          : undefined;
         const input = borrowed
-          ? { bot: publicBotProfile(borrowed.bot, borrowed.open), borrowedBy: { note: `这位 Bot 属于${await this.openBots!.ownerName(borrowed.bot.owner, scope.tenantId)}，对方开放给了现在说话的人（user）。只照背景回答这个人；你不知道主人的其他事，也不替主人做决定。` }, tasks: current.tasks.slice(-20).map(task => task.title), transcript_untrusted: transcript }
+          ? { bot: publicBotProfile(borrowed.bot, borrowed.open), borrowedBy: { note: `这位 Bot 属于${await this.openBots!.ownerName(borrowed.bot.owner, scope.tenantId)}，对方开放给了现在说话的人（user）。只照背景回答这个人；你不知道主人的其他事，也不替主人做决定。` }, ...(openMemory ? { memory_untrusted: openMemory } : {}), tasks: current.tasks.slice(-20).map(task => task.title), transcript_untrusted: transcript }
           : { bot: ownBotInput(bot), ...(team.length ? { team } : {}), standingInstruction: current.standingInstruction, ...(memory ? { memory_untrusted: memory } : {}), tasks: current.tasks.slice(-20).map(task => task.title), transcript_untrusted: transcript };
         const raw = await complete(input, key, used => { tokens += used; });
         if (!raw || typeof raw !== 'object' || !('reply' in raw) || typeof raw.reply !== 'string' || !raw.reply.trim()) throw new Conflict('Invalid Bot reply');

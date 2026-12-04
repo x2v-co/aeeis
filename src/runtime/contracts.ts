@@ -106,8 +106,11 @@ export const requestSchema = z.object({
   /** The owner's Work Grant this Run works under. Plans inside it need no approval; it cannot be combined with executionReview. */
   workGrantId: z.string().regex(/^wg_[a-f0-9]{32}$/).optional(),
   /** Bring the owner's memory summary (我的记忆, and this Bot's memory when `botId` is one of the owner's Bots). Only
-   * the owner's own memories can ever be read: the engine reads them in the Run owner's scope. */
-  personalMemory: z.object({ botId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/).optional() }).strict().optional(),
+   * the owner's own memories can ever be read: the engine reads them in the Run owner's scope. With `open`, `botId` is
+   * someone else's Bot opened to the Run's owner, and only that Bot's memories marked 「开放时也可用」 come: the engine
+   * checks the Bot is open to this person when the Run is created (stage 5c, §12.5). */
+  personalMemory: z.object({ botId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/).optional(), open: z.literal(true).optional() }).strict()
+    .refine(value => !value.open || Boolean(value.botId), 'open needs botId').optional(),
 }).strict();
 export const nodeSchema = z.object({
   id: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
@@ -239,6 +242,12 @@ export interface PersonalMemoryManifest {
   botId?: string;
   /** The memory could not be read when the Run was created; it started without it. */
   unavailable?: boolean;
+  /**
+   * Stage 5c (§12.5): a borrowed open Bot's Run carries that Bot's memories its owner marked 「开放时也可用」. This is
+   * the Bot's owner (same tenant), whose memories they are: recall and use are recorded there, and the Run's own
+   * owner sees counts only.
+   */
+  openOwner?: string;
   /** Only in views for someone other than the owner, where the lists are empty. */
   selectedCount?: number;
   omittedCount?: number;

@@ -277,7 +277,8 @@ describe('「记住」 in a chat, the Run, and who sees what (§10)', () => {
     const sent = await f.say('bob', borrowed, { text: '查一下', newTask: { title: '查资料' }, intent: 'execute' });
     expect(sent.statusCode, sent.body).toBe(202);
     const theirs = await f.runs.get(sent.json().runId, bob);
-    expect(theirs.context).not.toHaveProperty('personalMemory');
+    // Stage 5c-2: only memories alice marked 「开放时也可用」 come, and none is.
+    expect(theirs.context.personalMemory).toMatchObject({ openOwner: 'alice', selected: [], omitted: [] });
     expect(JSON.stringify(theirs)).not.toMatch(/PRIVATE/);
     // Bob's ordinary chat replies carry none of alice's memory either.
     await f.say('bob', borrowed, { text: '你知道什么', unassigned: true, intent: 'discuss' });

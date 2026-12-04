@@ -275,6 +275,7 @@ export function redactRunEvents<T extends { data?: Record<string, unknown> }>(ru
   return changed ? next : events as T[];
 }
 export function withoutWorkingMemoryPayloads(run: AgentRun): AgentRun {
+  if (carriesOthersMemory(run)) run = withoutPersonalMemory(run);
   const events = redactRunEvents(run, run.events);
   if (!run.workingMemory) return events === run.events ? run : { ...run, events };
   const { workingMemory: _memory, reconciledModelCall: _reconciled, ...rest } = run;
@@ -289,12 +290,15 @@ export function withoutWorkingMemoryPayloads(run: AgentRun): AgentRun {
   };
 }
 /**
- * The Run as someone other than its owner sees it: how many of the owner's memories it used and left out, never which
- * ones or what they say (memory design §5). The summary source is taken out.
+ * The Run without the memories it carried: how many it used and left out, never which ones or what they say (memory
+ * design §5). The summary source is taken out, `memory.recall` results become a count (stage 5c), and model inputs go,
+ * since every executor and planner input holds the summary. For someone other than the Run's owner, and for the person
+ * who borrowed an open Bot, whose Run carried that Bot owner's memories (§12.5).
  */
 export function withoutPersonalMemory(run: AgentRun): AgentRun {
   const memory = run.context.personalMemory;
-  if (!memory && !run.context.sources.some(source => source.kind === 'personal-memory')) return run;
+  const recalled = run.steps.some(step => step.observations.some(observation => observation.tool === 'memory.recall'));
+  if (!memory && !recalled && !run.context.sources.some(source => source.kind === 'personal-memory')) return run;
   const { personalMemory: _lists, ...context } = run.context;
   return {
     ...run,
@@ -303,7 +307,17 @@ export function withoutPersonalMemory(run: AgentRun): AgentRun {
       sources: context.sources.filter(source => source.kind !== 'personal-memory'),
       ...(memory ? { personalMemory: { budgetTokens: memory.budgetTokens, usedTokens: memory.usedTokens, selected: [], omitted: [], selectedCount: memory.selected.length, omittedCount: memory.omitted.length, ...(memory.unavailable ? { unavailable: true } : {}) } } : {}),
     },
+    steps: recalled ? run.steps.map(step => ({ ...step, observations: step.observations.map(observation => observation.tool === 'memory.recall' ? { ...observation, argument: '', result: recallCount(observation.result) } : observation) })) : run.steps,
+    calls: run.calls.map(call => { if (!call.modelRequest) return call; const { modelRequest: _request, ...rest } = call; return rest; }),
   };
+}
+function recallCount(result: unknown): { omitted: true; found: number } {
+  const found = result && typeof result === 'object' && Array.isArray((result as { results?: unknown }).results) ? (result as { results: unknown[] }).results.length : 0;
+  return { omitted: true, found };
+}
+/** A Run that carried someone else's memories (a borrowed open Bot's, §12.5): its own owner sees counts only too. */
+export function carriesOthersMemory(run: AgentRun): boolean {
+  return Boolean(run.context.personalMemory?.openOwner);
 }
 export function sharedRunView(run: AgentRun) {
   run = withoutPersonalMemory(run);

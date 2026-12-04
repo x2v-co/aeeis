@@ -41,7 +41,7 @@ import { claimDigest, type BrainAudit, type BrainClaim, type BrainPersistence, t
 import type { AeeisService } from '../application/aeeis-service.js';
 import { parseActivationChange, type ActiveEvolution, type EvolutionSnapshotProvider } from '../evolution-activation.js';
 import { DailyQuotaExceeded, MemberSuspended, SUSPENDED_NOTE, type PersonQuotaPort } from '../person-quota.js';
-import { MEMORY_RECALL_CALLS_PER_TASK, MEMORY_SUMMARY_TITLE, MEMORY_SUMMARY_TOKENS, type MemoryRecall, type MemorySummary } from '../personal-memories.js';
+import { MEMORY_RECALL_CALLS_PER_TASK, MEMORY_SUMMARY_TITLE, MEMORY_SUMMARY_TOKENS, OPEN_MEMORY_TOKENS, type MemoryRecall, type MemorySummary } from '../personal-memories.js';
 import { globalBudgetReconciliationSchema, normalizeUsd, type GlobalBudgetLedger, type GlobalBudgetReservation, type GlobalBudgetSelector, type GlobalBudgetSelection, type GlobalBudgetUsage } from '../global-budget.js';
 import { escapeMaterialRef, materialContentHash, materialQueryTerms, materialExcerpt, materialFormat, materialForModel, presentedMaterials, readMaterialPage, isSmallTabularSource } from './materials.js';
 import { CsvQueryInputError, queryCsvSource } from './csv-query.js';
@@ -517,8 +517,13 @@ export interface PersonalMemoryReader {
   summary(scope: { owner: string; tenantId: string }, options: { botId?: string }): Promise<MemorySummary>;
   /** Stage 5c: these went into a Run's summary (best effort; never throws). */
   recordSelected?(scope: { owner: string; tenantId: string }, memoryIds: readonly string[]): Promise<void>;
-  /** Stage 5c `memory.recall` over the ids the Run could use when it started. */
-  recall?(scope: { owner: string; tenantId: string }, input: { allowed: readonly string[]; inSummary: readonly string[]; query: string; limit: number }): Promise<MemoryRecall>;
+  /** Stage 5c `memory.recall` over the ids the Run could use when it started (only that Bot's, for an open Bot's Run). */
+  recall?(scope: { owner: string; tenantId: string }, input: { allowed: readonly string[]; inSummary: readonly string[]; query: string; limit: number; openBotId?: string }): Promise<MemoryRecall>;
+  /**
+   * Stage 5c (§12.5): the summary of a Bot opened to `requester`, from its memories marked 「开放时也可用」, and whose
+   * they are. Undefined when the Bot is not open to this person.
+   */
+  openSummary?(requester: { owner: string; tenantId: string }, botId: string): Promise<{ owner: string; summary: MemorySummary } | undefined>;
 }
 export type CreateRunCheckpoint = <T>(stage: string, operation: () => Promise<T>) => Promise<T>;
 
@@ -1474,20 +1479,31 @@ export class AgentEngine {
     // 我的记忆 and the Bot's memory: picked now and frozen with the Run; a later change waits for the next Run.
     let personalMemory: PersonalMemoryManifest | undefined;
     if (request.personalMemory && this.personalMemory) {
-      // A memory store that cannot be read never stops the Run: it starts without memory and says so.
-      const read = await prepare('personal-memory', async (): Promise<MemorySummary | { unavailable: true }> => {
-        try { return await this.personalMemory!.summary({ owner, tenantId }, request.personalMemory!.botId ? { botId: request.personalMemory!.botId } : {}); }
+      const wanted = request.personalMemory;
+      // A memory store that cannot be read never stops the Run: it starts without memory and says so. A Bot that is not
+      // open to this person (any more) brings nothing.
+      const read = await prepare('personal-memory', async (): Promise<(MemorySummary & { openOwner?: string }) | { unavailable: true } | { closed: true }> => {
+        try {
+          if (wanted.open) {
+            const found = wanted.botId ? await this.personalMemory!.openSummary?.({ owner, tenantId }, wanted.botId) : undefined;
+            return found ? { ...found.summary, openOwner: found.owner } : { closed: true };
+          }
+          return await this.personalMemory!.summary({ owner, tenantId }, wanted.botId ? { botId: wanted.botId } : {});
+        }
         catch (error) { console.error('AEEIS memory summary unavailable; the Run starts without it', error instanceof Error ? error.message : error); return { unavailable: true }; }
       });
-      const summary: MemorySummary = 'unavailable' in read ? { budgetTokens: MEMORY_SUMMARY_TOKENS, usedTokens: 0, selected: [], omitted: [], content: '' } : read;
-      let sourceId: string | undefined;
-      if (summary.content) {
-        sourceId = id('source');
-        sources.push({ id: sourceId, title: MEMORY_SUMMARY_TITLE, content: summary.content, source: `personal-memory:${request.personalMemory.botId ?? 'person'}`, hash: digest(summary.content), contentHash: materialContentHash(summary.content), kind: 'personal-memory', untrusted: true, classification: request.privacy });
+      if (!('closed' in read)) {
+        const summary: MemorySummary = 'unavailable' in read ? { budgetTokens: wanted.open ? OPEN_MEMORY_TOKENS : MEMORY_SUMMARY_TOKENS, usedTokens: 0, selected: [], omitted: [], content: '' } : read;
+        const openOwner = 'openOwner' in read ? read.openOwner : undefined;
+        let sourceId: string | undefined;
+        if (summary.content) {
+          sourceId = id('source');
+          sources.push({ id: sourceId, title: MEMORY_SUMMARY_TITLE, content: summary.content, source: wanted.open ? `personal-memory:open:${wanted.botId}` : `personal-memory:${wanted.botId ?? 'person'}`, hash: digest(summary.content), contentHash: materialContentHash(summary.content), kind: 'personal-memory', untrusted: true, classification: request.privacy });
+        }
+        personalMemory = { budgetTokens: summary.budgetTokens, usedTokens: summary.usedTokens, selected: summary.selected, omitted: summary.omitted, ...('unavailable' in read ? { unavailable: true } : {}), ...(sourceId ? { sourceId } : {}), ...(wanted.botId ? { botId: wanted.botId } : {}), ...(openOwner ? { openOwner } : {}) };
+        // Stage 5c: what went into the summary counts as used for review, not for ranking; an open Bot's, on its owner's memories.
+        if (summary.selected.length) await this.personalMemory.recordSelected?.({ owner: openOwner ?? owner, tenantId }, summary.selected.map(entry => entry.id));
       }
-      personalMemory = { budgetTokens: summary.budgetTokens, usedTokens: summary.usedTokens, selected: summary.selected, omitted: summary.omitted, ...('unavailable' in read ? { unavailable: true } : {}), ...(sourceId ? { sourceId } : {}), ...(request.personalMemory.botId ? { botId: request.personalMemory.botId } : {}) };
-      // Stage 5c: what went into the summary counts as used for review, not for ranking.
-      if (summary.selected.length) await this.personalMemory.recordSelected?.({ owner, tenantId }, summary.selected.map(entry => entry.id));
     }
     let memoryManifest: Awaited<ReturnType<AeeisService['createContextManifest']>> | undefined;
     if (request.goalId && this.domain) {
@@ -3013,8 +3029,10 @@ export class AgentEngine {
         if (live.observations.filter(item => item.tool === 'memory.recall').length >= MEMORY_RECALL_CALLS_PER_TASK) { refuse('memory_recall_limit', `Nothing was read: memory.recall is limited to ${MEMORY_RECALL_CALLS_PER_TASK} calls per task. Continue with what you have.`); return; }
         let found: MemoryRecall;
         try {
-          found = await this.personalMemory!.recall!({ owner: current.owner, tenantId: current.tenantId ?? 'local' }, {
-            allowed: [...memory.selected, ...memory.omitted].map(entry => entry.id), inSummary: memory.selected.map(entry => entry.id), query: decision.argument, limit: decision.limit ?? 5 });
+          // An open Bot's Run searches that Bot's memories, which belong to its owner (§12.5).
+          found = await this.personalMemory!.recall!({ owner: memory.openOwner ?? current.owner, tenantId: current.tenantId ?? 'local' }, {
+            allowed: [...memory.selected, ...memory.omitted].map(entry => entry.id), inSummary: memory.selected.map(entry => entry.id), query: decision.argument, limit: decision.limit ?? 5,
+            ...(memory.openOwner && memory.botId ? { openBotId: memory.botId } : {}) });
         } catch (error) {
           console.error('AEEIS memory recall unavailable', error instanceof Error ? error.message : error);
           refuse('memory_unavailable', 'Nothing was read: long-term memory is unavailable right now. Continue without it.'); return;
