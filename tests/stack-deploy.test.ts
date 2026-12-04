@@ -8,22 +8,36 @@ import { expect, test } from 'vitest';
 
 const execute = promisify(execFile);
 
-test('production stack deployment, online backup, notifications and systemd paths', async () => {
-  const { stdout: output } = await execute('bash', [resolve('deploy/stack/bin/selftest.sh')], {
-    encoding: 'utf8', timeout: 300_000, killSignal: 'SIGKILL',
-    // selftest.sh is hermetic but CPU-bound (~45s alone: hundreds of fake docker/python spawns);
-    // under parallel vitest load on small hosts it exceeded 60s. Budget generously.
-    // Exercise root-run containers mounting a checkout owned by the host user.
-    env: { ...process.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: '1' },
-  }).catch((error: Error & { stdout?: string; stderr?: string }) => {
-    throw new Error(`${error.message}\nstdout:\n${error.stdout ?? ''}\nstderr:\n${error.stderr ?? ''}`, { cause: error });
-  });
-  expect(output).toContain('replay gate, startup gate, secrets restart and stack state isolation passed');
-  expect(output).toContain('git commit build, label/tag fallback, env precedence and restart persistence passed');
-  expect(output).toContain('post-pull startup metadata and unlabeled image environment preservation passed');
-  expect(output).toContain('old release images, build cache and free-space refusal passed');
-  expect(output).toContain('online atomic backups, failure exits, retention, notifications and configurable systemd paths passed');
-}, 310_000);
+// selftest.sh is hermetic but spawn-bound: about 1,500 fake docker/python processes, about 4.5 min in one go on a Mac.
+// Its five parts keep their own temporary state, so they run side by side; the slowest takes about 1.5 min alongside the others.
+const STACK_SELFTEST_PARTS: Record<string, string[]> = {
+  guards: ['project/volume guards, pull failures, offline transport and registry fallback passed'],
+  gates: ['replay gate and startup gate passed'],
+  state: ['secrets restart and stack state isolation passed'],
+  release: [
+    'git commit build, label/tag fallback, env precedence and restart persistence passed',
+    'post-pull startup metadata and unlabeled image environment preservation passed',
+    'old release images, build cache and free-space refusal passed',
+  ],
+  backup: ['online atomic backups, failure exits, retention, notifications and configurable systemd paths passed'],
+};
+for (const [part, passed] of Object.entries(STACK_SELFTEST_PARTS)) {
+  test.concurrent(`production stack selftest: ${part}`, async () => {
+    const { stdout: output } = await execute('bash', [resolve('deploy/stack/bin/selftest.sh')], {
+      encoding: 'utf8', timeout: 300_000, killSignal: 'SIGKILL',
+      // Exercise root-run containers mounting a checkout owned by the host user.
+      env: { ...process.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: '1', AEEIS_SELFTEST_PART: part },
+    }).catch((error: Error & { stdout?: string; stderr?: string }) => {
+      throw new Error(`${error.message}\nstdout:\n${error.stdout ?? ''}\nstderr:\n${error.stderr ?? ''}`, { cause: error });
+    });
+    for (const line of passed) expect(output).toContain(line);
+  }, 310_000);
+}
+
+test('production stack selftest refuses an unknown part', async () => {
+  await expect(execute('bash', [resolve('deploy/stack/bin/selftest.sh')], { env: { ...process.env, AEEIS_SELFTEST_PART: 'everything' } }))
+    .rejects.toMatchObject({ stderr: expect.stringContaining('AEEIS_SELFTEST_PART must be') });
+});
 
 test('container release metadata reaches both stack services without empty env_file overrides', () => {
   const stack = parse(readFileSync('deploy/stack/compose.yml', 'utf8'), { merge: true });

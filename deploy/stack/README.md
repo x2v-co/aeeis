@@ -527,7 +527,9 @@ Local upstream tarballs can be retagged for TCR without network access.
 
 Run `./bin/selftest.sh` for the mocked deployment, online backup, notification
 and systemd checks (including `systemd-analyze verify` when available).
-The normal `npm run verify` unit tests also run this selftest.
+The normal `npm run verify` unit tests also run this selftest, as five parts side by
+side; `AEEIS_SELFTEST_PART=guards|gates|state|release|backup ./bin/selftest.sh`
+runs one of them (each has its own temporary state).
 
 ## Fixture smoke in CI only
 

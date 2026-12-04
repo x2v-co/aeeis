@@ -192,6 +192,12 @@ PY
 }
 guard() { bash -euo pipefail -c '. "$1/bin/_lib.sh"; stack_guard' guard "$STACK_DIR"; }
 deploy() { AEEIS_DEPLOY_IMAGE=aeeis:test "$STACK_DIR/bin/deploy.sh" --env-file "$AEEIS_ENV_FILE" --no-build; }
+# AEEIS_SELFTEST_PART runs one independent part (guards, gates, state, release or backup), each with its own temporary state,
+# so the unit suite can run them side by side. Default: all of them, in order.
+selftest_part="${AEEIS_SELFTEST_PART:-all}"
+case "$selftest_part" in all|guards|gates|state|release|backup) ;; *) echo "AEEIS_SELFTEST_PART must be all, guards, gates, state, release or backup" >&2; exit 2 ;; esac
+part() { [[ "$selftest_part" == all || "$selftest_part" == "$1" ]]; }
+if part guards; then
 reset_fake
 # Legacy name collision (including configurable legacy names).
 # An explicit sed backup suffix works on BSD/macOS and GNU; EXIT removes backups.
@@ -286,6 +292,9 @@ python3 - <<'PYTEST'
 import json,os
 assert not any(a[0]=='pull' for a in map(json.loads,open(os.environ['FAKE_LOG'])))
 PYTEST
+echo 'stack selftest: project/volume guards, pull failures, offline transport and registry fallback passed'
+fi
+if part gates; then
 # Gate is exercised through deploy, including failure after a success marker.
 for mode in list-fail malformed empty-output export-fail replay-fail no-marker; do
   reset_fake
@@ -325,6 +334,9 @@ assert len(gate)==1, calls
 assert not any(a[0]=='compose' and 'up' in a and a[-1]!='netns' for a in calls), calls
 assert not any(a[0]=='compose' and any(x in a for x in ['stop','down','restart']) for a in calls), calls
 PY
+echo 'stack selftest: replay gate and startup gate passed'
+fi
+if part state; then
 # Per-stack selection and backward-compatible legacy reads.
 unset AEEIS_CURRENT_FILE
 printf 'AEEIS_STACK=aeeis-cn-prod\nAEEIS_IMAGE=aeeis:legacy\nAEEIS_BUILD_ID=aeeis-cn-prod-old\n' > "$STACK_DIR/.current.env"
@@ -387,7 +399,14 @@ python3 - <<'PY'
 import json,os
 assert not any(a[0] in ('pull','run','build') for a in map(json.loads, open(os.environ['FAKE_LOG']))), 'refused before pulling or the replay gate'
 PY
-echo 'stack selftest: project/volume guards, pull failures, offline transport, registry fallback, replay gate, startup gate, secrets restart and stack state isolation passed'
+echo 'stack selftest: secrets restart and stack state isolation passed'
+fi
+if part release; then
+if [[ "$selftest_part" == release ]]; then
+  # What the state part leaves behind and the release part reads: the drill stack, state files in STACK_DIR.
+  unset AEEIS_CURRENT_FILE
+  sed -i.bak 's/AEEIS_STACK=aeeis-cn-prod/AEEIS_STACK=aeeis-drill/' "$AEEIS_ENV_FILE"
+fi
 
 # Release identity: explicit shell > selected env file > image label > hex tag.
 # The old state SHA must never leak into a new --no-build deployment.
@@ -502,7 +521,9 @@ expect_failure env AEEIS_DEPLOY_MIN_FREE_GB=lots AEEIS_DEPLOY_IMAGE=aeeis:test "
 no_container_mutation
 rm -f "$STACK_DIR/.current.aeeis-other.env"
 echo 'stack selftest: old release images, build cache and free-space refusal passed'
+fi
 
+if part backup; then
 # Run the real backup entrypoints with fake Docker and PostgreSQL clients.
 # The backup container has mv -T; macOS does not. Preserve its atomic rename
 # semantics on the same filesystem, only on the fake container's PATH.
@@ -850,3 +871,4 @@ else
   echo 'stack selftest: skipping systemd-analyze verification (dependency absent); unit command checks passed'
 fi
 echo 'stack selftest: online atomic backups, failure exits, retention, notifications and configurable systemd paths passed'
+fi
