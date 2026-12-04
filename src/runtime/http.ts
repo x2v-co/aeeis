@@ -771,7 +771,10 @@ export function buildApp(options: Options) {
   app.get('/auth/session', async request => {
     if (!googleSignIn) return { mode: 'token' };
     const session = await googleSignIn.session(request.headers.cookie);
-    return session ? { mode: 'google', signedIn: true, email: session.email } : { mode: 'google', signedIn: false };
+    if (!session) return { mode: 'google', signedIn: false };
+    // Whether installation-wide views (agents, skills, knowledge) are this person's to read, so the page skips them otherwise.
+    const principal = await resolvePrincipal(undefined, request.headers.cookie);
+    return { mode: 'google', signedIn: true, email: session.email, operator: principal?.roles.includes('operator') === true };
   });
   if (googleSignIn) {
     app.get(GOOGLE_START_PATH, async (request, reply) => {

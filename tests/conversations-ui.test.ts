@@ -4986,6 +4986,16 @@ describe('Google sign-in on the page', () => {
     expect(el('access-panel').hidden).toBe(true);
     expect(el('signin-email').textContent).toBe('owner@x2v.co');
     expect(h.fetch.mock.calls.some(([, request]) => request?.headers?.authorization)).toBe(false);
+    // The server did not say this person is not an operator, so the page still lists agents.
+    expect(h.fetch.mock.calls.some(([url]) => String(url).startsWith('/api/agents'))).toBe(true);
+  });
+
+  it('does not ask for the operator-only agent list when the signed-in person is not an operator', async () => {
+    const h = harness(fixture(), { handler: url => url === '/auth/session' ? response({ mode: 'google', signedIn: true, email: 'member@x2v.co', operator: false }) : undefined });
+    start(h.fetch);
+    await ready();
+    expect(h.fetch.mock.calls.some(([url]) => String(url).startsWith('/api/runs'))).toBe(true);
+    expect(h.fetch.mock.calls.some(([url]) => String(url).startsWith('/api/agents'))).toBe(false);
   });
 });
 

@@ -281,6 +281,8 @@ const BOT_COLORS = ['#171717', '#6b4a32', '#b42318', '#c2410c', '#a16207', '#176
 const DEMO_BOTS: RosterBot[] = STARTER_BOTS.map(bot => ({ id: bot.id, name: bot.name, note: bot.role, demo: true }));
 let agentSummaries: AgentSummary[] = [];
 let agentsLoaded = false;
+/** False when the signed-in person is not an installation operator: the page then skips operator-only lists (/api/agents). */
+let operatorView = true;
 let ownedBotRecords: RosterBot[] = [];
 /** The server lets Bots reply, propose and hand off on their own. */
 let botsActive = false;
@@ -2055,7 +2057,7 @@ function showSignInGate(): void {
 /** Ask the server how this page signs in. With Google sign-in, show who is signed in, or the sign-in screen;
  * returns whether the page may go on to load. A server without /auth/session uses the access token. */
 async function prepareSignIn(): Promise<boolean> {
-  let session: { mode?: string; signedIn?: boolean; email?: string } | undefined;
+  let session: { mode?: string; signedIn?: boolean; email?: string; operator?: boolean } | undefined;
   try {
     const response = await fetch('/auth/session', { headers: { accept: 'application/json' } });
     session = response.ok ? JSON.parse(await response.text()) as typeof session : undefined;
@@ -2067,6 +2069,7 @@ async function prepareSignIn(): Promise<boolean> {
   $('signin-panel').hidden = false;
   if (!session.signedIn) { showSignInGate(); return false; }
   $('signin-email').textContent = session.email ?? '';
+  operatorView = session.operator !== false;
   return true;
 }
 const SERVER_ERROR_LABELS: Record<string, string> = {
@@ -8966,7 +8969,7 @@ async function refresh(background = false): Promise<void> {
   const slow = full
     ? Promise.all([
       api<EvolutionSummary[]>('/evolution/candidates?limit=50'), api<ImprovementSignalSummary[]>('/evolution/signals?limit=50').catch(() => []),
-      api<{ items: CompetitionSummary[] }>('/collaborations/competitions/page?limit=12').then(page => page.items), api<{ items: DebateSummary[] }>('/collaborations/debates/page?limit=12').then(page => page.items), api<ProjectionSummary[]>('/collaborations/projections?limit=12'), api<AgentSummary[]>('/agents?limit=50').catch(() => []),
+      api<{ items: CompetitionSummary[] }>('/collaborations/competitions/page?limit=12').then(page => page.items), api<{ items: DebateSummary[] }>('/collaborations/debates/page?limit=12').then(page => page.items), api<ProjectionSummary[]>('/collaborations/projections?limit=12'), (operatorView ? api<AgentSummary[]>('/agents?limit=50').catch(() => []) : Promise.resolve<AgentSummary[]>([])),
       api<TriggerPolicySummary[]>('/collaborations/triggers/policies?limit=12').catch(() => []), api<TriggerDecisionSummary[]>('/collaborations/triggers/decisions?limit=20').catch(() => []), api<ReminderPage>(`/reminders/page?limit=20${reminderQuery}`).catch(() => ({ items: [] } as ReminderPage)),
     ]).then(([candidates, signals, competitions, debates, projections, agents, triggerPolicies, triggerDecisions, reminderPage]) => ({ candidates, signals, competitions, debates, projections, agents, triggerPolicies, triggerDecisions, reminderPage }))
     : Promise.resolve(slowLists!);
