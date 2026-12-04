@@ -780,13 +780,13 @@ setDetailsMode(detailsMode);
   setDetailsMode(!detailsMode, { reveal: true });
   if (detailsMode) {
     setFocusMode(false);
-    $('new-run-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    revealSetting('new-run-panel');
   }
 });
 function openConfiguration(): void {
   setDetailsMode(true, { reveal: true });
   setFocusMode(false);
-  $('access-panel')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  revealSetting('access-panel', 'center');
   window.requestAnimationFrame(() => $<HTMLInputElement>('token')?.focus());
 }
 ($('config-action') as HTMLButtonElement | null)?.addEventListener('click', () => {
@@ -915,8 +915,8 @@ document.querySelectorAll<HTMLAnchorElement>('nav.workbench-nav a').forEach(link
       $('run-workspace')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       return;
     }
-    if (target === 'setup') setDetailsMode(true, { reveal: true });
-    else setComputerOpen(true, target);
+    if (target === 'setup') { setDetailsMode(true, { reveal: true }); revealSetting(href.slice(1)); return; }
+    setComputerOpen(true, target);
     window.requestAnimationFrame(() => document.querySelector<HTMLElement>(href)?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
   });
 });
@@ -973,7 +973,6 @@ $('action-policy-add')?.addEventListener('submit', event => {
   if (!ref) { input?.focus(); return; }
   void changeActionPolicy({ add: { list, ref } }, `已把 ${ref} 加到「${list === 'allow' ? '允许' : '阻止'}」。下一件 Run 开始生效。`).then(() => { if (input) input.value = ''; });
 });
-document.querySelector<HTMLAnchorElement>('nav.settings-index a[href="#settings-actions"]')?.addEventListener('click', () => { void loadActionPolicy(); });
 interface WorkGrantView {
   grantId: string; title: string; tools: string[]; agents: string[]; connectors?: string[]; expiresAt: string; runCount: number;
   state: 'active' | 'revoked' | 'expired' | 'exhausted'; remaining: { tokens?: number; moneyUsd?: number };
@@ -1055,7 +1054,6 @@ $('work-grant-add')?.addEventListener('submit', event => {
     await loadWorkGrants();
   }).catch(error => { if (note) note.textContent = errorMessage(error); });
 });
-document.querySelector<HTMLAnchorElement>('nav.settings-index a[href="#settings-grants"]')?.addEventListener('click', () => { void loadWorkGrants(); });
 void loadWorkGrants();
 void loadActionPolicy();
 /** Settings → 成员: the people of this tenant (stage 3a), their status, administrators and invites (stage 4a). An
@@ -1487,7 +1485,6 @@ $('member-invite-copy')?.addEventListener('click', () => {
   const copy = $('member-invite-copy');
   void navigator.clipboard?.writeText(inviteSentence()).then(() => { if (copy) copy.textContent = '已复制'; }).catch(() => { if (copy) copy.textContent = '复制不了，请手动选中'; });
 });
-document.querySelector<HTMLAnchorElement>('nav.settings-index a[href="#settings-members"]')?.addEventListener('click', () => { void loadMembers(); });
 void loadMembers();
 // 我的记忆 and each Bot's 记忆 (stage 5a). The owner writes, revises, pins and retracts; the server checks everything.
 interface PersonalMemoryView { id: string; rootId: string; version: number; scopeRef: string; status: 'candidate' | 'active' | 'superseded' | 'retracted'; kind: 'fact' | 'preference' | 'practice'; text: string; priority: 'pinned' | 'normal'; bots?: string[]; validUntil?: string; sourceRefs: string[]; lastUsedAt?: string; useCount: number; lastSelectedAt?: string; lastRecalledAt?: string; audience?: 'owner' | 'open'; stale?: true; createdAt: string; updatedAt: string; retractReason?: string; expired: boolean;
@@ -1772,15 +1769,48 @@ function loadMyMemory(): void {
   const host = $('memory-panel');
   if (host) renderMemoryPanel(host);
 }
-document.querySelector<HTMLAnchorElement>('nav.settings-index a[href="#settings-memory"]')?.addEventListener('click', () => { loadMyMemory(); });
 loadMyMemory();
-// The Settings page's own index: jump within the open pane without changing the URL.
-document.querySelectorAll<HTMLAnchorElement>('nav.settings-index a').forEach(link => {
-  link.addEventListener('click', event => {
+// Settings is split into tabs; the last one chosen is kept in this browser.
+type SettingsTab = 'account' | 'memory' | 'members' | 'permissions' | 'advanced';
+const SETTINGS_TABS: readonly SettingsTab[] = ['account', 'memory', 'members', 'permissions', 'advanced'];
+function isSettingsTab(value: string | null | undefined): value is SettingsTab { return SETTINGS_TABS.includes(value as SettingsTab); }
+let settingsTab: SettingsTab = isSettingsTab(localStorage.getItem('aeeis.settings-tab')) ? localStorage.getItem('aeeis.settings-tab') as SettingsTab : 'account';
+/** Show one Settings tab. With `load`, re-read what that tab lists, as the old index links did. */
+function showSettingsTab(tab: SettingsTab, options?: { load?: boolean; focus?: boolean }): void {
+  settingsTab = tab;
+  localStorage.setItem('aeeis.settings-tab', tab);
+  document.querySelectorAll<HTMLElement>('[data-settings-tab]').forEach(panel => { panel.hidden = panel.dataset.settingsTab !== tab; });
+  document.querySelectorAll<HTMLButtonElement>('[data-settings-tab-button]').forEach(button => {
+    const selected = button.dataset.settingsTabButton === tab;
+    button.setAttribute('aria-selected', String(selected));
+    button.classList.toggle('is-selected', selected);
+    button.tabIndex = selected ? 0 : -1;
+    if (selected && options?.focus) button.focus();
+  });
+  if (!options?.load) return;
+  if (tab === 'memory') loadMyMemory();
+  if (tab === 'members') void loadMembers();
+  if (tab === 'permissions') { void loadActionPolicy(); void loadWorkGrants(); }
+}
+/** Open the Settings tab that holds this element, then bring it into view. */
+function revealSetting(id: string, block: ScrollLogicalPosition = 'start'): void {
+  const target = $(id);
+  const panel = target?.closest<HTMLElement>('[data-settings-tab]');
+  if (panel && isSettingsTab(panel.dataset.settingsTab)) showSettingsTab(panel.dataset.settingsTab);
+  // A folded panel would hide what the link points at: unfold it the way its own button does.
+  target?.closest<HTMLElement>('.advanced-panel.collapsed')?.querySelector<HTMLButtonElement>(':scope > .panel-toggle')?.click();
+  window.requestAnimationFrame(() => target?.scrollIntoView({ behavior: 'smooth', block }));
+}
+document.querySelectorAll<HTMLButtonElement>('[data-settings-tab-button]').forEach(button => {
+  button.addEventListener('click', () => { if (isSettingsTab(button.dataset.settingsTabButton)) showSettingsTab(button.dataset.settingsTabButton, { load: true }); });
+  button.addEventListener('keydown', event => {
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
     event.preventDefault();
-    document.querySelector<HTMLElement>(link.getAttribute('href') ?? '')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const step = event.key === 'ArrowRight' ? 1 : SETTINGS_TABS.length - 1;
+    showSettingsTab(SETTINGS_TABS[(SETTINGS_TABS.indexOf(settingsTab) + step) % SETTINGS_TABS.length]!, { load: true, focus: true });
   });
 });
+showSettingsTab(settingsTab);
 let commandPaletteOpen = false;
 let commandPaletteReturnFocus: HTMLElement | null = null;
 function setCommandPalette(open: boolean, restoreFocus = true): void {
@@ -1840,7 +1870,7 @@ function executePaletteCommand(command: string): void {
     else {
       setDetailsMode(true, { reveal: true });
       setFocusMode(false);
-      $('new-run-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      revealSetting('new-run-panel');
     }
   }
 }
@@ -2070,6 +2100,9 @@ async function prepareSignIn(): Promise<boolean> {
   if (!session.signedIn) { showSignInGate(); return false; }
   $('signin-email').textContent = session.email ?? '';
   operatorView = session.operator !== false;
+  // Self-improvement and external agents are installation-wide: only the operator sees them.
+  const operatorSettings = $('settings-operator');
+  if (operatorSettings) operatorSettings.hidden = !operatorView;
   return true;
 }
 const SERVER_ERROR_LABELS: Record<string, string> = {
@@ -7290,7 +7323,7 @@ for (const id of ['execution-review', 'model-budget-usd', 'model-budget-tokens',
 }
 $('entry-defaults-edit')?.addEventListener('click', () => {
   setDetailsMode(true, { reveal: true });
-  window.requestAnimationFrame(() => $('run-options')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+  revealSetting('run-options');
 });
 $('conversation-note').addEventListener('click', () => { void sendConversation('discuss').catch(error => { $('conversation-error').textContent = errorMessage(error); }); });
 $('routine-form')?.addEventListener('submit', event => {
