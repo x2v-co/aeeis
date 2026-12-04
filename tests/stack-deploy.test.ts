@@ -21,6 +21,7 @@ test('production stack deployment, online backup, notifications and systemd path
   expect(output).toContain('replay gate, startup gate, secrets restart and stack state isolation passed');
   expect(output).toContain('git commit build, label/tag fallback, env precedence and restart persistence passed');
   expect(output).toContain('post-pull startup metadata and unlabeled image environment preservation passed');
+  expect(output).toContain('old release images, build cache and free-space refusal passed');
   expect(output).toContain('online atomic backups, failure exits, retention, notifications and configurable systemd paths passed');
 }, 310_000);
 

@@ -70,3 +70,57 @@ retag_loaded_images() {
   done <<<"$refs"
   verify_images
 }
+
+# Disk housekeeping. Every build adds an image of about 1 GB plus BuildKit cache, and nothing else removes them:
+# on 2026-12-04 a build filled the production disk and both Postgres servers stopped. Before building or pulling,
+# remove this release repository's older commit tags that no stack records and no container uses, dangling layers,
+# and build cache older than three days; then refuse to deploy without enough free space.
+# Never fails the deploy itself: anything it cannot work out is left alone.
+prune_release_images() { # release-ref
+  local release="$1" repo keep ref file image registry="${AEEIS_IMAGE_REGISTRY:-}" removed=0
+  [[ "$release" != *@* && "$release" == *:* && "${release##*:}" != */* ]] || { echo "image cleanup: skipped for $release" >&2; return 0; }
+  repo="${release%:*}"
+  keep="$release"$'\n'
+  # Every release any stack in this checkout records (current and rollback), whatever the stack.
+  for file in "$CURRENT_FILE" "$PREVIOUS_FILE" "$STACK_DIR"/.current.env "$STACK_DIR"/.current.*.env "$STACK_DIR"/.previous.*.env; do
+    [[ -r "$file" ]] || continue
+    # shellcheck source=/dev/null
+    image="$( ( unset AEEIS_IMAGE; . "$file" >/dev/null 2>&1; printf '%s' "${AEEIS_IMAGE:-}" ) )"
+    [[ -n "$image" ]] && keep+="${registry:+$registry/}$image"$'\n'"$image"$'\n'
+  done
+  # Anything a container (running or stopped, any project) was created from.
+  if ! image="$(docker ps -a --no-trunc --format '{{.Image}}')"; then
+    echo "image cleanup: cannot list containers; nothing removed" >&2; return 0
+  fi
+  keep+="$image"$'\n'
+  local tags
+  tags="$(docker image ls "$repo" --format '{{.Repository}}:{{.Tag}}')" || { echo "image cleanup: cannot list $repo; nothing removed" >&2; return 0; }
+  while IFS= read -r ref; do
+    [[ -n "$ref" && "${ref#"$repo:"}" =~ ^[a-f0-9]{7,40}(-dirty[0-9]+)?$ ]] || continue
+    grep -Fxq -- "$ref" <<<"$keep" && continue
+    if docker image rm "$ref" >/dev/null 2>&1; then removed=$((removed + 1)); fi
+  done <<<"$tags"
+  echo "image cleanup: removed $removed old $repo tag(s)"
+  docker image prune -f >/dev/null 2>&1 || echo "image cleanup: dangling image prune failed" >&2
+  docker builder prune -f --filter "until=${AEEIS_BUILD_CACHE_KEEP:-72h}" >/dev/null 2>&1 || echo "image cleanup: build cache prune failed" >&2
+  return 0
+}
+
+# Free space, in GB, on the filesystems Docker writes images and container data to.
+require_free_space() {
+  local need="${AEEIS_DEPLOY_MIN_FREE_GB:-5}" root dir kb low=
+  [[ "$need" =~ ^[0-9]+$ ]] || { echo "AEEIS_DEPLOY_MIN_FREE_GB must be a whole number" >&2; return 2; }
+  (( need > 0 )) || return 0
+  root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)" || root=
+  for dir in "$root" /var/lib/containerd; do
+    [[ -n "$dir" && -d "$dir" ]] || continue
+    kb="$(df -Pk "$dir" 2>/dev/null | awk 'NR==2 {print $4}')" || kb=
+    [[ "$kb" =~ ^[0-9]+$ ]] || { echo "free space: cannot read $dir; not checked" >&2; continue; }
+    echo "free space: $((kb / 1048576)) GB on $dir"
+    if (( kb < need * 1048576 )); then low+=" $dir"; fi
+  done
+  if [[ -n "$low" ]]; then
+    echo "less than $need GB free on$low; refusing to deploy (a full disk stops Postgres). Free space first, or set AEEIS_DEPLOY_MIN_FREE_GB." >&2
+    return 3
+  fi
+}

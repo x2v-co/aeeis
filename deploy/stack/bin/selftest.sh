@@ -29,6 +29,8 @@ cp -a "$STACK_DIR/bin" "$STACK_DIR/systemd" "$STACK_DIR/compose.yml" "$STACK_DIR
 STACK_DIR="$selftest_stack"
 export FAKE_LOG="$test_dir/docker.log" FAKE_IMAGES="$test_dir/images" FAKE_STACK_DIR="$STACK_DIR"
 export FAKE_RELEASE_LOG="$test_dir/releases.log"
+export FAKE_DOCKER_ROOT="$test_dir/docker-root"
+mkdir -p "$FAKE_DOCKER_ROOT"
 export AEEIS_ENV_FILE="$test_dir/stack.env" AEEIS_CURRENT_FILE="$test_dir/no-current.env"
 export AEEIS_ALLOW_DIRTY=1 COMPOSE_PROJECT_NAME=aeeis-cn
 cat > "$AEEIS_ENV_FILE" <<'ENV'
@@ -116,6 +118,20 @@ if args[:2] == ['volume', 'ls']:
     if os.getenv('FAKE_VOLUME_OWNER'): print('aeeis-cn-prod-postgres')
 elif args[:2] == ['volume', 'inspect']:
     print(os.environ['FAKE_VOLUME_OWNER'])
+elif args[:2] == ['ps', '-a'] and '--format' in args:
+    if mode == 'ps-fail': sys.exit(1)
+    print(os.getenv('FAKE_CONTAINER_IMAGES', ''))
+elif args[0] == 'info':
+    print(os.environ['FAKE_DOCKER_ROOT'])
+elif args[:2] == ['image', 'ls']:
+    repo = args[2]
+    print('\n'.join(r for r in sorted(local) if r.rsplit(':', 1)[0] == repo))
+elif args[:2] == ['image', 'rm']:
+    if args[2] not in local: sys.exit(1)
+    local.discard(args[2])
+    images.write_text('\n'.join(sorted(local)) + '\n')
+elif args[:2] in (['image', 'prune'], ['builder', 'prune']):
+    assert '-f' in args, args
 elif args[0] == 'ps':
     assert 'label=com.docker.compose.project=' + os.getenv('AEEIS_LEGACY_STACK', 'aeeis-cn') in args
     if os.getenv('FAKE_LEGACY'): print('old-id')
@@ -161,7 +177,7 @@ export PATH="$test_dir/bin:$PATH"
 reset_fake() {
   : > "$FAKE_LOG"; : > "$FAKE_IMAGES"
   : > "$FAKE_RELEASE_LOG"
-  unset FAKE_MODE FAKE_VOLUME_OWNER FAKE_LEGACY FAKE_TARGET_CONTAINER FAKE_REVISION FAKE_IMAGE_ENV_COMMIT FAKE_COMPOSE_RUN_PULL AEEIS_IMAGE_REGISTRY AEEIS_LEGACY_STACK
+  unset FAKE_CONTAINER_IMAGES AEEIS_DEPLOY_MIN_FREE_GB FAKE_MODE FAKE_VOLUME_OWNER FAKE_LEGACY FAKE_TARGET_CONTAINER FAKE_REVISION FAKE_IMAGE_ENV_COMMIT FAKE_COMPOSE_RUN_PULL AEEIS_IMAGE_REGISTRY AEEIS_LEGACY_STACK
 }
 expect_failure() {
   if "$@" > "$test_dir/output" 2>&1; then echo "unexpected success: $*" >&2; exit 1; fi
@@ -447,6 +463,45 @@ assert len(release)==2 and all(c['commit'] is None for c in release), release
 assert all(c['runtimeCommit']==os.environ['FAKE_IMAGE_ENV_COMMIT'] for c in release), release
 PY
 echo 'stack selftest: post-pull startup metadata and unlabeled image environment preservation passed'
+
+# Disk housekeeping: before building or pulling, old release tags that no stack records and no container uses are
+# removed with dangling layers and old build cache; too little free space refuses before anything is replaced.
+seed_release_images() {
+  printf '%s\n' aeeis:test aeeis:1111111 aeeis:2222222 aeeis:3333333 aeeis:4444444 aeeis:5555555-dirty1 aeeis:local other:1111111 > "$FAKE_IMAGES"
+  printf 'AEEIS_STACK=aeeis-drill\nAEEIS_IMAGE=aeeis:2222222\nAEEIS_BUILD_ID=aeeis-drill-2222222\n' > "$STACK_DIR/.previous.aeeis-drill.env"
+  printf 'AEEIS_STACK=aeeis-other\nAEEIS_IMAGE=aeeis:4444444\nAEEIS_BUILD_ID=aeeis-other-4444444\n' > "$STACK_DIR/.current.aeeis-other.env"
+}
+reset_fake
+seed_release_images
+FAKE_CONTAINER_IMAGES=$'aeeis:3333333\npostgres:17-alpine' deploy > "$test_dir/output" 2>&1
+grep -Fq 'image cleanup: removed 2 old aeeis tag(s)' "$test_dir/output"
+grep -Fq 'free space: ' "$test_dir/output"
+python3 - <<'PY'
+import json,os
+left=set(open(os.environ['FAKE_IMAGES']).read().split())
+assert {'aeeis:test','aeeis:2222222','aeeis:3333333','aeeis:4444444','aeeis:local','other:1111111'} <= left, left
+assert not left & {'aeeis:1111111','aeeis:5555555-dirty1'}, left
+calls=list(map(json.loads,open(os.environ['FAKE_LOG'])))
+idx=lambda p: next(i for i,a in enumerate(calls) if a[:len(p)]==p)
+assert idx(['image','prune','-f']) < idx(['builder','prune','-f']) < idx(['run']), calls
+assert ['builder','prune','-f','--filter','until=72h'] in calls, calls
+PY
+# A container list that cannot be read removes nothing and does not block the deploy.
+reset_fake
+seed_release_images
+FAKE_MODE=ps-fail deploy > "$test_dir/output" 2>&1
+grep -Fq 'image cleanup: cannot list containers; nothing removed' "$test_dir/output"
+grep -Fxq 'aeeis:1111111' "$FAKE_IMAGES"
+# Not enough free space: refuse before replacing anything.
+reset_fake
+seed_release_images
+expect_failure env AEEIS_DEPLOY_MIN_FREE_GB=999999999 AEEIS_DEPLOY_IMAGE=aeeis:test "$STACK_DIR/bin/deploy.sh" --env-file "$AEEIS_ENV_FILE" --no-build
+grep -Fq 'refusing to deploy (a full disk stops Postgres)' "$test_dir/output"
+no_container_mutation
+expect_failure env AEEIS_DEPLOY_MIN_FREE_GB=lots AEEIS_DEPLOY_IMAGE=aeeis:test "$STACK_DIR/bin/deploy.sh" --env-file "$AEEIS_ENV_FILE" --no-build
+no_container_mutation
+rm -f "$STACK_DIR/.current.aeeis-other.env"
+echo 'stack selftest: old release images, build cache and free-space refusal passed'
 
 # Run the real backup entrypoints with fake Docker and PostgreSQL clients.
 # The backup container has mv -T; macOS does not. Preserve its atomic rename
