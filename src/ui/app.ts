@@ -7736,8 +7736,11 @@ async function loadGroupMemoryCards(force = false): Promise<void> {
   if (!force && groupCardsRoom === roomId && Date.now() - groupCardsLoadedAt < 45_000) return;
   groupCardsRoom = roomId; groupCardsLoadedAt = Date.now();
   let found: ChannelCandidates;
-  try { found = await api<ChannelCandidates>(`/rooms/${encodeURIComponent(roomId)}/memory-candidates`); }
-  catch { return; }
+  try {
+    const answer = await api<Partial<ChannelCandidates> | undefined>(`/rooms/${encodeURIComponent(roomId)}/memory-candidates`);
+    // An older server, or one without Goal memory, has no list: show no cards rather than fail.
+    found = { ...(answer?.goalId ? { goalId: answer.goalId } : {}), canDecide: answer?.canDecide === true, candidates: Array.isArray(answer?.candidates) ? answer.candidates : [] };
+  } catch { return; }
   if (openGroupId !== roomId) return;
   const signature = JSON.stringify([found.canDecide, found.candidates.map(item => [item.id, item.content])]);
   if (!force && signature === groupCardsSignature && (host.childElementCount || !found.candidates.length)) return;
