@@ -149,6 +149,40 @@ describe('the vault (§3, §4, §10)', () => {
     expect(await vault.check(privateRun(), created.id)).toMatchObject({ ok: false, reason: '没有这条凭据' });
   });
 
+  it('also removes the uses of credentials the member deleted earlier, and nobody else’s (§7)', async () => {
+    const { store, vault } = setup();
+    const gone = await vault.create(alice, login());
+    await vault.grant(alice, gone.id, privateRun(), 'lasting');
+    await vault.remove(alice, gone.id);
+    const bobs = await vault.create(bob, login({ label: 'bob 的' }));
+    await vault.remove(bob, bobs.id);
+    expect((await store.uses('team-a', gone.id, 10)).length).toBe(3);
+    expect(await vault.purgePerson(alice, 2)).toBe(2);
+    expect(await vault.purgePerson(alice, 10)).toBe(1);
+    expect(await vault.purgePerson(alice, 10)).toBe(0);
+    expect(await store.uses('team-a', gone.id, 10)).toEqual([]);
+    expect((await store.uses('team-a', bobs.id, 10)).length).toBe(2);
+  });
+
+  it('drops saved logins when the password, username or sites change, not for a label or a two-step key', async () => {
+    const changes: boolean[] = [];
+    class Watching extends InMemoryCredentialStore {
+      override update(...args: Parameters<InMemoryCredentialStore['update']>) {
+        const [tenantId, id, work, use] = args;
+        return super.update(tenantId, id, current => { const change = work(current); changes.push(Boolean(change.dropSessions)); return change; }, use);
+      }
+    }
+    const store = new Watching(vaultCipher(randomBytes(32)));
+    const vault = new CredentialVault(store, { ownedBotIds: async () => ['bot-a'] });
+    const created = await vault.create(alice, login());
+    await vault.update(alice, created.id, { label: '新名字' });
+    await vault.update(alice, created.id, { totp: 'JBSWY3DPEHPK3PXP' });
+    await vault.update(alice, created.id, { password: 'Another-Pa55word' });
+    await vault.update(alice, created.id, { username: 'alice2@example.com' });
+    await vault.update(alice, created.id, { origins: ['https://gitlab.com'] });
+    expect(changes).toEqual([false, false, true, true, true]);
+  });
+
   it('deletes a removed member’s own credentials in batches, and nobody else’s (§7)', async () => {
     const { store, vault } = setup();
     const first = await vault.create(alice, login());

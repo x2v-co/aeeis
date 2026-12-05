@@ -46,4 +46,40 @@ describe('PostgreSQL credential vault (credential vault design §3, §4)', () =>
     expect((await raw.query('SELECT count(*)::int AS n FROM aeeis_credential_grants')).rows[0].n).toBe(0);
     expect((await store.uses('team-a', created.id, 10)).map(use => use.action)).toEqual(['delete', 'update', 'grant', 'create']);
   });
+
+  it.skipIf(!databaseUrl)('drops saved logins on a password change, purges uses of deleted credentials, and rewraps vault keys', async () => {
+    const db = await isolatedPostgres(databaseUrl!);
+    cleanup.push(() => db.close());
+    const oldMaster = randomBytes(32), newMaster = randomBytes(32);
+    const keys = PostgresCredentialStore.keyStore(db.url);
+    cleanup.push(() => keys.close());
+    const store = new PostgresCredentialStore(db.url, vaultCipher(oldMaster, keys.keys));
+    cleanup.push(() => store.close());
+    await store.init();
+    const vault = new CredentialVault(store, { ownedBotIds: async () => ['bot-a'] });
+    const raw = new pg.Pool({ connectionString: db.url }); cleanup.push(() => raw.end());
+    const kept = await vault.create(alice, { label: 'GitHub', origins: ['https://github.com'], username: 'alice@example.com', password: PASSWORD });
+    const saveLogin = () => raw.query("INSERT INTO aeeis_credential_sessions(tenant_id, credential_id, origin, sealed_state, created_at) VALUES('team-a',$1,'https://github.com','x',now()) ON CONFLICT DO NOTHING", [kept.id]);
+    const sessions = async () => (await raw.query('SELECT count(*)::int AS n FROM aeeis_credential_sessions')).rows[0].n as number;
+    await saveLogin();
+    await vault.update(alice, kept.id, { label: '改个名字' });
+    expect(await sessions()).toBe(1);
+    await vault.update(alice, kept.id, { password: 'Changed-Pa55word' });
+    expect(await sessions()).toBe(0);
+
+    // A credential deleted before the removal: its uses carry the owner and go too.
+    const gone = await vault.create(alice, { label: '旧的', origins: ['https://gitlab.com'], username: 'alice@example.com', password: PASSWORD });
+    await vault.remove(alice, gone.id);
+    expect(await vault.purgePerson(alice, 10)).toBe(1);
+    expect(await vault.purgePerson(alice, 10)).toBe(2);
+    expect(await vault.purgePerson(alice, 10)).toBe(0);
+    expect((await raw.query('SELECT count(*)::int AS n FROM aeeis_credential_uses')).rows[0].n).toBe(0);
+
+    // Rotation: rewrap with the new master, after which the new master alone opens what the old one sealed.
+    const sealed = await vault.create(alice, { label: '轮换', origins: ['https://github.com'], username: 'alice@example.com', password: PASSWORD });
+    expect(await vaultCipher(newMaster, keys.keys, [oldMaster]).rewrap()).toMatchObject({ rewrapped: 1 });
+    const rotated = new PostgresCredentialStore(db.url, vaultCipher(newMaster, keys.keys));
+    cleanup.push(() => rotated.close());
+    expect((await rotated.secret('team-a', sealed.id))?.secret.password).toBe(PASSWORD);
+  });
 });

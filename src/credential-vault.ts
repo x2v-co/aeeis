@@ -328,7 +328,7 @@ export interface CredentialChange {
    * each_run, and those of Bots or groups the policy no longer names. `match` sees each live grant.
    */
   revoke?: { match: (grant: CredentialGrant) => boolean; reason: string };
-  /** Saved logins to drop in the same write (origins changed, value changed). */
+  /** Saved logins to drop in the same write: the origins, the username or the password changed (§5: 改密码时登录态一起删). */
   dropSessions?: boolean;
 }
 
@@ -350,7 +350,7 @@ export interface CredentialStore {
   recordUse(use: CredentialUse): Promise<void>;
   /** Newest first. */
   uses(tenantId: string, credentialId: string, limit: number): Promise<CredentialUse[]>;
-  /** Member removal (§7): up to `limit` of the person's own credentials, with their saved logins, grants and uses. 0 when done. */
+  /** Member removal (§7): up to `limit` of the person's own credentials, with their saved logins, grants and uses; then the uses of credentials they deleted earlier. 0 when done. */
   purgePerson(scope: PersonScope, limit: number): Promise<number>;
   close?(): Promise<void>;
 }
@@ -369,7 +369,9 @@ function checkedChange(current: Credential, change: CredentialChange): Credentia
 export class InMemoryCredentialStore implements CredentialStore {
   private readonly rows = new Map<string, { record: string; secret: string; tenantId: string; ownerKind: string; ownerId: string }>();
   private grantRows: CredentialGrant[] = [];
-  private useRows: CredentialUse[] = [];
+  /** Each use with its credential's owner, as PostgreSQL keeps it: a removal finds uses of deleted credentials too. */
+  private useRows: Array<{ use: CredentialUse; ownerKind: string; ownerId: string }> = [];
+  private pushUse(use: CredentialUse, owner: { ownerKind: string; ownerId: string }): void { this.useRows.push({ use: credentialUseSchema.parse(use), ownerKind: owner.ownerKind, ownerId: owner.ownerId }); }
   private tail: Promise<unknown> = Promise.resolve();
   constructor(private readonly cipher: VaultCipher) {}
   private key(tenantId: string, id: string) { return `${tenantId}\u0000${id}`; }
@@ -396,7 +398,7 @@ export class InMemoryCredentialStore implements CredentialStore {
       if ([...this.rows.values()].filter(row => row.tenantId === parsed.tenantId && row.ownerKind === parsed.ownerKind && row.ownerId === parsed.ownerId).length >= CREDENTIALS_PER_OWNER) throw new CredentialProblem(409, `最多存 ${CREDENTIALS_PER_OWNER} 条凭据`);
       if (this.rows.has(this.key(parsed.tenantId, parsed.id))) throw new CredentialProblem(409, '这条凭据已经存在');
       this.rows.set(this.key(parsed.tenantId, parsed.id), { record: await this.cipher.sealRecord(parsed), secret: await this.cipher.sealSecret(parsed, secret), tenantId: parsed.tenantId, ownerKind: parsed.ownerKind, ownerId: parsed.ownerId });
-      this.useRows.push(credentialUseSchema.parse(use));
+      this.pushUse(use, parsed);
     });
   }
   update(tenantId: string, id: string, work: (current: Credential) => CredentialChange, use: (next: Credential) => CredentialUse): Promise<Credential> {
@@ -411,18 +413,18 @@ export class InMemoryCredentialStore implements CredentialStore {
         const at = next.updatedAt;
         this.grantRows = [...this.grantRows.filter(grant => !(grant.tenantId === tenantId && grant.credentialId === id)), ...revokeIn(this.grantRows.filter(grant => grant.tenantId === tenantId && grant.credentialId === id), change.revoke.match, at, change.revoke.reason)];
       }
-      this.useRows.push(credentialUseSchema.parse(use(next)));
+      this.pushUse(use(next), next);
       return next;
     });
   }
   delete(tenantId: string, id: string, use: CredentialUse): Promise<boolean> {
     return this.serial(async () => {
-      const existed = this.rows.delete(this.key(tenantId, id));
-      if (existed) {
-        this.grantRows = this.grantRows.filter(grant => !(grant.tenantId === tenantId && grant.credentialId === id));
-        this.useRows.push(credentialUseSchema.parse(use));
-      }
-      return existed;
+      const row = this.rows.get(this.key(tenantId, id));
+      if (!row) return false;
+      this.rows.delete(this.key(tenantId, id));
+      this.grantRows = this.grantRows.filter(grant => !(grant.tenantId === tenantId && grant.credentialId === id));
+      this.pushUse(use, row);
+      return true;
     });
   }
   async grants(tenantId: string, credentialId: string): Promise<CredentialGrant[]> {
@@ -430,35 +432,43 @@ export class InMemoryCredentialStore implements CredentialStore {
   }
   addGrant(grant: CredentialGrant, use: CredentialUse): Promise<void> {
     return this.serial(async () => {
-      if (!this.rows.has(this.key(grant.tenantId, grant.credentialId))) throw new CredentialProblem(404, '没有这条凭据');
+      const row = this.rows.get(this.key(grant.tenantId, grant.credentialId));
+      if (!row) throw new CredentialProblem(404, '没有这条凭据');
       this.grantRows.push(credentialGrantSchema.parse(grant));
-      this.useRows.push(credentialUseSchema.parse(use));
+      this.pushUse(use, row);
     });
   }
   revokeGrant(tenantId: string, credentialId: string, grantId: string, at: string, reason: string, use: CredentialUse): Promise<boolean> {
     return this.serial(async () => {
       const grant = this.grantRows.find(item => item.tenantId === tenantId && item.credentialId === credentialId && item.id === grantId && !item.revokedAt);
-      if (!grant) return false;
+      const row = this.rows.get(this.key(tenantId, credentialId));
+      if (!grant || !row) return false;
       grant.revokedAt = at; grant.revokedReason = reason;
-      this.useRows.push(credentialUseSchema.parse(use));
+      this.pushUse(use, row);
       return true;
     });
   }
   recordUse(use: CredentialUse): Promise<void> {
-    return this.serial(async () => { if (this.rows.has(this.key(use.tenantId, use.credentialId))) this.useRows.push(credentialUseSchema.parse(use)); });
+    return this.serial(async () => { const row = this.rows.get(this.key(use.tenantId, use.credentialId)); if (row) this.pushUse(use, row); });
   }
   async uses(tenantId: string, credentialId: string, limit: number): Promise<CredentialUse[]> {
-    return this.useRows.filter(use => use.tenantId === tenantId && use.credentialId === credentialId).reverse().slice(0, limit).map(use => ({ ...use }));
+    return this.useRows.map(row => row.use).filter(use => use.tenantId === tenantId && use.credentialId === credentialId).reverse().slice(0, limit).map(use => ({ ...use }));
   }
   purgePerson(scope: PersonScope, limit: number): Promise<number> {
     return this.serial(async () => {
       const ids = [...this.rows.entries()].filter(([, row]) => row.tenantId === scope.tenantId && row.ownerKind === 'user' && row.ownerId === scope.owner)
         .slice(0, batchLimit(limit)).map(([key]) => key.split('\u0000')[1]!);
-      for (const id of ids) this.rows.delete(this.key(scope.tenantId, id));
-      const gone = (item: { tenantId: string; credentialId: string }) => item.tenantId === scope.tenantId && ids.includes(item.credentialId);
-      this.grantRows = this.grantRows.filter(grant => !gone(grant));
-      this.useRows = this.useRows.filter(use => !gone(use));
-      return ids.length;
+      if (ids.length) {
+        for (const id of ids) this.rows.delete(this.key(scope.tenantId, id));
+        const gone = (item: { tenantId: string; credentialId: string }) => item.tenantId === scope.tenantId && ids.includes(item.credentialId);
+        this.grantRows = this.grantRows.filter(grant => !gone(grant));
+        this.useRows = this.useRows.filter(row => !gone(row.use));
+        return ids.length;
+      }
+      // No credential left: the uses of ones the person deleted earlier.
+      const orphaned = this.useRows.filter(row => row.use.tenantId === scope.tenantId && row.ownerKind === 'user' && row.ownerId === scope.owner).slice(0, batchLimit(limit));
+      this.useRows = this.useRows.filter(row => !orphaned.includes(row));
+      return orphaned.length;
     });
   }
 }
@@ -482,15 +492,22 @@ CREATE TABLE IF NOT EXISTS aeeis_credential_grants (
 CREATE INDEX IF NOT EXISTS aeeis_credential_grants_credential_idx ON aeeis_credential_grants(tenant_id, credential_id);
 CREATE TABLE IF NOT EXISTS aeeis_credential_uses (
   tenant_id text NOT NULL, id bigserial NOT NULL, credential_id text NOT NULL, at timestamptz NOT NULL, state jsonb NOT NULL,
+  owner_kind text NOT NULL, owner_id text NOT NULL,
   PRIMARY KEY (tenant_id, id)
 );
-CREATE INDEX IF NOT EXISTS aeeis_credential_uses_credential_idx ON aeeis_credential_uses(tenant_id, credential_id, at DESC);`;
+-- The credential's owner on every use, so removing a member also finds the uses of credentials they deleted earlier.
+ALTER TABLE aeeis_credential_uses ADD COLUMN IF NOT EXISTS owner_kind text, ADD COLUMN IF NOT EXISTS owner_id text;
+CREATE INDEX IF NOT EXISTS aeeis_credential_uses_credential_idx ON aeeis_credential_uses(tenant_id, credential_id, at DESC);
+CREATE INDEX IF NOT EXISTS aeeis_credential_uses_owner_idx ON aeeis_credential_uses(tenant_id, owner_kind, owner_id);`;
 
 type Queryable = pg.Pool | pg.PoolClient;
-async function insertUse(client: Queryable, use: CredentialUse): Promise<void> {
+type CredentialOwner = Pick<Credential, 'ownerKind' | 'ownerId'>;
+async function insertUse(client: Queryable, use: CredentialUse, owner: CredentialOwner): Promise<void> {
   const parsed = credentialUseSchema.parse(use);
-  await client.query('INSERT INTO aeeis_credential_uses(tenant_id, credential_id, at, state) VALUES($1,$2,$3,$4)', [parsed.tenantId, parsed.credentialId, parsed.at, parsed]);
+  await client.query('INSERT INTO aeeis_credential_uses(tenant_id, credential_id, at, state, owner_kind, owner_id) VALUES($1,$2,$3,$4,$5,$6)', [parsed.tenantId, parsed.credentialId, parsed.at, parsed, owner.ownerKind, owner.ownerId]);
 }
+/** The lock `insert` counts an owner's credentials under; `purgePerson` takes it too, so a credential saved during a removal is not missed. */
+const ownerLockKey = (owner: CredentialOwner) => `owner:${owner.ownerKind}:${owner.ownerId}`;
 
 /**
  * The record (label, origins, policy, masked username) and the value are each sealed with the vault key. Only the
@@ -539,12 +556,12 @@ export class PostgresCredentialStore implements CredentialStore {
     const parsed = credentialSchema.parse(credential);
     const [record, sealed] = [await this.cipher.sealRecord(parsed), await this.cipher.sealSecret(parsed, secret)];
     // The per-owner limit is counted under the owner's lock.
-    await this.transaction(parsed.tenantId, `owner:${parsed.ownerKind}:${parsed.ownerId}`, async client => {
+    await this.transaction(parsed.tenantId, ownerLockKey(parsed), async client => {
       const count = await client.query<{ n: string }>('SELECT count(*) AS n FROM aeeis_credentials WHERE tenant_id=$1 AND owner_kind=$2 AND owner_id=$3', [parsed.tenantId, parsed.ownerKind, parsed.ownerId]);
       if (Number(count.rows[0]?.n ?? 0) >= CREDENTIALS_PER_OWNER) throw new CredentialProblem(409, `最多存 ${CREDENTIALS_PER_OWNER} 条凭据`);
       await client.query('INSERT INTO aeeis_credentials(tenant_id, id, owner_kind, owner_id, status, version, record, secret, updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
         [parsed.tenantId, parsed.id, parsed.ownerKind, parsed.ownerId, parsed.status, parsed.version, record, sealed, parsed.updatedAt]);
-      await insertUse(client, use);
+      await insertUse(client, use, parsed);
     });
   }
   async update(tenantId: string, id: string, work: (current: Credential) => CredentialChange, use: (next: Credential) => CredentialUse): Promise<Credential> {
@@ -564,19 +581,26 @@ export class PostgresCredentialStore implements CredentialStore {
         }
       }
       if (change.dropSessions) await client.query('DELETE FROM aeeis_credential_sessions WHERE tenant_id=$1 AND credential_id=$2', [tenantId, id]);
-      await insertUse(client, use(next));
+      await insertUse(client, use(next), next);
       return next;
     });
   }
   async delete(tenantId: string, id: string, use: CredentialUse): Promise<boolean> {
     return this.transaction(tenantId, id, async client => {
-      const removed = await client.query('DELETE FROM aeeis_credentials WHERE tenant_id=$1 AND id=$2', [tenantId, id]);
-      if (!removed.rowCount) return false;
+      const removed = await client.query<{ owner_kind: Credential['ownerKind']; owner_id: string }>('DELETE FROM aeeis_credentials WHERE tenant_id=$1 AND id=$2 RETURNING owner_kind, owner_id', [tenantId, id]);
+      const owner = removed.rows[0];
+      if (!owner) return false;
       await client.query('DELETE FROM aeeis_credential_sessions WHERE tenant_id=$1 AND credential_id=$2', [tenantId, id]);
       await client.query('DELETE FROM aeeis_credential_grants WHERE tenant_id=$1 AND credential_id=$2', [tenantId, id]);
-      await insertUse(client, use);
+      await insertUse(client, use, { ownerKind: owner.owner_kind, ownerId: owner.owner_id });
       return true;
     });
+  }
+  /** The credential's owner, read under its lock; undefined when it is gone. */
+  private async ownerOf(client: pg.PoolClient, tenantId: string, id: string): Promise<CredentialOwner | undefined> {
+    const found = await client.query<{ owner_kind: Credential['ownerKind']; owner_id: string }>('SELECT owner_kind, owner_id FROM aeeis_credentials WHERE tenant_id=$1 AND id=$2', [tenantId, id]);
+    const row = found.rows[0];
+    return row ? { ownerKind: row.owner_kind, ownerId: row.owner_id } : undefined;
   }
   async grants(tenantId: string, credentialId: string): Promise<CredentialGrant[]> {
     const result = await this.pool.query<{ state: unknown }>('SELECT state FROM aeeis_credential_grants WHERE tenant_id=$1 AND credential_id=$2', [tenantId, credentialId]);
@@ -585,19 +609,20 @@ export class PostgresCredentialStore implements CredentialStore {
   async addGrant(grant: CredentialGrant, use: CredentialUse): Promise<void> {
     const parsed = credentialGrantSchema.parse(grant);
     await this.transaction(parsed.tenantId, parsed.credentialId, async client => {
-      const exists = await client.query('SELECT 1 FROM aeeis_credentials WHERE tenant_id=$1 AND id=$2', [parsed.tenantId, parsed.credentialId]);
-      if (!exists.rowCount) throw new CredentialProblem(404, '没有这条凭据');
+      const owner = await this.ownerOf(client, parsed.tenantId, parsed.credentialId);
+      if (!owner) throw new CredentialProblem(404, '没有这条凭据');
       await client.query('INSERT INTO aeeis_credential_grants(tenant_id, id, credential_id, state) VALUES($1,$2,$3,$4)', [parsed.tenantId, parsed.id, parsed.credentialId, parsed]);
-      await insertUse(client, use);
+      await insertUse(client, use, owner);
     });
   }
   async revokeGrant(tenantId: string, credentialId: string, grantId: string, at: string, reason: string, use: CredentialUse): Promise<boolean> {
     return this.transaction(tenantId, credentialId, async client => {
       const found = await client.query<{ state: unknown }>('SELECT state FROM aeeis_credential_grants WHERE tenant_id=$1 AND credential_id=$2 AND id=$3', [tenantId, credentialId, grantId]);
       const grant = found.rows[0] ? credentialGrantSchema.parse(found.rows[0].state) : undefined;
-      if (!grant || grant.revokedAt) return false;
+      const owner = await this.ownerOf(client, tenantId, credentialId);
+      if (!grant || grant.revokedAt || !owner) return false;
       await client.query('UPDATE aeeis_credential_grants SET state=$3 WHERE tenant_id=$1 AND id=$2', [tenantId, grantId, { ...grant, revokedAt: at, revokedReason: reason }]);
-      await insertUse(client, use);
+      await insertUse(client, use, owner);
       return true;
     });
   }
@@ -605,8 +630,8 @@ export class PostgresCredentialStore implements CredentialStore {
   async recordUse(use: CredentialUse): Promise<void> {
     const parsed = credentialUseSchema.parse(use);
     await this.transaction(parsed.tenantId, parsed.credentialId, async client => {
-      const exists = await client.query('SELECT 1 FROM aeeis_credentials WHERE tenant_id=$1 AND id=$2', [parsed.tenantId, parsed.credentialId]);
-      if (exists.rowCount) await insertUse(client, parsed);
+      const owner = await this.ownerOf(client, parsed.tenantId, parsed.credentialId);
+      if (owner) await insertUse(client, parsed, owner);
     });
   }
   async uses(tenantId: string, credentialId: string, limit: number): Promise<CredentialUse[]> {
@@ -618,6 +643,8 @@ export class PostgresCredentialStore implements CredentialStore {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      // The owner lock first, as `insert` takes it: a credential being saved now is either seen here or waits for this batch.
+      await postgresAdvisoryXactLock(client, 'aeeis:credential', `${scope.tenantId}\u0000${ownerLockKey({ ownerKind: 'user', ownerId: scope.owner })}`);
       const found = await client.query<{ id: string }>("SELECT id FROM aeeis_credentials WHERE tenant_id=$1 AND owner_kind='user' AND owner_id=$2 ORDER BY id LIMIT $3", [scope.tenantId, scope.owner, batchLimit(limit)]);
       // The same lock every other write to a credential takes, in id order: a grant or use being written now lands
       // before the delete (and goes with it) or finds the credential gone.
@@ -628,9 +655,14 @@ export class PostgresCredentialStore implements CredentialStore {
           await client.query(`DELETE FROM ${table} WHERE tenant_id=$1 AND credential_id = ANY($2::text[])`, [scope.tenantId, ids]);
         }
         await client.query('DELETE FROM aeeis_credentials WHERE tenant_id=$1 AND id = ANY($2::text[])', [scope.tenantId, ids]);
+        await client.query('COMMIT');
+        return ids.length;
       }
+      // No credential left: the uses of ones the person deleted earlier, which no credential id leads to any more.
+      const orphaned = await client.query(`DELETE FROM aeeis_credential_uses WHERE tenant_id=$1 AND id IN (
+        SELECT id FROM aeeis_credential_uses WHERE tenant_id=$1 AND owner_kind='user' AND owner_id=$2 LIMIT $3)`, [scope.tenantId, scope.owner, batchLimit(limit)]);
       await client.query('COMMIT');
-      return ids.length;
+      return orphaned.rowCount ?? 0;
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined);
       throw error;
@@ -801,7 +833,7 @@ export class CredentialVault {
       if (secret && password !== undefined) delete updated.rotateSuggested;
       // §7: a permission was given for the origins as they were. Switching to each_run drops the lasting ones (§3).
       const revoke = revocation(credential, { ...updated, policy }, originsChanged);
-      return { credential: updated, ...(secret ? { secret } : {}), ...(revoke ? { revoke } : {}), ...(originsChanged || (secret && username !== undefined) ? { dropSessions: true } : {}) };
+      return { credential: updated, ...(secret ? { secret } : {}), ...(revoke ? { revoke } : {}), ...(originsChanged || (secret && (username !== undefined || password !== undefined)) ? { dropSessions: true } : {}) };
     }, credential => ({ tenantId: scope.tenantId, credentialId: credential.id, action: 'update', actor: scope.owner, outcome: 'ok', at }));
     return CredentialVault.view(next);
   }
