@@ -104,6 +104,17 @@ describe('the vault (§3, §4, §10)', () => {
     expect((await vault.grants(alice, created.id)).find(grant => grant.id === forB.id)?.revokedAt).toBeUndefined();
   });
 
+  it('keeps the policy fields a change leaves out', async () => {
+    const { store, vault } = setup();
+    const created = await vault.create(alice, login({ policy: { bots: ['bot-b'], blockedPaths: ['/admin'] } }));
+    await vault.update(alice, created.id, { policy: { approval: 'each_run' } });
+    expect((await store.get('team-a', created.id))?.policy).toEqual({ bots: ['bot-b'], rooms: [], approval: 'each_run', blockedPaths: ['/admin'] });
+    await vault.update(alice, created.id, { label: '只改名字' });
+    expect((await store.get('team-a', created.id))?.policy).toEqual({ bots: ['bot-b'], rooms: [], approval: 'each_run', blockedPaths: ['/admin'] });
+    await vault.update(alice, created.id, { policy: { blockedPaths: [] } });
+    expect((await store.get('team-a', created.id))?.policy).toEqual({ bots: ['bot-b'], rooms: [], approval: 'each_run', blockedPaths: [] });
+  });
+
   it('gives a lasting permission only under first_use, and names no group before 6b', async () => {
     const { vault } = setup();
     const created = await vault.create(alice, login({ policy: { approval: 'each_run' } }));
@@ -237,6 +248,8 @@ describe('blocked pages (§3, §5.4)', () => {
   it('matches by prefix on the credential’s own origins, however the path is written', () => {
     expect(blocked('https://github.com/settings/tokens/new')).toBe('/settings/tokens');
     expect(blocked('https://github.com//Settings//%74okens')).toBe('/settings/tokens');
+    expect(blocked('https://github.com/settings%2Ftokens/new')).toBe('/settings/tokens');
+    expect(blocked('https://github.com/settings%2ftokens')).toBe('/settings/tokens');
     expect(blocked('https://github.com/settings/profile')).toBeUndefined();
     expect(blocked('https://example.com/settings/tokens')).toBeUndefined();
     expect(blocked('https://github.com/settings/token', 'GET', ['/settings/tok'])).toBe('/settings/tok');
@@ -270,6 +283,11 @@ describe('hiding values (§5.4, §8)', () => {
     const deep = table.redactDeep({ output: { text: `pw=${value}`, list: [value, 3] } });
     expect(JSON.stringify(deep.value)).not.toContain(value);
     expect(deep.hits).toHaveLength(2);
+    // A value used as a key is hidden too; two such keys stay apart.
+    const keyed = table.redactDeep({ cookies: { [value]: '1', [encodeURIComponent(value)]: '2', plain: 'x' } });
+    expect(JSON.stringify(keyed.value)).not.toContain(encodeURIComponent(value));
+    expect(keyed.value).toEqual({ cookies: { '[已隐藏：GitHub 工作号]': '1', '[已隐藏：GitHub 工作号] (2)': '2', plain: 'x' } });
+    expect(keyed.hits).toHaveLength(2);
     table.clear();
     expect(table.redact(value).hits).toEqual([]);
   });

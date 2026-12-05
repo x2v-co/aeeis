@@ -91,12 +91,25 @@ export class RedactionTable {
     return { text: out, hits };
   }
 
-  /** Every string inside a JSON-like value (tool output, events). Keys are left alone. */
+  /**
+   * Every string inside a JSON-like value (tool output, events), object keys included: a header map or a parsed
+   * query string can carry a value as a key. Two keys that become the same placeholder get a counter.
+   */
   redactDeep<T>(value: T, hits: RedactionHit[] = []): { value: T; hits: RedactionHit[] } {
+    const text = (item: string) => { const result = this.redact(item); hits.push(...result.hits); return result.text; };
     const walk = (item: unknown): unknown => {
-      if (typeof item === 'string') { const result = this.redact(item); hits.push(...result.hits); return result.text; }
+      if (typeof item === 'string') return text(item);
       if (Array.isArray(item)) return item.map(walk);
-      if (item && typeof item === 'object') return Object.fromEntries(Object.entries(item).map(([key, inner]) => [key, walk(inner)]));
+      if (item && typeof item === 'object') {
+        const out: Record<string, unknown> = {};
+        for (const [key, inner] of Object.entries(item)) {
+          const base = text(key);
+          let name = base;
+          for (let n = 2; Object.hasOwn(out, name); n += 1) name = `${base} (${n})`;
+          out[name] = walk(inner);
+        }
+        return out;
+      }
       return item;
     };
     return { value: walk(value) as T, hits };

@@ -49,13 +49,14 @@ const METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] as 
 export interface BlockedPath { method?: string; origin?: string; segments: string[] }
 const BLOCKED_PATH = /^(?:([A-Z]+) )?(https:\/\/[^/\s]+)?(\/[^\s?#]*)$/;
 
-/** Path segments as compared: percent-decoded, lower-cased, empty segments dropped (`//a//b` is `/a/b`). */
+/** Path segments as compared: percent-decoded, lower-cased, empty segments dropped (`//a//b` and `/a%2Fb` are `/a/b`). */
 export function pathSegments(path: string): string[] {
-  return path.split('/').filter(Boolean).map(segment => {
+  // Decoded before splitting, so an encoded slash (`%2F`) separates segments as a plain one does.
+  return path.split('/').flatMap(segment => {
     let decoded = segment;
     try { decoded = decodeURIComponent(segment); } catch { /* keep as written */ }
-    return decoded.toLowerCase();
-  });
+    return decoded.toLowerCase().split('/');
+  }).filter(Boolean);
 }
 
 export function parseBlockedPath(text: string): BlockedPath {
@@ -113,6 +114,16 @@ export const credentialPolicySchema = z.object({
   blockedPaths: z.array(blockedPathSchema).max(50).default([...DEFAULT_BLOCKED_PATHS]),
 }).strict();
 export type CredentialPolicy = z.infer<typeof credentialPolicySchema>;
+/**
+ * A change to some policy fields. No defaults here: a field left out keeps its stored value (a `.partial()` of the
+ * policy schema would still fill every missing field with its default and overwrite the owner's choices).
+ */
+export const policyPatchSchema = z.object({
+  bots: z.array(identity).max(50).optional(),
+  rooms: z.array(identity).max(50).optional(),
+  approval: approvalSchema.optional(),
+  blockedPaths: z.array(blockedPathSchema).max(50).optional(),
+}).strict();
 
 export const credentialSchema = z.object({
   schemaVersion: z.literal(1),
@@ -647,7 +658,7 @@ export const createCredentialSchema = z.object({
   username: z.string().max(400),
   password: z.string().max(SECRET_MAX_BYTES + 16),
   totp: z.string().max(200).optional(),
-  policy: credentialPolicySchema.partial().optional(),
+  policy: policyPatchSchema.optional(),
   /** The page asked 「首尾有空格，确定吗」 and the person said yes. */
   confirmEdgeSpaces: z.boolean().optional(),
 }).strict();
@@ -658,7 +669,7 @@ export const updateCredentialSchema = z.object({
   password: z.string().max(SECRET_MAX_BYTES + 16).optional(),
   /** Null removes the two-step key. */
   totp: z.string().max(200).nullable().optional(),
-  policy: credentialPolicySchema.partial().optional(),
+  policy: policyPatchSchema.optional(),
   confirmEdgeSpaces: z.boolean().optional(),
 }).strict();
 
