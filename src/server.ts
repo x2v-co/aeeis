@@ -89,6 +89,7 @@ import { prepareDatabaseSecurity } from './database-security.js';
 import { JsonDeviceSessionRepository, PostgresDeviceSessionRepository, type DeviceSessionRepository } from './device-sessions.js';
 import { JsonUiEventCountStore, PostgresUiEventCountStore, type UiEventCountStore } from './ui-event-counts.js';
 import { JsonPersonalMemoryStore, PersonalMemories, PostgresPersonalMemoryStore, type PersonalMemoryStore } from './personal-memories.js';
+import { ChannelMemories } from './channel-memory.js';
 import { JsonMemoryProposalQueue, PostgresMemoryProposalQueue, type MemoryProposalQueue } from './memory-proposals.js';
 import { JsonMemoryUsageStore, PostgresMemoryUsageStore, type MemoryUsageStore } from './memory-usage.js';
 import { JsonPersonUsageStore, PersonQuota, PostgresPersonUsageStore, type PersonUsageStore } from './person-quota.js';
@@ -369,6 +370,7 @@ personalMemories.usage = memoryUsageStore;
 // People already on the list are active members, and a listed operator is an administrator.
 await withSystemScope(() => tenantMembers.syncListed());
 const domain = new AeeisService(domainStore, projectionTargets, roomMemberships, new MemberDirectory(tenantMembers, principalDirectory), ownedBots);
+const channelMemories = new ChannelMemories(domain);
 // Invite mails (SMTP, e.g. Google Workspace smtp.gmail.com with an app password). Unset: the page shows a sentence to pass on.
 const mailer = mailerFromEnv();
 const sessionEventRepository: SessionEventRepository = process.env.DATABASE_URL
@@ -638,7 +640,7 @@ try {
   }
   if (modelServices) {
     const verifier = localToolkit?.executorTransport();
-    engine = new AgentEngine(repository, { ...modelServices, ...(verifier ? { verifier } : {}), maxDerivationDepth, executionLimits: executionLimitsConfig(process.env), actionPolicies, workGrants, domain, brain, brainPersistence: brainStore, ...(brainSemanticIndex ? { brainSemanticSearcher: brainSemanticIndex } : {}), evolution: rsi, projectSourceCheckpoints, ...(globalBudgetLedger ? { globalBudget: { ledger: globalBudgetLedger, select: createGlobalBudgetSelector(globalBudgetRules) } } : {}), ...(toolkit ? { tools: toolkit } : {}), ...(skills ? { skills } : {}), ...(agents ? { agents } : {}), ...(knowledge ? { knowledge } : {}), ...(projectSources ? { projectSources } : {}), ...(resourceRegistry ? { resourceRegistry } : {}), personQuota, personalMemory: personalMemories });
+    engine = new AgentEngine(repository, { ...modelServices, ...(verifier ? { verifier } : {}), maxDerivationDepth, executionLimits: executionLimitsConfig(process.env), actionPolicies, workGrants, domain, brain, brainPersistence: brainStore, ...(brainSemanticIndex ? { brainSemanticSearcher: brainSemanticIndex } : {}), evolution: rsi, projectSourceCheckpoints, ...(globalBudgetLedger ? { globalBudget: { ledger: globalBudgetLedger, select: createGlobalBudgetSelector(globalBudgetRules) } } : {}), ...(toolkit ? { tools: toolkit } : {}), ...(skills ? { skills } : {}), ...(agents ? { agents } : {}), ...(knowledge ? { knowledge } : {}), ...(projectSources ? { projectSources } : {}), ...(resourceRegistry ? { resourceRegistry } : {}), personQuota, personalMemory: personalMemories, channelMemory: channelMemories });
     const threadService = new ThreadService(repository, engine, Number(process.env.AEEIS_THREAD_CONTEXT_BUDGET_BYTES ?? DEFAULT_THREAD_HISTORY_BYTES));
     await new ConversationService(conversationStore, repository, threadService, undefined, undefined, undefined, undefined, conversationThreads).recover();
     await threadService.recover();

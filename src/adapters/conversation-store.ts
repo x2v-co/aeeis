@@ -37,6 +37,7 @@ const schema = z.object({
       state: z.enum(['suggested', 'negotiating', 'accepted', 'declined', 'blocked']), at: timestamp, reason: z.string().max(1000).optional(),
       receiver: z.object({ conversationId: identifier, taskId: identifier }).strict().optional(),
     }).strict().optional(),
+    roomId: identifier.optional(),
   }).strict()).max(100),
   messages: z.array(z.object({
     id: identifier, keyHash: hash, requestHash: hash, role: z.enum(['user', 'notification']), intent: z.enum(['discuss', 'execute']).optional(),

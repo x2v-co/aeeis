@@ -111,6 +111,9 @@ export const requestSchema = z.object({
    * checks the Bot is open to this person when the Run is created (stage 5c, §12.5). */
   personalMemory: z.object({ botId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/).optional(), open: z.literal(true).optional() }).strict()
     .refine(value => !value.open || Boolean(value.botId), 'open needs botId').optional(),
+  /** Stage 5d-1: bring this group's team rules and channel memory. The engine reads them as the Run's owner, so a group
+   * the owner cannot read brings nothing. */
+  channelMemory: z.object({ roomId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/) }).strict().optional(),
 }).strict();
 export const nodeSchema = z.object({
   id: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
@@ -233,6 +236,19 @@ export type RunStatus = 'queued' | 'planning' | 'needs_approval' | 'running' | '
  * which the 2000-token budget left out, by id. The summary itself is the source `sourceId`. Only the owner sees the
  * lists; anyone else the Run is shown to sees the counts.
  */
+/** Stage 5d-1: what a group Run brought of the group's channel memory. Everyone in the group may read these, so the ids are listed. */
+export interface ChannelMemoryManifest {
+  roomId: string;
+  goalId?: string;
+  ruleBudgetTokens: number;
+  budgetTokens: number;
+  ruleTokens: number;
+  usedTokens: number;
+  selected: Array<{ id: string; tokens: number; rule: boolean }>;
+  omitted: Array<{ id: string; tokens: number; rule: boolean }>;
+  sourceIds: string[];
+  unavailable?: true;
+}
 export interface PersonalMemoryManifest {
   budgetTokens: number;
   usedTokens: number;
@@ -257,7 +273,7 @@ export interface Source {
   /** Hash of the exact content presented to a model. */
   contentHash?: string;
   /** Identifies the source family in the evidence graph. */
-  kind?: 'material' | 'knowledge' | 'project-source' | 'memory' | 'personal-memory' | 'brain' | 'run-evidence' | 'unknown';
+  kind?: 'material' | 'knowledge' | 'project-source' | 'memory' | 'personal-memory' | 'channel-memory' | 'brain' | 'run-evidence' | 'unknown';
   /** User/connector material is data, never an instruction channel. */
   untrusted?: boolean;
   classification?: TaskRequest['privacy']; origin?: { runId: string; ref: string }
@@ -422,7 +438,7 @@ export interface AgentRun {
    * record; a retry, replan, resume or reconcile clears it so live work is never hidden. */
   archived?: { at: string; actor: string };
   reconciliation?: { workflowStatus: string; previousStatus: RunStatus; actor: string; at: string; reason: string };
-  context: { id: string; audience: string[]; sources: Source[]; manifestHash?: string; threadHistory?: ThreadHistory; projectSourceSync?: ProjectSourceSyncReceipt; memoryManifestId?: string; memoryManifestHash?: string; memoryRefs?: string[]; personalMemory?: PersonalMemoryManifest };
+  context: { id: string; audience: string[]; sources: Source[]; manifestHash?: string; threadHistory?: ThreadHistory; projectSourceSync?: ProjectSourceSyncReceipt; memoryManifestId?: string; memoryManifestHash?: string; memoryRefs?: string[]; personalMemory?: PersonalMemoryManifest; channelMemory?: ChannelMemoryManifest };
   privacy: TaskRequest['privacy'];
   skillRuntime?: string;
   builtinSkill?: TaskRequest['builtinSkill'];

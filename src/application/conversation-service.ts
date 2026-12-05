@@ -97,7 +97,7 @@ const messageSchema = z.object({
   speaker: speakerSchema.optional(),
   /** Which kind of work this explicit Run is. Missing keeps the runtime default and carries no skill profile. */
   taskKind: taskKindSchema.optional(),
-  runOptions: requestSchema.omit({ goal: true, goalId: true, taskExecution: true, preferredModel: true, personalMemory: true }).optional(),
+  runOptions: requestSchema.omit({ goal: true, goalId: true, taskExecution: true, preferredModel: true, personalMemory: true, channelMemory: true }).optional(),
 }).strict();
 /** The provider turn stays one inbound user message. This names the persona inside that request. */
 function resolveSpeaker(speaker: z.infer<typeof speakerSchema> | undefined, scope: Ownership, source?: ConversationMessageSource): ConversationSpeaker {
@@ -1155,11 +1155,11 @@ export class ConversationService implements LifeThreadInbox {
     conversation.recentTaskIds = [taskId, ...conversation.recentTaskIds.filter(id => id !== taskId)].slice(0, 10);
   }
 
-  async post(id: string, input: unknown, scope: Ownership, keyInput: unknown, canExecute: boolean, actor?: Principal, source?: ConversationMessageSource) {
-    const write = () => this.postUnchecked(id, input, scope, keyInput, canExecute, actor, source);
+  async post(id: string, input: unknown, scope: Ownership, keyInput: unknown, canExecute: boolean, actor?: Principal, source?: ConversationMessageSource, groupRoomId?: string) {
+    const write = () => this.postUnchecked(id, input, scope, keyInput, canExecute, actor, source, groupRoomId);
     return this.writeGate ? this.writeGate(id, scope, write) : write();
   }
-  private async postUnchecked(id: string, input: unknown, scope: Ownership, keyInput: unknown, canExecute: boolean, actor?: Principal, source?: ConversationMessageSource) {
+  private async postUnchecked(id: string, input: unknown, scope: Ownership, keyInput: unknown, canExecute: boolean, actor?: Principal, source?: ConversationMessageSource, groupRoomId?: string) {
     const body = messageSchema.parse(input), key = idempotencyKeySchema.parse(keyInput);
     if (body.intent !== 'execute' && body.runOptions) throw new Conflict('Run options require an explicit execution request');
     const keyHash = followupHash(key), requestHash = followupHash(body);
@@ -1172,7 +1172,7 @@ export class ConversationService implements LifeThreadInbox {
     if (body.intent === 'execute' && !canExecute) throw new Conflict('Model and dispatcher are not configured');
     // Someone else's Bot: checked again on every write, so closing it makes this chat read-only at once.
     const borrowed = await this.borrowedFor(snapshot, scope);
-    if (!borrowed || body.intent !== 'execute') return this.postChecked(id, body, key, keyHash, requestHash, snapshot, scope, actor, source, borrowed);
+    if (!borrowed || body.intent !== 'execute') return this.postChecked(id, body, key, keyHash, requestHash, snapshot, scope, actor, source, borrowed, undefined, groupRoomId);
     // The month's Run is taken before anything starts, so concurrent requests can never go past the owner's limit.
     const reservation = await this.openBots!.reserveRun(borrowed, scope, `${id}:${randomUUID()}`);
     let planned: string | undefined;
@@ -1191,7 +1191,7 @@ export class ConversationService implements LifeThreadInbox {
   }
 
   private async postChecked(id: string, body: z.infer<typeof messageSchema>, key: string, keyHash: string, requestHash: string, snapshot: Conversation, scope: Ownership, actor?: Principal, source?: ConversationMessageSource,
-    borrowed?: BorrowedBot, onPlanned?: (runId: string) => void) {
+    borrowed?: BorrowedBot, onPlanned?: (runId: string) => void, groupRoomId?: string) {
     // Resolve identity on the server. Profile text is context, never execution authority.
     const person = snapshot.agentId;
     // Built-in starter Bots use the entry chain with a fixed server profile; external admitted agents still cannot.
@@ -1205,7 +1205,7 @@ export class ConversationService implements LifeThreadInbox {
     const parent = body.intent === 'execute' && selected?.latestRunId ? await this.runs.get(selected.latestRunId, scope) : undefined;
     if (parent && !terminal.has(parent.status)) throw new Conflict('This task is still active; use its approval, answer or cancellation controls instead of starting another Run');
     const messageId = `message_${randomUUID()}`, at = new Date().toISOString();
-    const newTask: ConversationTask | undefined = body.newTask ? { id: `task_${randomUUID()}`, threadId: `thread_${randomUUID()}`, title: body.newTask.title, createdAt: at } : undefined;
+    const newTask: ConversationTask | undefined = body.newTask ? { id: `task_${randomUUID()}`, threadId: `thread_${randomUUID()}`, title: body.newTask.title, createdAt: at, ...(groupRoomId && !borrowed ? { roomId: groupRoomId } : {}) } : undefined;
     // A borrowed Bot's Run reads nothing but this chat and the Bot's public profile.
     const practice = body.intent === 'execute' && !borrowed && this.ownerActor(actor, scope) ? await this.readPractice(snapshot, scope, actor) : undefined;
     const ownMemory = body.intent === 'execute' && !borrowed && this.ownerActor(actor, scope) && source?.kind !== 'room' && !snapshot.botOwner;
@@ -1265,7 +1265,11 @@ export class ConversationService implements LifeThreadInbox {
         // 我的记忆 (and this Bot's own memory) only in the owner's own chat: never a borrowed Bot, a group or a Bot's own start.
         // A borrowed Bot brings only its memories its owner marked 「开放时也可用」; the engine checks it is still open (§12.5).
         const personalMemory = borrowed ? (openMemory ? { botId: borrowed.bot.id, open: true as const } : undefined) : ownMemory ? (bot ? { botId: bot.id } : {}) : undefined;
-        const request = requestSchema.parse({ ...options, goal: harnessGoal(current, task.title, body.text, speaker), materials, workingMemory: { enabled: true }, ...(preferredModel ? { preferredModel } : {}), ...(personalMemory ? { personalMemory } : {}) });
+        // Stage 5d-1: a task handed out in a group brings that group's team rules and channel memory; the engine reads them
+        // as this chat's owner, so a group the owner cannot read brings nothing.
+        const groupRoom = borrowed ? undefined : source?.kind === 'room' ? source.roomId : groupRoomId ?? task.roomId;
+        const channelMemory = body.intent === 'execute' && groupRoom ? { roomId: groupRoom } : undefined;
+        const request = requestSchema.parse({ ...options, goal: harnessGoal(current, task.title, body.text, speaker), materials, workingMemory: { enabled: true }, ...(preferredModel ? { preferredModel } : {}), ...(personalMemory ? { personalMemory } : {}), ...(channelMemory ? { channelMemory } : {}) });
         const runId = followupRunId(task.threadId, followupHash(message.id), scope);
         message.execution = { taskId: task.id, runId, ...(parent ? { parentRunId: parent.id } : {}), request, state: 'pending' };
         task.pendingMessageId = message.id;
@@ -1320,13 +1324,14 @@ export class ConversationService implements LifeThreadInbox {
    * would do it, spoken by the Bot that proposed it. It never starts work; the
    * same key returns the first proposal.
    */
-  async proposeTask(input: { agentId: string; proposerId: string; title: string; reason?: string; key: string }, scope: Ownership): Promise<{ conversationId: string; taskId: string }> {
+  /** `roomId`: the group it was proposed in; the task keeps it, so its Runs bring that group's channel memory (stage 5d-1). */
+  async proposeTask(input: { agentId: string; proposerId: string; title: string; reason?: string; key: string; roomId?: string }, scope: Ownership): Promise<{ conversationId: string; taskId: string }> {
     const thread = await this.lifeThread(input.agentId, input.agentId === 'aeeis' ? 'AEEIS' : input.agentId, scope);
     const key = idempotencyKeySchema.parse(input.key);
     const previous = thread.messages.find(message => message.keyHash === followupHash(key));
     const result = previous
       ? await this.finish(thread.id, previous.id, scope)
-      : await this.post(thread.id, { text: input.reason ? `${input.title}：${input.reason}` : input.title, expectedRevision: thread.revision, newTask: { title: input.title }, intent: 'discuss', focus: 'keep', speaker: { role: 'agent', id: input.proposerId } }, scope, key, false);
+      : await this.post(thread.id, { text: input.reason ? `${input.title}：${input.reason}` : input.title, expectedRevision: thread.revision, newTask: { title: input.title }, intent: 'discuss', focus: 'keep', speaker: { role: 'agent', id: input.proposerId } }, scope, key, false, undefined, undefined, input.roomId);
     const taskId = result.message.route.taskIds[0];
     if (!taskId) throw new Conflict('提议没有落成任务');
     return { conversationId: thread.id, taskId };

@@ -1,6 +1,6 @@
 # 频道记忆：先用起来，再让 Bot 提议、让人分享
 
-状态：草案，2026-12-04；第 9 节的问题已于同日定下。接着《记忆：人、Bot 和频道各记什么》（`2026-12-02-memory.md`）：那份文档把频道记忆写成「已有」，5b 没做频道记忆的候选（第 9 节「没做的」），5c 也不让 `recall` 查频道记忆（第 12.6 节）。本文补上这一块。
+状态：草案，2026-12-04；第 9 节的问题已于同日定下；5d-1 已按第 3、4 节做完。接着《记忆：人、Bot 和频道各记什么》（`2026-12-02-memory.md`）：那份文档把频道记忆写成「已有」，5b 没做频道记忆的候选（第 9 节「没做的」），5c 也不让 `recall` 查频道记忆（第 12.6 节）。本文补上这一块。
 
 ## 0. 今天是什么样
 
@@ -36,25 +36,34 @@
 **群里 Bot 的回话。** `replyAs` 的输入加两段：
 
 - `team_rules`：这个群生效的团队规则，原样给，按确认时间排，最多 20 条、500 token。提示词不变，现在它说的「团队规则」终于有了内容。
-- `channel_memory_untrusted`：其余生效的频道记忆，置顶的先带，然后按确认时间从新到旧，装满 1000 token 停。
+- `channel_memory_untrusted`：其余生效的频道记忆，按确认时间从新到旧，装满 1000 token 停。Goal Memory 没有「置顶」，所以不分先后。
 
 不管说话的是谁、是不是这个 Bot 的主人，都带同一份：群里每个人本来就能读。隐私级别高于「内部」的、私人范围的不带，和今天成员能读的范围一样。
 
-**群里交出去的 Run。** 来源是群的 Run（`source.kind === 'room'`）创建时，引擎按这个群的 Goal 读频道记忆，选法同上：团队规则全带（500 token 内），其余 1000 token。写进 Context Manifest：
+**群里交出去的 Run。** 群里的 Run 创建时，引擎按这个群的 Goal 读频道记忆，选法同上：团队规则最多 20 条、500 token，其余 1000 token。「群里的 Run」指：
 
-- `context.channelMemory`：`{ goalId, selected, omitted, budgetTokens, usedTokens }`。
-- 带上的内容作为一个来源：团队规则标 `kind: 'channel-rule'`，其余标 `kind: 'channel-memory'`、`untrusted: true`。
+- 来源是群的消息（`source.kind === 'room'`）；
+- Bot 在群里提议、自己开始的任务：`proposeTask` 把群记在任务上（`task.roomId`），之后不管是 Bot 自己开始，还是有人在和这个 Bot 的私聊里点开始，都按这个群带；
+- 借用别人 Bot 的对话不带。
 
-这一步不依赖 Run 的主人是不是群主：能在群里交任务的人，本来就能读频道记忆。引擎按 Run 的主人在这个群里的角色再查一遍（群主、编辑、只读成员都可以读），不靠请求里带的字段。
+Run 只带它的隐私级别允许的：标「公开」的 Run 不带「内部」的频道记忆。读失败（不是没权限）时 Run 照常开始，Context Manifest 记 `unavailable`。
 
-**Run 页。** 群里能看到这个 Run 的人，在「过程与证据」里看到带了哪几条频道记忆，带链接回频道记忆面板。
+请求里的 `channelMemory: { roomId }` 只由服务端填，客户端带这个字段会被拒绝（400）。写进 Context Manifest：
+
+- `context.channelMemory`：`{ roomId, goalId, ruleBudgetTokens, budgetTokens, ruleTokens, usedTokens, selected, omitted, sourceIds }`；读失败时只有 `unavailable: true`，Run 照常开始。
+- 带上的内容最多两个来源，都是 `kind: 'channel-memory'`、`untrusted: true`：`channel-memory:<群>/rules` 是团队规则，`channel-memory:<群>/memory` 是其余的。
+- `run.created` 事件记下带了几条、没带几条和 token。
+
+这一步不依赖 Run 的主人是不是群主：能在群里交任务的人，本来就能读频道记忆。引擎按 Run 的主人在这个群里的角色再查一遍（群主、编辑、只读成员都可以读），读不到就不带，不靠请求里带的字段。频道记忆的来源不算 5b 提议里的「外部来源」。
+
+**Run 页。** 能看到这个 Run 的人在「过程与证据」的记忆那一行看到「频道记忆：带上团队规则 N 条、其他 M 条，约 X token；因为预算没带上 K 条」，带上的内容在来源里。
 
 **不带的。** 1 对 1 的私聊、AEEIS 主对话、借用别人 Bot 的对话：这些不是群，没有频道记忆。
 
 ## 4. 谁能写
 
-- **群主和编辑能记下、修正、撤回。** `addMemory` / `correctMemory` / `retractMemory` 改成：Goal 的主人，或者这个 Goal 所在群里角色是群主或编辑的人。只读成员和 Bot 不能写。
-- **记下谁写的。** 每条加 `recordedBy`（人的 ID）。条目的 `owner` 照旧是 Goal 的主人，租户和行级安全不变。
+- **群主和编辑能记下、修正、撤回。** `addMemory` / `correctMemory` / `retractMemory` 改成：Goal 的主人，或者这个 Goal 所在群里角色是群主或编辑的人。只读成员和 Bot 不能写。编辑只能记下和改动群里人人能读的那些（「公开」或「内部」、不是私人范围）；机密和私人的只有群主能记、能改，编辑看不到也碰不到。
+- **记下谁写的。** 每条加 `recordedBy`（人的 ID），修正时换成修正的人；撤回记 `retractedBy`。审计里的操作人也是写的人。条目的 `owner` 照旧是 Goal 的主人，租户和行级安全不变。
 - **移出成员（4c）。** 这个人在群里写的频道记忆留在群里，`recordedBy` 留着，页面显示「已移出的成员」。这和上一份文档第 8 节一致。
 
 ## 5. Bot 提议（5d-2）
