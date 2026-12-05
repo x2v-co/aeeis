@@ -46,6 +46,8 @@
 - Bot 在群里提议、自己开始的任务：`proposeTask` 把群记在任务上（`task.roomId`），之后不管是 Bot 自己开始，还是有人在和这个 Bot 的私聊里点开始，都按这个群带；
 - 借用别人 Bot 的对话不带。
 
+Run 只带它的隐私级别允许的：标「公开」的 Run 不带「内部」的频道记忆。读失败（不是没权限）时 Run 照常开始，Context Manifest 记 `unavailable`。
+
 请求里的 `channelMemory: { roomId }` 只由服务端填，客户端带这个字段会被拒绝（400）。写进 Context Manifest：
 
 - `context.channelMemory`：`{ roomId, goalId, ruleBudgetTokens, budgetTokens, ruleTokens, usedTokens, selected, omitted, sourceIds }`；读失败时只有 `unavailable: true`，Run 照常开始。
@@ -60,7 +62,7 @@
 
 ## 4. 谁能写
 
-- **群主和编辑能记下、修正、撤回。** `addMemory` / `correctMemory` / `retractMemory` 改成：Goal 的主人，或者这个 Goal 所在群里角色是群主或编辑的人。只读成员和 Bot 不能写。
+- **群主和编辑能记下、修正、撤回。** `addMemory` / `correctMemory` / `retractMemory` 改成：Goal 的主人，或者这个 Goal 所在群里角色是群主或编辑的人。只读成员和 Bot 不能写。编辑只能记下和改动群里人人能读的那些（「公开」或「内部」、不是私人范围）；机密和私人的只有群主能记、能改，编辑看不到也碰不到。
 - **记下谁写的。** 每条加 `recordedBy`（人的 ID），修正时换成修正的人；撤回记 `retractedBy`。审计里的操作人也是写的人。条目的 `owner` 照旧是 Goal 的主人，租户和行级安全不变。
 - **移出成员（4c）。** 这个人在群里写的频道记忆留在群里，`recordedBy` 留着，页面显示「已移出的成员」。这和上一份文档第 8 节一致。
 

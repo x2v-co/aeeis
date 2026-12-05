@@ -388,6 +388,7 @@ export class AeeisService {
   async addMemory(goalId: Id, input: CreateMemoryInput, now = new Date().toISOString(), actor = "owner", tenantId = "local", context?: ChangeContext): Promise<MemoryEntry> {
     // Stage 5d-1: the Goal's owner, or an owner or editor of the group it belongs to. The entry stays the Goal owner's.
     const owner = (await this.writableMemoryGoal(goalId, actor, tenantId)).owner ?? 'owner';
+    if (actor !== owner) this.assertMemberWritable(input.scope ?? 'project', input.classification ?? 'internal');
     if (!input.content.trim()) throw new Error("Memory content is required");
     const evidenceRefs = [...new Set((input.evidenceRefs ?? []).map(ref => ref.trim()).filter(Boolean))];
     if (evidenceRefs.length > 100) throw new Error('A memory can reference at most 100 evidence items');
@@ -411,7 +412,7 @@ export class AeeisService {
       createdAt: now,
       updatedAt: now,
     };
-    await this.store.saveMemory(memory, context);
+    await this.store.saveMemory(memory, context ?? this.memoryWriteContext(memory, goalId, owner, actor, 'memory.save'));
     return memory;
   }
 
@@ -420,7 +421,7 @@ export class AeeisService {
     const owner = (await this.writableMemoryGoal(goalId, actor, tenantId)).owner ?? 'owner';
     const stored = (await this.store.getMemories(goalId)).find(memory => memory.id === memoryId);
     const previous = normalizeMemory(stored);
-    if (!this.owns(previous, owner, tenantId)) throw new AeeisNotFound(`Unknown memory: ${memoryId}`);
+    if (!this.owns(previous, owner, tenantId) || (actor !== owner && !memberReadableMemory(previous))) throw new AeeisNotFound(`Unknown memory: ${memoryId}`);
     if (previous.state !== 'active') throw new AeeisConflict('Only an active memory can be corrected');
     if (!input.content.trim()) throw new Error('Memory content is required');
     const evidenceRefs = [...new Set((input.evidenceRefs ?? previous.evidenceRefs ?? []).map(ref => ref.trim()).filter(Boolean))];
@@ -443,7 +444,8 @@ export class AeeisService {
       updatedAt: now,
     };
     try {
-      await this.store.commitMemoryRevision(stored!, next, context);
+      if (actor !== owner) this.assertMemberWritable(next.scope ?? 'project', next.classification ?? 'internal');
+      await this.store.commitMemoryRevision(stored!, next, context ?? this.memoryWriteContext(previous, goalId, owner, actor, 'memory.correct'));
       return next;
     } catch (error) {
       if (error instanceof MemoryWriteConflict) throw new AeeisConflict('Memory changed during correction; reload and retry');
@@ -457,7 +459,7 @@ export class AeeisService {
     if (!reason.trim()) throw new Error('Memory retraction reason is required');
     const stored = (await this.store.getMemories(goalId)).find(memory => memory.id === memoryId);
     const current = normalizeMemory(stored);
-    if (!this.owns(current, owner, tenantId)) throw new AeeisNotFound(`Unknown memory: ${memoryId}`);
+    if (!this.owns(current, owner, tenantId) || (actor !== owner && !memberReadableMemory(current))) throw new AeeisNotFound(`Unknown memory: ${memoryId}`);
     if (current.state !== 'active') throw new AeeisConflict('Only an active memory can be retracted');
     const next: MemoryEntry = { ...current, state: 'retracted', updatedAt: now, retractedAt: now, retractionReason: reason.trim(), retractedBy: actor };
     try {
@@ -882,6 +884,15 @@ export class AeeisService {
     if (room.status !== 'active') throw new AeeisConflict('这间已归档，只能阅读，不能再写入');
     return goal;
   }
+  /** A group editor writes only what every member may read, so they can always see what they wrote (stage 5d-1). */
+  private assertMemberWritable(scope: MemoryEntry['scope'], classification: NonNullable<MemoryEntry['classification']>): void {
+    if (scope === 'private' || classificationRank(classification) > classificationRank('internal')) throw new AeeisConflict('编辑只能记下「公开」或「内部」的频道记忆；机密和私人的请群主来记');
+  }
+  /** An editor's write is audited as the editor; the Goal owner's keeps the store's own default. */
+  private memoryWriteContext(memory: MemoryEntry, goalId: Id, owner: string, actor: string, trigger: string): ChangeContext | undefined {
+    if (actor === owner) return undefined;
+    return { actor: { kind: 'user', id: actor }, reason: { ...(memory.evidenceRunId ? { runId: memory.evidenceRunId } : { taskId: goalId }), trigger } };
+  }
   private assertOwnedGoal(goal: Goal | undefined, goalId: Id, owner: string, tenantId: string): Goal {
     if (!goal || !this.owns(goal, owner, tenantId)) throw new AeeisNotFound(`Unknown goal: ${goalId}`);
     return goal;
@@ -987,4 +998,9 @@ function mergeContextItems<T extends { id: string }>(items: T[]): T[] {
     byId.set(item.id, item);
   }
   return [...byId.values()];
+}
+
+/** What a group member who is not the Goal owner may read of its memory: the same as listMemories gives them. */
+function memberReadableMemory(memory: MemoryEntry): boolean {
+  return (memory.state ?? 'active') === 'active' && memory.scope !== 'private' && classificationRank(memory.classification ?? 'internal') <= classificationRank('internal');
 }

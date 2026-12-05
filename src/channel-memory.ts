@@ -1,6 +1,8 @@
 import type { MemoryEntry } from './contracts.js';
 import { estimateTokens } from './personal-memories.js';
 import type { Ownership } from './security/principal.js';
+import { AeeisNotFound } from './application/aeeis-service.js';
+import { RoomMembershipConflict } from './room-membership.js';
 
 /**
  * Stage 5d-1 (docs/design/2026-12-04-channel-memory.md §3): what a group's Bot replies and the Runs handed out in the
@@ -39,9 +41,16 @@ export function isTeamRule(memory: Pick<MemoryEntry, 'kind' | 'source'>): boolea
   return memory.kind === 'decision' && memory.source.trim().startsWith(TEAM_RULE_SOURCE);
 }
 
+export type ChannelMemoryClassification = NonNullable<MemoryEntry['classification']>;
+export interface ChannelMemoryOptions {
+  /** What the reader may take in, e.g. a Run's privacy allows; on top of what every member may read. */
+  classifications?: readonly ChannelMemoryClassification[];
+}
+
 /** Team rules oldest first, so the rule settled earliest stays when they overflow; the rest newest first. */
-export function selectChannelMemory(roomId: string, goalId: string, memories: readonly MemoryEntry[]): ChannelMemorySummary {
-  const usable = memories.filter(sharedChannelMemory);
+export function selectChannelMemory(roomId: string, goalId: string, memories: readonly MemoryEntry[], options: ChannelMemoryOptions = {}): ChannelMemorySummary {
+  const allowed = options.classifications;
+  const usable = memories.filter(memory => sharedChannelMemory(memory) && (!allowed || allowed.includes(memory.classification ?? 'internal')));
   const byCreated = (left: MemoryEntry, right: MemoryEntry) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id);
   const rules = usable.filter(isTeamRule).sort(byCreated);
   const rest = usable.filter(memory => !isTeamRule(memory)).sort((left, right) => byCreated(right, left));
@@ -68,22 +77,31 @@ export function selectChannelMemory(roomId: string, goalId: string, memories: re
   };
 }
 
+/** Not a member, or no longer one: nothing to bring, which is not a failure. */
+function noAccess(error: unknown): boolean { return error instanceof AeeisNotFound || error instanceof RoomMembershipConflict; }
+
 export interface ChannelMemoryDomain {
   listGoalsInRoomForPrincipal(roomId: string, principalId: string, tenantId: string): Promise<Array<{ id: string; status?: string }>>;
   listMemories(goalId: string, owner: string, tenantId: string): Promise<MemoryEntry[]>;
 }
 
-/** Reads a group's channel memory as `scope` would see it; undefined when `scope` cannot read the group or it has no Goal. */
+/**
+ * Reads a group's channel memory as `scope` would see it; undefined when `scope` cannot read the group or it has no Goal.
+ * Any other failure (the store is down) is thrown, so callers can say the read failed rather than that there was nothing.
+ */
 export class ChannelMemories {
   constructor(private readonly domain: ChannelMemoryDomain) {}
-  async summary(scope: Ownership, roomId: string): Promise<ChannelMemorySummary | undefined> {
+  async summary(scope: Ownership, roomId: string, options: ChannelMemoryOptions = {}): Promise<ChannelMemorySummary | undefined> {
     let goals: Array<{ id: string; status?: string }>;
     try { goals = await this.domain.listGoalsInRoomForPrincipal(roomId, scope.owner, scope.tenantId); }
-    catch { return undefined; }
+    catch (error) { if (noAccess(error)) return undefined; throw error; }
     // The group's memory lives on its active Goal, the one its memory panel writes to.
     const goal = goals.find(item => item.status === 'active') ?? goals[0];
     if (!goal) return undefined;
-    return selectChannelMemory(roomId, goal.id, await this.domain.listMemories(goal.id, scope.owner, scope.tenantId));
+    let memories: MemoryEntry[];
+    try { memories = await this.domain.listMemories(goal.id, scope.owner, scope.tenantId); }
+    catch (error) { if (noAccess(error)) return undefined; throw error; }
+    return selectChannelMemory(roomId, goal.id, memories, options);
   }
 }
 

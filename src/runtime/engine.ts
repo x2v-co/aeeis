@@ -42,7 +42,7 @@ import type { AeeisService } from '../application/aeeis-service.js';
 import { parseActivationChange, type ActiveEvolution, type EvolutionSnapshotProvider } from '../evolution-activation.js';
 import { DailyQuotaExceeded, MemberSuspended, SUSPENDED_NOTE, type PersonQuotaPort } from '../person-quota.js';
 import { MEMORY_RECALL_CALLS_PER_TASK, MEMORY_SUMMARY_TITLE, MEMORY_SUMMARY_TOKENS, OPEN_MEMORY_TOKENS, type MemoryRecall, type MemorySummary } from '../personal-memories.js';
-import { CHANNEL_MEMORY_TITLE, CHANNEL_MEMORY_TOKENS, CHANNEL_RULES_TITLE, CHANNEL_RULE_TOKENS, type ChannelMemorySummary } from '../channel-memory.js';
+import { CHANNEL_MEMORY_TITLE, CHANNEL_MEMORY_TOKENS, CHANNEL_RULES_TITLE, CHANNEL_RULE_TOKENS, type ChannelMemoryOptions, type ChannelMemorySummary } from '../channel-memory.js';
 import { globalBudgetReconciliationSchema, normalizeUsd, type GlobalBudgetLedger, type GlobalBudgetReservation, type GlobalBudgetSelector, type GlobalBudgetSelection, type GlobalBudgetUsage } from '../global-budget.js';
 import { escapeMaterialRef, materialContentHash, materialQueryTerms, materialExcerpt, materialFormat, materialForModel, presentedMaterials, readMaterialPage, isSmallTabularSource } from './materials.js';
 import { CsvQueryInputError, queryCsvSource } from './csv-query.js';
@@ -515,7 +515,7 @@ export class Conflict extends Error {}
 export class BotReplyNotice extends Conflict {}
 /** Stage 5d-1: where the engine reads a group's team rules and channel memory from (ChannelMemories), as `scope` sees them. */
 export interface ChannelMemoryReader {
-  summary(scope: { owner: string; tenantId: string }, roomId: string): Promise<ChannelMemorySummary | undefined>;
+  summary(scope: { owner: string; tenantId: string }, roomId: string, options?: ChannelMemoryOptions): Promise<ChannelMemorySummary | undefined>;
 }
 /** Where the engine reads a person's memory summary from (PersonalMemories). */
 export interface PersonalMemoryReader {
@@ -1516,7 +1516,8 @@ export class AgentEngine {
     if (request.channelMemory && this.channelMemory) {
       const roomId = request.channelMemory.roomId;
       const read = await prepare('channel-memory', async (): Promise<ChannelMemorySummary | { unavailable: true } | { none: true }> => {
-        try { return await this.channelMemory!.summary({ owner, tenantId }, roomId) ?? { none: true }; }
+        // Only what this Run's privacy allows: a public Run never takes in internal channel memory.
+        try { return await this.channelMemory!.summary({ owner, tenantId }, roomId, { classifications: allowedKnowledgeClassifications(request.privacy) }) ?? { none: true }; }
         catch (error) { console.error('AEEIS channel memory unavailable; the Run starts without it', error instanceof Error ? error.message : error); return { unavailable: true }; }
       });
       if ('unavailable' in read) channelMemory = { roomId, ruleBudgetTokens: CHANNEL_RULE_TOKENS, budgetTokens: CHANNEL_MEMORY_TOKENS, ruleTokens: 0, usedTokens: 0, selected: [], omitted: [], sourceIds: [], unavailable: true };

@@ -6,6 +6,7 @@ import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.
 import { InMemoryConversationStore } from '../src/adapters/conversation-store.js';
 import { InMemoryStore } from '../src/adapters/in-memory-store.js';
 import { AeeisService } from '../src/application/aeeis-service.js';
+import type { ChangeAuditApi } from '../src/change-audit.js';
 import { InMemoryRoomMembershipRepository } from '../src/room-membership.js';
 import { InMemorySessionEventRepository, SessionEventService } from '../src/session-events.js';
 import { InMemoryOwnedBotStore } from '../src/owned-bots.js';
@@ -85,6 +86,39 @@ describe('who may write a group\'s channel memory (§4)', () => {
     expect((await domain.listMemories(goal.id, 'alice', 'team-a')).map(memory => memory.state)).toEqual(['superseded', 'retracted', 'active']);
   });
 
+  it('audits an editor\'s writes as the editor, and the owner\'s as the owner', async () => {
+    const store = new InMemoryStore();
+    const domain = new AeeisService(store, [], new InMemoryRoomMembershipRepository());
+    const room = await domain.createRoom({ title: '发布协作' }, undefined, 'alice', 'team-a');
+    const goal = await domain.createGoal({ title: '发布协作', roomId: room.id }, undefined, 'alice', 'team-a');
+    await domain.addRoomMember(room.id, 'bob', 'editor', 'alice', 'team-a');
+    const mine = await domain.addMemory(goal.id, { kind: 'fact', content: '客户是 A 公司' }, undefined, 'alice', 'team-a');
+    const bobs = await domain.addMemory(goal.id, { kind: 'fact', content: '演示在周四' }, undefined, 'bob', 'team-a');
+    const corrected = await domain.correctMemory(goal.id, mine.id, { kind: 'fact', content: '客户是 B 公司' }, undefined, 'bob', 'team-a');
+    await domain.retractMemory(goal.id, bobs.id, '取消了', undefined, 'bob', 'team-a');
+    const audit = await (store.changeAudit as ChangeAuditApi).list();
+    const actors = audit.filter(item => item.subjectKind === 'memory').map(item => [item.subjectId, item.actor.id]);
+    expect(actors).toEqual([[mine.id, 'alice'], [bobs.id, 'bob'], [mine.id, 'bob'], [bobs.id, 'bob']]);
+    expect(corrected.recordedBy).toBe('bob');
+  });
+
+  it('lets an editor write and change only what every member may read', async () => {
+    const { domain, goal } = await group();
+    const secret = await domain.addMemory(goal.id, { kind: 'fact', content: '报价 30 万', classification: 'confidential' }, undefined, 'alice', 'team-a');
+    const ownPrivate = await domain.addMemory(goal.id, { kind: 'note', content: '只给群主', scope: 'private' }, undefined, 'alice', 'team-a');
+    const shared = await domain.addMemory(goal.id, { kind: 'fact', content: '客户是 A 公司' }, undefined, 'alice', 'team-a');
+    for (const id of [secret.id, ownPrivate.id]) {
+      await expect(domain.correctMemory(goal.id, id, { kind: 'fact', content: '改掉' }, undefined, 'bob', 'team-a')).rejects.toThrow('Unknown memory');
+      await expect(domain.retractMemory(goal.id, id, '不要了', undefined, 'bob', 'team-a')).rejects.toThrow('Unknown memory');
+    }
+    await expect(domain.addMemory(goal.id, { kind: 'fact', content: 'x', classification: 'confidential' }, undefined, 'bob', 'team-a')).rejects.toThrow('编辑只能记下');
+    await expect(domain.addMemory(goal.id, { kind: 'fact', content: 'x', scope: 'private' }, undefined, 'bob', 'team-a')).rejects.toThrow('编辑只能记下');
+    await expect(domain.correctMemory(goal.id, shared.id, { kind: 'fact', content: '客户是 A 公司', classification: 'confidential' }, undefined, 'bob', 'team-a')).rejects.toThrow('编辑只能记下');
+    // The owner still can, and the refused attempts changed nothing.
+    expect(await domain.correctMemory(goal.id, secret.id, { kind: 'fact', content: '报价 28 万', classification: 'confidential' }, undefined, 'alice', 'team-a')).toMatchObject({ version: 2 });
+    expect((await domain.listMemories(goal.id, 'alice', 'team-a')).filter(memory => memory.state === 'active').map(memory => memory.content).sort()).toEqual(['只给群主', '客户是 A 公司', '报价 28 万'].sort());
+  });
+
   it('refuses a read-only member, a Bot, someone outside the group and an archived group', async () => {
     const { domain, room, goal } = await group();
     await expect(domain.addMemory(goal.id, { kind: 'fact', content: 'x' }, undefined, 'carol', 'team-a')).rejects.toThrow('只有群主和编辑能写频道记忆');
@@ -107,6 +141,12 @@ describe('who may write a group\'s channel memory (§4)', () => {
     expect(carol?.memory).not.toContain('报价');
     expect(await memories.summary({ owner: 'dave', tenantId: 'team-a' }, room.id)).toBeUndefined();
     expect(await memories.summary({ owner: 'alice', tenantId: 'team-b' }, room.id)).toBeUndefined();
+  });
+
+  it('says a failed read failed, rather than that there was nothing', async () => {
+    const { domain, room } = await group();
+    vi.spyOn(domain, 'listGoalsInRoomForPrincipal').mockRejectedValueOnce(new Error('connection reset'));
+    await expect(new ChannelMemories(domain).summary({ owner: 'alice', tenantId: 'team-a' }, room.id)).rejects.toThrow('connection reset');
   });
 });
 
@@ -168,6 +208,23 @@ describe('a group\'s Bot replies and Runs bring its channel memory (§3)', () =>
     expect(brought[0]!.content).toBe('- 发布说明都用表格');
     expect(JSON.stringify(run!.context)).not.toContain('报价');
     expect(run!.events.find(event => event.type === 'run.created')!.data).toMatchObject({ channelMemory: { selected: 2, omitted: 0 } });
+  });
+
+  it('brings only what the Run\'s privacy allows: a public Run takes in no internal item', async () => {
+    const f = await team();
+    const open = await f.remember('alice', { kind: 'fact', content: '官网改版了', classification: 'public' });
+    await f.remember('alice', { kind: 'decision', content: '发布说明都用表格', source: '团队规则', classification: 'internal' });
+    const run = await f.engine.create({ goal: '写一段公告', privacy: 'public', channelMemory: { roomId: f.roomId } } as never, 'alice', 'team-a');
+    expect(run.context.channelMemory?.selected).toEqual([{ id: open.id, tokens: expect.any(Number), rule: false }]);
+    expect(JSON.stringify(run.context)).not.toContain('表格');
+    expect(run.context.sources.filter(source => source.kind === 'channel-memory').every(source => source.classification === 'public')).toBe(true);
+  });
+
+  it('marks the Run when the group\'s memory could not be read, and still starts it', async () => {
+    const f = await team();
+    vi.spyOn(f.engine.channelMemory!, 'summary').mockRejectedValueOnce(new Error('connection reset'));
+    const run = await f.engine.create({ goal: '写一段公告', channelMemory: { roomId: f.roomId } } as never, 'alice', 'team-a');
+    expect(run.context.channelMemory).toMatchObject({ roomId: f.roomId, unavailable: true, selected: [] });
   });
 
   it('brings nothing for a group the Run\'s owner cannot read, whatever the request says', async () => {
