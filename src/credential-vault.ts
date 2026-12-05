@@ -495,8 +495,8 @@ CREATE TABLE IF NOT EXISTS aeeis_credential_uses (
   owner_kind text NOT NULL, owner_id text NOT NULL,
   PRIMARY KEY (tenant_id, id)
 );
--- The credential's owner on every use, so removing a member also finds the uses of credentials they deleted earlier.
-ALTER TABLE aeeis_credential_uses ADD COLUMN IF NOT EXISTS owner_kind text, ADD COLUMN IF NOT EXISTS owner_id text;
+-- owner_kind/owner_id: the credential's owner on every use, so removing a member also finds the uses of credentials
+-- they deleted earlier. No server had the vault on before these columns, so there is no upgrade step.
 CREATE INDEX IF NOT EXISTS aeeis_credential_uses_credential_idx ON aeeis_credential_uses(tenant_id, credential_id, at DESC);
 CREATE INDEX IF NOT EXISTS aeeis_credential_uses_owner_idx ON aeeis_credential_uses(tenant_id, owner_kind, owner_id);`;
 
@@ -921,6 +921,15 @@ export function takeVaultEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv 
   return taken;
 }
 
+/** The vault's master key and the previous ones, with an error that names the vault's settings, not the content key's. */
+export function parseVaultKeys(keyText: string, previousText = ''): { master: Buffer; previous: Buffer[] } {
+  try {
+    return { master: parseMasterKey(keyText.trim()), previous: previousText.split(/[\s,]+/).filter(Boolean).map(parseMasterKey) };
+  } catch {
+    throw new Error('AEEIS_VAULT_KEY_FILE (and each of AEEIS_VAULT_PREVIOUS_KEYS) must be 32 bytes written as base64 or 64 hex characters');
+  }
+}
+
 export type VaultSetup = { vault: CredentialVault; disabledReason?: undefined; close(): Promise<void> } | { vault?: undefined; disabledReason: string; close?: undefined };
 
 /**
@@ -935,13 +944,7 @@ export async function vaultFromEnv(env: NodeJS.ProcessEnv, deps: CredentialVault
   delete env.AEEIS_VAULT_PREVIOUS_KEYS;
   if (!env.DATABASE_URL) return { disabledReason: '密码库要用 PostgreSQL：文件存储是明文，不能放密码。' };
   if (!keyText) return { disabledReason: '没配密码库的主密钥（AEEIS_VAULT_KEY_FILE），密码库没开。' };
-  let master: Buffer, previous: Buffer[];
-  try {
-    master = parseMasterKey(keyText);
-    previous = previousText.split(/[\s,]+/).filter(Boolean).map(parseMasterKey);
-  } catch {
-    throw new Error('AEEIS_VAULT_KEY_FILE (and each of AEEIS_VAULT_PREVIOUS_KEYS) must be 32 bytes written as base64 or 64 hex characters');
-  }
+  const { master, previous } = parseVaultKeys(keyText, previousText);
   const keys = PostgresCredentialStore.keyStore(env.DATABASE_URL);
   const store = new PostgresCredentialStore(env.DATABASE_URL, vaultCipher(master, keys.keys, previous));
   try { await store.init(); } catch (error) { await store.close(); await keys.close(); throw error; }

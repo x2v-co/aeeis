@@ -24,14 +24,15 @@ loadFileEnvironment();
 if (!process.env.DATABASE_URL) { console.error('DATABASE_URL is required'); process.exit(2); }
 if (command === 'vault-rewrap') {
   // The vault's master key never touches content encryption: its own data keys, its own table.
-  const { takeVaultEnvironment, vaultCipher, PostgresCredentialStore } = await dist('credential-vault.js');
-  const { parseMasterKey } = await dist('content-encryption.js');
+  const { takeVaultEnvironment, vaultCipher, parseVaultKeys, PostgresCredentialStore } = await dist('credential-vault.js');
   const env = takeVaultEnvironment(process.env);
   if (!env.AEEIS_VAULT_KEY?.trim()) { console.error('AEEIS_VAULT_KEY_FILE is required'); process.exit(2); }
-  const previous = (env.AEEIS_VAULT_PREVIOUS_KEYS ?? '').split(/[\s,]+/).filter(Boolean).map(parseMasterKey);
+  let parsed;
+  try { parsed = parseVaultKeys(env.AEEIS_VAULT_KEY, env.AEEIS_VAULT_PREVIOUS_KEYS); }
+  catch (error) { console.error(error.message); process.exit(2); }
   const keys = PostgresCredentialStore.keyStore(process.env.DATABASE_URL);
   try {
-    const result = await vaultCipher(parseMasterKey(env.AEEIS_VAULT_KEY.trim()), keys.keys, previous).rewrap();
+    const result = await vaultCipher(parsed.master, keys.keys, parsed.previous).rewrap();
     console.log(`rewrapped ${result.rewrapped} vault data keys; ${result.current} already used the current master key`);
   } finally { await keys.close(); }
   process.exit(0);

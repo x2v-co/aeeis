@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.js';
 import {
   CredentialProblem, CredentialVault, DEFAULT_BLOCKED_PATHS, InMemoryCredentialStore, decideUse, ineligibility, isBlocked, maskUsername,
-  normalizeSecret, takeVaultEnvironment, vaultCipher, vaultFromEnv, type Credential, type CredentialGrant, type RunUseContext,
+  normalizeSecret, parseVaultKeys, takeVaultEnvironment, vaultCipher, vaultFromEnv, type Credential, type CredentialGrant, type RunUseContext,
 } from '../src/credential-vault.js';
 import { RedactionTable, valueForms } from '../src/credential-redaction.js';
 import { buildApp } from '../src/runtime/http.js';
@@ -340,6 +340,9 @@ describe('turning the vault on (§4)', () => {
     expect(await vaultFromEnv(taken, deps)).toMatchObject({ disabledReason: expect.stringContaining('PostgreSQL') });
     expect(await vaultFromEnv({ DATABASE_URL: 'postgres://localhost/x' }, deps)).toMatchObject({ disabledReason: expect.stringContaining('AEEIS_VAULT_KEY_FILE') });
     await expect(vaultFromEnv({ DATABASE_URL: 'postgres://localhost/x', AEEIS_VAULT_KEY: 'too-short' }, deps)).rejects.toThrow('AEEIS_VAULT_KEY_FILE');
+    const good = randomBytes(32).toString('base64');
+    expect(() => parseVaultKeys(good, 'not-a-key')).toThrow('AEEIS_VAULT_PREVIOUS_KEYS');
+    expect(parseVaultKeys(` ${good}\n`, `${good}, ${randomBytes(32).toString('hex')}`).previous).toHaveLength(2);
   });
 });
 
