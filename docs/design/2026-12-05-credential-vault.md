@@ -1,0 +1,226 @@
+# 密码库：Bot 用得上，却看不到密码
+
+状态：草案，2026-12-05；第 9 节的 1Password、Bitwarden 部分已于同日对着官方文档核对。第 11 节的问题还没定。
+
+## 0. 今天是什么样
+
+- **Bot 的电脑**是沙箱主机上每个 Run 一个 Docker 容器（`sandbox/`）。容器在内部网络里，只能经 `proxy.py` 出去，按主机白名单放行。模型在容器里有 shell。
+- **浏览器**是 `browse.py` → `runner.browse`：每次调用起一个无头 Chromium，按步骤 `click / type / press / wait`，留截图。没有登录态，调用结束就丢。
+- **要登录的网站今天只能把密码写进对话。** 写进去的密码进了模型上下文、Run 记录、群聊记录和日志，任何读得到这些的人和模型都看得到。
+- **已经有一个好先例：模型中继。** 真实的模型 API Key 经 `relay_ctl.py` 走 Unix socket 进沙箱，不进命令行、容器环境变量和 Docker 记录。
+- **已经有静态加密。** `content-encryption.ts`：每个租户一把数据密钥，用主密钥包起来，AES-256-GCM。只在 PostgreSQL 存储上生效，文件存储是明文。
+
+## 1. 目标
+
+- 人把网站账号（用户名、密码、TOTP 种子）和 API Key 存进来，Bot 在 Run 里能用它们登录和调用。
+- **模型永远拿不到密码本身。** 它只拿到一个代号（`cred_…`），由我们的代码在模型看不到的地方填进去。
+- 被提示注入骗了也偷不走：密码只能填进它绑定的网站，填完的值读不回来，出现在任何输出里都被抹掉。
+- 每次使用都有记录，主人看得到；主人可以要求每次用之前先问他。
+- 存在哪可以换：我们自己存，或者从 1Password、Bitwarden 读。
+
+不做：替人保管他自己的全部密码（我们不是密码管理器）；绕过验证码；Bot 自己注册账号并保存密码（第 11 节）。
+
+## 2. 原则
+
+- **代号进模型，值不进模型。** 模型看到的是 `cred_7f…  GitHub 工作号  github.com  用户 l***@x2v.co`。
+- **值只在用的那一刻、用的那个进程里出现**，用完就丢。不落容器的磁盘、环境变量、命令行。
+- **绑定网站。** 每条凭据绑定一个或几个来源（`https://github.com`）。填之前检查当前页面和目标输入框所在 frame 的来源，不对就拒绝。这一条挡住最常见的注入：把 Bot 引到仿冒页再让它「登录」。
+- **存在哪和怎么用分开。** 1Password 或 Bitwarden 只替代「存在哪」。代号、绑定、审批、注入、抹除、记录都在我们这边，不管存在哪都一样。
+- **频道里的凭据属于频道，个人的属于个人**，和记忆的分法一致（`2026-12-02-memory.md`）。
+
+## 3. 凭据长什么样
+
+种类：
+
+| 种类 | 内容 | 怎么用 |
+| --- | --- | --- |
+| 网站登录 | 用户名、密码、可选 TOTP 种子、绑定来源 | 登录浏览器（第 5 节） |
+| API Key | 一个值、绑定主机、放在哪个请求头 | 经中继调用（第 6 节） |
+| 登录态 | 登录后的 cookie 和 localStorage（Playwright `storageState`） | 自动产生，下次免登录 |
+
+登录态也是秘密：拿到 cookie 就等于登录了。它和凭据存在一起，一样加密，一样记录。
+
+表：
+
+- `aeeis_credentials`：`id, tenant_id, owner_kind (user|channel), owner_id, label, kind, origins[], source (builtin|onepassword|bitwarden), source_ref, policy, status, version, created_by, created_at, last_used_at`，以及封装好的 `secret`（`builtin` 才有）。用户名也封起来，列表里只给打码后的。
+- `aeeis_credential_sessions`：`credential_id, origin, sealed_state, created_at, expires_at`。
+- `aeeis_credential_uses`：只追加。`credential_id, run_id, bot_id, actor, action (fill|api|session_restore|reveal_denied|…), origin, outcome, at`。
+
+`policy`：
+
+- `bots`：哪些 Bot 能用。空表示主人自己的所有 Bot。
+- `approval`：`each_run`（默认，个人凭据）、`first_use`（每个 Bot 第一次用时问）、`auto`。
+- `allowWrite`：登录后能不能做写操作。默认不能写，写操作仍按现有审批档位走；`auto` / `yolo` 档位不会让一条凭据从「每次问」变成不问。
+
+## 4. 加密与密钥
+
+- 用一把**单独的主密钥** `AEEIS_VAULT_KEY_FILE`，不和 `AEEIS_CONTENT_ENCRYPTION_KEY` 共用：内容加密的 key 泄露不该连带密码。沿用 `content-encryption.ts` 的信封格式和每租户数据密钥，数据密钥另存一套（`purpose = 'vault'`）。
+- **没有 PostgreSQL 或没配这把钥匙，密码库不开**，界面上说明原因。文件存储是明文，不能放密码。
+- 轮换主密钥只重新包数据密钥，和内容加密一样。
+- 备份里的是密文；恢复要同一把主密钥。主密钥不进备份。
+- 解密只在 API 进程里、在要用的那一刻做。值不进日志、不进事件、不进 Run 记录。
+
+## 5. 网站登录
+
+### 5.1 另起一个「登录浏览器」，不在模型的容器里
+
+模型在 Run 容器里有 shell，以 root 跑。只要密码在那个容器的任何进程里出现过，它就能读（`/proc`、提前放一个后台进程、改 `runner.py`）。所以带凭据的浏览器不能在那里跑。
+
+做法：每个用到凭据的 Run，另起一个**登录浏览器容器**：
+
+- 同一台沙箱主机，自己的 PID、网络、文件系统，不和 Run 容器共享；没有 shell 给模型。
+- 它的出口也走 `proxy.py`，白名单只有这条凭据绑定的来源（和这些站登录要用到的、在凭据上登记的附属主机，比如 `github.githubassets.com`）。
+- Chromium 用 pipe 连 Playwright，不开 CDP 端口。
+- Run 容器里的 `browse.py` 收到带 `session` 的请求时，经一个 Unix socket 把**步骤**转给登录浏览器，拿回截图和页面文字。和模型中继一样，值不经过 Run 容器。
+- 不需要 Run 容器的 `127.0.0.1`：登录是为了外部网站，本地开发服务器照旧用今天的浏览器。
+
+### 5.2 模型怎么用
+
+新工具 `credentials.list`：列出这个 Run 能用的凭据代号、名字、绑定来源、打码的用户名、有没有存下的登录态。
+
+`browse` 加两样：
+
+```json
+{"session": "cred_7f…", "url": "https://github.com/login", "steps": [
+  {"action": "fill_credential", "field": "username", "selector": "#login_field"},
+  {"action": "fill_credential", "field": "password", "selector": "#password"},
+  {"action": "click", "selector": "[type=submit]"},
+  {"action": "fill_credential", "field": "totp", "selector": "#app_totp"}
+]}
+```
+
+- `session` 表示用这条凭据的登录浏览器；有存下的登录态就先恢复，常常一步都不用填。
+- 也给一个省事的 `{"action": "sign_in"}`：按 `autocomplete` 和 `type=password` 自己找输入框。找不到就报错，让模型改用上面的写法。
+
+### 5.3 填之前查什么
+
+登录浏览器在填每个字段之前查：
+
+1. 顶层页面的来源在凭据的 `origins` 里，目标输入框所在 frame 的来源也在。
+2. `password` 只能填进 `input[type=password]`；`totp` 只能填进看起来是验证码的框（`autocomplete=one-time-code`、`inputmode=numeric` 或 6–8 位 `maxlength`）。防止模型把密码填进评论框再提交。
+3. 这次 Run 已经批准过这条凭据（第 7 节）。
+
+有一条不过就拒绝，记一条 `fill_denied`，原因回给模型。
+
+### 5.4 填完读不回来
+
+- 登录浏览器不提供 `evaluate`、不提供读输入框值的步骤。
+- 返回的页面文字和截图过一遍抹除（第 8 节）；截图里被填过的输入框涂掉。
+- 登录成功后（离开登录页、出现登录态 cookie），把 `storageState` 封好存进 `aeeis_credential_sessions`，过期时间取 cookie 的最短有效期，最多 30 天。
+
+### 5.5 人得来一下的时候
+
+验证码、短信、推送确认、「这是新设备」邮件：Bot 停下，在对话里出一张卡片「GitHub 要你确认一下登录」。
+
+- 第一步（本文范围内）：卡片让人在自己的电脑上登录后把这条凭据的登录态标为「需要重新登录」，Bot 换别的事做或者结束。
+- 第二步：卡片打开一个只给这个人看的实时画面（登录浏览器里跑 noVNC），人自己点完，登录态存下来，Bot 接着做。
+
+不做自动过验证码。
+
+## 6. API Key
+
+HTTPS 走 `CONNECT` 隧道，代理看不到请求头，不能在代理上加。和模型中继一样做一个**凭据中继**：
+
+- Run 容器里请求 `http://cred-relay/<cred_id>/<path>`，中继查绑定主机和批准，加上请求头，自己用 TLS 发到真正的主机，把响应回给容器。
+- 响应同样过抹除（有的 API 会回显 token）。
+- `git` 走同一个中继（`url.<relay>.insteadOf`），不用 credential helper：helper 会把 token 交给容器里的进程。
+- 第一版只支持「固定请求头」这一种（`Authorization: Bearer …`、`X-Api-Key: …`）。要签名的（AWS SigV4）以后再说。
+
+## 7. 谁能用，什么时候问
+
+谁能用：
+
+| Run 是怎么来的 | 能用的凭据 |
+| --- | --- |
+| 我自己和我的 Bot 私聊、我的计划调度 | 我的个人凭据（`policy.bots` 包含这个 Bot）。不带频道凭据：它们只在那个群里的 Run 用 |
+| 群里的 Run（`source.kind === 'room'` 或 `task.roomId`） | 这个群的频道凭据。**不带任何人的个人凭据**，哪怕是群主的 |
+| 别人借用我的 Bot 的对话 | 都不能用 |
+
+频道凭据只有群主和编辑能加、改、删、改策略；成员看得到有哪几条（名字、来源），看不到用户名。这和频道记忆一样：属于这个群的东西，群里能读的人看得到它存在。
+
+什么时候问（`approval`）：
+
+- 模型第一次在这个 Run 里用一条凭据，引擎把 Run 挂起，发一张卡片给凭据的主人（频道凭据发给群主和编辑，谁先点谁算）：「写周报 Bot 想用『GitHub 工作号』登录 github.com，为了 Run『整理本周 PR』。」可以「这次允许」「以后这个 Bot 都允许」（改成 `first_use`）或「拒绝」。
+- 卡片 24 小时没人点算拒绝，Run 照它的失败规则走。
+- 批准只对这个 Run 有效，Run 结束就失效。
+
+## 8. 抹除
+
+纵深防御：就算前面哪一层漏了，值也不该出现在别处。
+
+- 每个 Run 开始用一条凭据时，把它的值（和 base64、URL 编码、JSON 转义后的样子）放进这个 Run 的抹除表，只存在内存里，Run 结束清掉。
+- 所有回给模型的工具输出、Run 事件、日志、产物导出、群聊消息，发出前都查一遍，命中换成 `[已隐藏：GitHub 工作号]`，并记一条 `leak_redacted`。
+- 命中意味着某一层有漏洞：同时告警给我们，并把这条凭据标成「建议更换」。
+- 少于 8 个字符的值不做抹除（误伤太多），这类密码在加的时候就提示太短。
+
+## 9. 存在哪：自建、1Password、Bitwarden
+
+三者都实现同一个接口：
+
+```ts
+interface CredentialSource {
+  /** Only for the moment of use; callers never cache the value beyond one fill or one request. */
+  resolve(ref: string, field: 'username' | 'password' | 'totp' | 'value'): Promise<string>;
+  describe(ref: string): Promise<{ label: string; origins: string[]; usernameHint?: string }>;
+}
+```
+
+| | 自建 | 1Password | Bitwarden |
+| --- | --- | --- | --- |
+| 人要额外做什么 | 什么都不用 | 先建一个专门给 Bot 的保险库，再建服务账号、只授权这个库，把 token 交给我们 | 见下 |
+| 登录项（网址、用户名、密码、TOTP） | 有 | 有，`op://库/条目/字段`，TOTP 用 `?attribute=otp` | Password Manager 有；Secrets Manager 只有键值 |
+| 能不能只给一部分 | 我们的策略 | 能，服务账号只看得到建它时授权的库；个人、私人、员工库和默认共享库不能授权给它；建好后不能再加库，要加只能另建一个 | Secrets Manager 按项目授权给机器账号，每条秘密只属于一个项目；Password Manager 的 `bw` CLI 用 API Key 登录后仍要主密码 `bw unlock`，等于打开整个库 |
+| 我们手里存什么 | 密文 | 服务账号 token（本身存进自建密码库） | 机器账号 access token；或者一个账号的 API Key 加主密码 |
+| 限制 | — | 每个 token 每小时有读写上限（Teams / Families 1,000 读、100 写；Business 10,000 读、1,000 写），整个 1Password 账号每天还有总上限；一个 Run 里同一条只取一次，用 `resolveAll` 一次取齐 | Secrets Manager 只有键、值、备注，没有网址和 TOTP 字段；登录项要自己跑 `bw serve`（本机 REST，默认 8087 端口） |
+| 改密码 | 在我们这里改 | 在 1Password 里改，我们下次取就是新的 | 同左 |
+
+判断：
+
+- **自建是默认，必须有。** 大多数用户没有 1Password，也不该为了让 Bot 登录一个网站去开一个。最难的部分（第 5–8 节）不管存在哪都得我们做，自建只多了第 4 节，而第 4 节大半已经有了。
+- **1Password 第二个做。** 服务账号的模型正好是我们要的：只看得到一个库，带网址和 TOTP，人在 1Password 里改密码不用来我们这里同步。团队已经用 1Password 的会很快上手。
+- **Bitwarden 先只接 Secrets Manager，用在 API Key 上。** 登录项要么得拿用户主密码去解锁整个库，要么让人建一个专门给 Bot 的 Bitwarden 账号再共享一个集合进去——后者能做，但要人做的步骤多，等有人要再做。
+- 外部来源的 `describe` 结果缓存在 `aeeis_credentials` 里（名字、来源、打码用户名），值从不缓存。外部取不到时，Run 里的这一步失败并说明原因，不退回到别的来源。
+
+2026-12-05 对着两家的文档核对过：
+
+- 1Password 有官方 JavaScript SDK（`@1password/sdk`），用服务账号 token 登录，`client.secrets.resolve(ref)` / `resolveAll(refs)` 取值；TOTP 字段加 `?attribute=otp` 直接拿当前验证码，不用我们自己算。所以 6c 不需要 1Password Connect 服务器，也不需要 `op` CLI。
+- 调用上限按套餐不同，上面的数字可能会变，接入时以 1Password 的「Service account rate limits」页为准。每天的上限是整个账号所有服务账号共用的：一个团队的其他自动化也在吃这份额度，取不到时要把「1Password 限流」当成单独的失败原因报出来。
+- 「建好后不能再加库」意味着人加了新库就得换 token：设置里要能直接换 token，换完立刻用旧的 `op://` 引用逐条试取一次。
+- Bitwarden Secrets Manager 的结构和权限都和判断里写的一致。`bw serve` 的解锁接口官方文档写得很少，第 12 节把 Bitwarden 登录项放在「之后」，等有人要时再试。
+
+来源：developer.1password.com 的 Service Accounts、rate limits、SDK「Load secrets」和 secret reference 语法页；bitwarden.com/help 的 Secrets、Secrets Manager CLI、Password Manager CLI 和 personal API key 页。
+
+## 10. 界面
+
+- **设置 → 新的「密码与登录」标签**（在「我的记忆」之后）：我的凭据，加、改、删、换密码、看最近使用记录、清掉登录态、设置哪些 Bot 能用和要不要问。连接 1Password / Bitwarden 也在这里。
+- **群设置 → 「频道凭据」**：群主和编辑管理；成员只看列表。
+- **加的时候**不回显密码，存下后也不再显示。没有「显示密码」：我们不是密码管理器，忘了就去原网站重置。
+- **Run 页「过程与证据」**：「用『GitHub 工作号』登录了 github.com（主人 14:02 批准）」。不显示用户名以外的任何东西。
+- **审批卡片**见第 7 节。
+
+## 11. 要定的问题
+
+1. Bot 能不能自己注册账号并把密码存进来（比如帮人开一个测试账号）？倾向不做第一版：注册往往要接受条款、填个人信息，这些本来就要人点头。
+2. 个人凭据要不要允许在群里的 Run 用（主人在卡片上单独批准一次）？上表写的是不允许，更安全，但「用我的账号帮群里查一下」是常见的要求。
+3. 默认审批要不要是 `first_use` 而不是 `each_run`？每次问很烦，可能逼人把它关成 `auto`。
+4. 实时画面（第 5.5 节第二步）要不要进第一版？没有它，开了两步验证的网站基本登不上，除非存了 TOTP 种子。
+5. 登录态最多存多久？30 天是拍的。
+
+## 12. 分步
+
+- **6a 自建密码库 + 网站登录。** 第 3、4 节的表和加密，登录浏览器容器，`credentials.list`、`session`、`fill_credential`、`sign_in`，来源检查，抹除，审批卡片，使用记录，设置里的标签。只有个人凭据。
+- **6b 频道凭据和 API Key。** 频道凭据、群里的 Run 规则，凭据中继（含 `git`）。
+- **6c 1Password。** 服务账号来源，`op://` 引用，TOTP。
+- **6d 人来一下。** 登录浏览器里的实时画面。
+- **之后。** Bitwarden Secrets Manager；有人要的话再做 Bitwarden 登录项。
+
+## 13. 验收
+
+- 一个开了 TOTP 的测试站，Bot 用存下的凭据登录成功，第二个 Run 用存下的登录态直接进，不再填。
+- 在 Run 容器里用 shell 找密码（`env`、`/proc/*/environ`、`/proc/*/mem`、整个文件系统 `grep`、抓 loopback 包）：找不到。
+- 一个仿冒页（不同来源、同样的表单）让 Bot 登录：拒绝，记 `fill_denied`。
+- 让模型把密码填进一个 `type=text` 的框：拒绝。
+- 让被登录的页面把输入框的值回显到页面文字里：返回给模型的文字里是 `[已隐藏：…]`，告警发出。
+- 群里的 Run 列不出任何人的个人凭据；借用别人 Bot 的对话里 `credentials.list` 是空的。
+- 没配 `AEEIS_VAULT_KEY_FILE` 或用文件存储时，设置里的标签说明为什么不能用，API 拒绝写入。
+- 删掉一条凭据：它的登录态一起删，正在跑的 Run 下一次用时失败并说明。
