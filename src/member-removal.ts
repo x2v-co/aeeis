@@ -198,6 +198,8 @@ export interface RemovalTargets {
   memoryProposals?: Partial<PersonPurge>;
   /** Stage 5c: when memories were used (ids and times). */
   memoryUsage?: Partial<PersonPurge>;
+  /** Credential vault stage 6a: the person's own credentials, their saved logins, grants and uses. */
+  credentials?: Partial<PersonPurge>;
   /** Brain is one row for the whole installation: claims leave through the state's own compare-and-swap save. */
   brain?: { forget(scope: PersonScope): Promise<number> };
   brainEmbeddings?: Partial<PersonPurge>;
@@ -305,6 +307,7 @@ export function removalSteps(targets: RemovalTargets): RemovalStep[] {
     purge('personalMemories', 'aeeis_personal_memories', 'tenant_id + owner (their Bots\' memories carry the same owner)', targets.personalMemories),
     purge('memoryProposals', 'aeeis_memory_proposals', 'tenant_id + owner', targets.memoryProposals),
     purge('memoryUsage', 'aeeis_memory_usage', 'tenant_id + owner', targets.memoryUsage),
+    purge('credentials', 'aeeis_credentials, aeeis_credential_sessions, aeeis_credential_grants, aeeis_credential_uses', "tenant_id + owner_id where owner_kind = 'user'; each credential's saved logins, grants and uses by credential_id", targets.credentials),
     { key: 'brain', tables: 'aeeis_brain_state (row id=1, edited, not deleted)', by: 'claims: tenantId + owner; grants: tenantId + owner or subject; access log: tenantId + owner or actor',
       run: async job => targets.brain ? targets.brain.forget(scopeOf(job)) : 0 },
     purge('brainEmbeddings', 'aeeis_brain_embeddings', 'tenant_id + owner', targets.brainEmbeddings),

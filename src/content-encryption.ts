@@ -199,27 +199,30 @@ export class InMemoryContentKeyStore implements ContentKeyStore {
   async all(): Promise<WrappedDataKey[]> { return this.keys.map(key => ({ ...key })); }
 }
 
-export const contentKeysMigration = `CREATE TABLE IF NOT EXISTS aeeis_content_keys (
+/** The data-key table for one master key. Content uses `aeeis_content_keys`; the credential vault has its own. */
+export type DataKeyTable = 'aeeis_content_keys' | 'aeeis_vault_keys';
+export const dataKeysMigration = (table: DataKeyTable) => `CREATE TABLE IF NOT EXISTS ${table} (
   tenant_id text NOT NULL, key_id text NOT NULL, master_key_id text NOT NULL, wrapped text NOT NULL, created_at timestamptz NOT NULL,
   PRIMARY KEY (tenant_id, key_id)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS aeeis_content_keys_one_per_tenant ON aeeis_content_keys(tenant_id);`;
+CREATE UNIQUE INDEX IF NOT EXISTS ${table}_one_per_tenant ON ${table}(tenant_id);`;
+export const contentKeysMigration = dataKeysMigration('aeeis_content_keys');
 
 export class PostgresContentKeyStore implements ContentKeyStore {
-  constructor(private readonly pool: pg.Pool) {}
+  constructor(private readonly pool: pg.Pool, private readonly table: DataKeyTable = 'aeeis_content_keys') {}
   async list(tenantId: string): Promise<WrappedDataKey[]> {
-    const result = await this.pool.query<{ tenant_id: string; key_id: string; master_key_id: string; wrapped: string; created_at: Date }>('SELECT tenant_id, key_id, master_key_id, wrapped, created_at FROM aeeis_content_keys WHERE tenant_id=$1 ORDER BY created_at DESC', [tenantId]);
+    const result = await this.pool.query<{ tenant_id: string; key_id: string; master_key_id: string; wrapped: string; created_at: Date }>(`SELECT tenant_id, key_id, master_key_id, wrapped, created_at FROM ${this.table} WHERE tenant_id=$1 ORDER BY created_at DESC`, [tenantId]);
     return result.rows.map(row => ({ tenantId: row.tenant_id, keyId: row.key_id, masterKeyId: row.master_key_id, wrapped: row.wrapped, createdAt: row.created_at.toISOString() }));
   }
   async insert(key: WrappedDataKey): Promise<WrappedDataKey> {
-    await this.pool.query('INSERT INTO aeeis_content_keys(tenant_id, key_id, master_key_id, wrapped, created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING', [key.tenantId, key.keyId, key.masterKeyId, key.wrapped, key.createdAt]);
+    await this.pool.query(`INSERT INTO ${this.table}(tenant_id, key_id, master_key_id, wrapped, created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, [key.tenantId, key.keyId, key.masterKeyId, key.wrapped, key.createdAt]);
     return (await this.list(key.tenantId))[0]!;
   }
   async replace(key: WrappedDataKey): Promise<void> {
-    await this.pool.query('UPDATE aeeis_content_keys SET master_key_id=$3, wrapped=$4 WHERE tenant_id=$1 AND key_id=$2', [key.tenantId, key.keyId, key.masterKeyId, key.wrapped]);
+    await this.pool.query(`UPDATE ${this.table} SET master_key_id=$3, wrapped=$4 WHERE tenant_id=$1 AND key_id=$2`, [key.tenantId, key.keyId, key.masterKeyId, key.wrapped]);
   }
   async all(): Promise<WrappedDataKey[]> {
-    const result = await this.pool.query<{ tenant_id: string; key_id: string; master_key_id: string; wrapped: string; created_at: Date }>('SELECT tenant_id, key_id, master_key_id, wrapped, created_at FROM aeeis_content_keys ORDER BY tenant_id, created_at');
+    const result = await this.pool.query<{ tenant_id: string; key_id: string; master_key_id: string; wrapped: string; created_at: Date }>(`SELECT tenant_id, key_id, master_key_id, wrapped, created_at FROM ${this.table} ORDER BY tenant_id, created_at`);
     return result.rows.map(row => ({ tenantId: row.tenant_id, keyId: row.key_id, masterKeyId: row.master_key_id, wrapped: row.wrapped, createdAt: row.created_at.toISOString() }));
   }
 }
