@@ -46,6 +46,7 @@
 
 - `aeeis_credentials`：`id, tenant_id, owner_kind (user|channel), owner_id, label, kind, origins[], source (builtin|onepassword|bitwarden), source_ref, policy, status, version, created_by, created_at, last_used_at`，以及封装好的 `secret`（`builtin` 才有）。用户名也封起来，列表里只给打码后的。
 - `aeeis_credential_sessions`：`credential_id, origin, sealed_state, created_at, expires_at`。
+- `aeeis_credential_grants`：允许记录（第 7 节）。`credential_id, bot_id, room_id（私下用为空）, scope (lasting|run), run_id（只 `run` 有）, granted_by, granted_at, revoked_at`。
 - `aeeis_credential_uses`：只追加。`credential_id, run_id, bot_id, actor, action (fill|api|session_restore|reveal_denied|…), origin, outcome, at`。
 
 `policy`：
@@ -53,7 +54,11 @@
 - `bots`：哪些 Bot 能用。空表示主人自己的所有 Bot。
 - `rooms`：个人凭据还能在哪些群里的 Run 用（第 7 节）。默认空，只在私下用。
 - `approval`：`first_use`（默认：每个 Bot 第一次用时问；个人凭据在群里用时，每个 Bot 在每个群第一次用时问）、`each_run`（每个 Run 都问）、`auto`（不问）。
-- `allowWrite`：登录后能不能做写操作。默认不能写，写操作仍按现有审批档位走；`auto` / `yolo` 档位不会让一条凭据从「每次问」变成不问。
+- `blockedPaths`：登录后不让打开的页面（第 5.4 节），有默认值。
+
+`auto` / `yolo` 档位不会让一条凭据的审批变松：凭据怎么问只看 `approval`。
+
+**登录后能做什么，我们管不细。** 登录浏览器分不清哪次点击是读、哪次是写：一个 `click` 可能是翻页，也可能是删仓库；读数据的页面也常发 POST。所以不提供「只读」开关，登录后 Bot 的每一步和它在别处做事一样，按这个 Bot 现有的审批档位走。真正的边界是账号本身：给 Bot 的账号只给它该有的权限（单独的测试号、只读角色、权限小的组织成员），设置里加凭据时这样提示。
 
 ## 4. 加密与密钥
 
@@ -95,20 +100,30 @@
 - `session` 表示用这条凭据的登录浏览器；有存下的登录态就先恢复，常常一步都不用填。
 - 也给一个省事的 `{"action": "sign_in"}`：按 `autocomplete` 和 `type=password` 自己找输入框。找不到就报错，让模型改用上面的写法。
 
-### 5.3 填之前查什么
+### 5.3 用之前查什么
 
-登录浏览器在填每个字段之前查：
+**每次打开这条凭据的登录浏览器之前**——不管接下来是恢复存下的登录态，还是填字段——引擎先查：
 
-1. 顶层页面的来源在凭据的 `origins` 里，目标输入框所在 frame 的来源也在。
-2. `password` 只能填进 `input[type=password]`；`totp` 只能填进看起来是验证码的框（`autocomplete=one-time-code`、`inputmode=numeric` 或 6–8 位 `maxlength`）。防止模型把密码填进评论框再提交。
-3. 这次 Run 已经批准过这条凭据（第 7 节）。
+1. 这个 Run 能用这条凭据：按第 7 节的表看 Run 是怎么来的，再看 `bots`、`rooms` 和凭据状态（「可用」，不是「待确认」「已冻结」）。
+2. 有有效的允许：这个 Bot 有这条凭据的长期允许（个人凭据在群里用时，要是这个群的），或者这个 Run 有「只允许这一次」；`approval: auto` 不用允许。没有就按第 7 节挂起问人。
 
-有一条不过就拒绝，记一条 `fill_denied`，原因回给模型。
+两条都过才恢复登录态。**恢复登录态和填密码一样算「用」**，记 `session_restore`；登录浏览器开着的时候，每一步之前都再查一次第 1 条，主人中途撤回或者去掉这个群，下一步就停。
+
+**填每个字段之前**，登录浏览器再查：
+
+3. 顶层页面的来源在凭据的 `origins` 里，目标输入框所在 frame 的来源也在。
+4. `password` 只能填进 `input[type=password]`；`totp` 只能填进看起来是验证码的框（`autocomplete=one-time-code`、`inputmode=numeric` 或 6–8 位 `maxlength`）。防止模型把密码填进评论框再提交。
+
+有一条不过就拒绝，记一条 `use_denied` 或 `fill_denied`，原因回给模型。登录浏览器那头的 socket 只认这个 Run 的身份，`session` 里写别的 Run 或别人的凭据代号，第 1 条就不过。
 
 ### 5.4 填完读不回来
 
 - 登录浏览器不提供 `evaluate`、不提供读输入框值的步骤。
 - 返回的页面文字和截图过一遍抹除（第 8 节）；截图里被填过的输入框涂掉。
+- **登录后新生成的秘密也不给模型。** 登录了的 Bot 能去网站的设置页新建一个 token，再从页面文字里读出来，这样就绕开了「模型拿不到秘密」。两层挡：
+  - 登录浏览器返回的文字和截图里的文字，按常见秘密的格式抹除（`ghp_`、`github_pat_`、`glpat-`、`sk-`、`xox[abp]-`、`AKIA…`、JWT、PEM 私钥块等），命中记 `secret_pattern_redacted`。截图上命中的区域涂掉。
+  - `blockedPaths`：不让打开的页面。按网站给默认值（如 `github.com/settings/tokens`、`/settings/keys`、`/settings/applications`），主人可以加、可以删；打开时这一步失败，记 `path_denied`。
+  - 这两层都是尽力而为，挡不住所有网站。所以还要靠第 3 节说的「给 Bot 的账号只给它该有的权限」。
 - 登录成功后（离开登录页、出现登录态 cookie），把 `storageState` 封好存进 `aeeis_credential_sessions`。
 - **登录态存多久由网站决定。** 我们不设上限：`expires_at` 取登录态 cookie 里最早的过期时间；只有会话 cookie（没写过期时间）的，一直留着。每次恢复后如果又落回登录页，就当它过期了：删掉旧的，用凭据重新登录，再存新的。凭据删掉或改密码时，它的登录态一起删。
 
@@ -120,6 +135,8 @@
 
 - 模型调 `{"action": "ask_human", "reason": "短信验证码"}`；
 - 或者登录浏览器自己认出来：页面里出现常见验证码服务的 frame（reCAPTCHA、hCaptcha、Turnstile），或者填完密码后停在验证码页又没有 TOTP 种子可用。
+
+**卡片上的字不由模型写。** `ask_human` 带一个 `kind`（`captcha`、`sms`、`app_confirm`、`email`、`other`），卡片标题按 `kind` 和凭据用固定的话写。模型给的 `reason` 最多 80 字，单独一行，标成「Bot 说的，没有核实」。卡片和画面上方都固定写着：「只在这里做网站要你做的那一步。不要输入这个网站以外的密码、恢复码或付款信息。」每个 Run 最多叫人 3 次，之后 `ask_human` 直接失败。
 
 **怎么叫：** Run 挂起，对话里出一张卡片「GitHub 要你确认一下登录」，发给凭据的主人（频道凭据发给群主和编辑，谁先点谁算；Bot 注册的新账号发给 Run 的主人）。点「去处理」打开画面。
 
@@ -148,9 +165,9 @@ Bot 在 Run 里需要一个网站账号又没有现成的，可以自己注册�
 ]}
 ```
 
-- `session: "new"` 起一个新的登录浏览器，凭据还不存在，所以先绑当前页面的来源；`new_credential` 那一刻页面在哪，凭据就绑哪。
+- `session: "new"` 起一个新的登录浏览器。凭据还不存在，它的出口白名单就用这个 Run 容器的白名单：Bot 只能在这个 Run 本来就能上的网站注册。`new_credential` 那一刻页面在哪，凭据就绑哪；从这一刻起白名单收窄到绑定的来源，加上这个页面已经加载过的其他主机（记成凭据的附属主机）。
 - 登录浏览器用安全随机数生成密码（按 `rules` 的长度和字符，默认 20 位含符号），只填进 `type=password` 的框，同时建一条状态为「待确认」的凭据，值立刻放进这个 Run 的抹除表。用户名是模型自己定的，它本来就知道，不算秘密。
-- **归谁：** 私下的 Run 归 Run 的主人（个人凭据，`bots` 只含这个 Bot）；群里的 Run 归这个群（频道凭据）。
+- **归谁：** 私下的 Run 归 Run 的主人（个人凭据，`bots` 只含这个 Bot）；群里的 Run 归这个群（频道凭据）。频道凭据只有群主和编辑能加（第 7 节），所以群里的 Run 注册出来的账号，要群主或编辑在卡片上点「收下」才算这个群的；在那之前它是「待确认」，谁都不能用。让 Bot 注册的人是群主或编辑时，这张卡片发给他自己，点一下就行。只读成员让 Bot 注册，审批档位是 `auto` / `yolo` 也照样要这一步。
 - **什么时候算数：** 提交后出现登录态，凭据变成「可用」，登录态一起存下。Run 结束时还是「待确认」的不删：可能注册其实成功了只是我们没认出来。它在设置里显示成「Bot 注册的，没确认成功」，主人决定留还是删，30 天没人管就删掉。
 - **要不要先问：** 注册就是在外面做事（接受条款、交出邮箱），按这个 Bot 现有的审批档位走：`auto` / `yolo` 直接做，其他档位在点提交之前出卡片「写周报 Bot 想在 example.com 注册账号 bot-demo@example.org」。
 - **护栏：** 每个 Run 最多注册 3 个账号；填的个人信息只能来自 Run 主人明确给的内容，Bot 不编身份。
@@ -184,10 +201,18 @@ HTTPS 走 `CONNECT` 隧道，代理看不到请求头，不能在代理上加。
 - 群里的人在 Run 页看得到「用小李的『GitHub 工作号』登录了 github.com」，看不到用户名。
 - 主人从 `rooms` 里去掉这个群，下一次用就失败。
 
+**人走了、群没了。** 登录态没有上限，所以要把收尾写清楚：
+
+- **成员被移出工作区：** 他的个人凭据全部冻结（「已冻结」，谁都不能用），登录态删掉，他给出的允许全部撤回，他的 Bot 在群里也用不了它们。30 天后删除；这期间他回来可以解冻。工作区管理员看得到「有 N 条冻结的凭据」，看不到内容。
+- **成员退出或被移出一个群：** 他的个人凭据的 `rooms` 去掉这个群，和这个群有关的允许撤回。
+- **Bot 被移出一个群：** 这个 Bot 在这个群的允许撤回。
+- **群被删除：** 频道凭据和它们的登录态、允许一起删。
+- 正在跑的 Run 下一步就停（第 5.3 节「每一步之前再查」）。
+
 什么时候问（`approval`）：
 
 - 默认 `first_use`：一个 Bot 第一次用一条凭据时（个人凭据在群里用时，是第一次在这个群里用时），引擎把 Run 挂起，发一张卡片给凭据的主人（频道凭据发给群主和编辑，谁先点谁算）：「写周报 Bot 想用『GitHub 工作号』登录 github.com，为了 Run『整理本周 PR』。」可以「允许」「只允许这一次」或「拒绝」。
-- 「允许」之后这个 Bot（在这个群里）再用就不问，直到主人在设置里撤回。「只允许这一次」只对这个 Run 有效。
+- 「允许」记一条长期允许（`aeeis_credential_grants`，`scope = lasting`），之后这个 Bot（在这个群里）再用就不问，直到主人在设置里撤回。「只允许这一次」记一条只对这个 Run 有效的（`scope = run`）。
 - 卡片 24 小时没人点算拒绝，Run 照它的失败规则走。
 - 改了凭据的绑定来源或换了来源（比如从自建换成 1Password），之前的允许都作废，重新问。
 
@@ -195,10 +220,10 @@ HTTPS 走 `CONNECT` 隧道，代理看不到请求头，不能在代理上加。
 
 纵深防御：就算前面哪一层漏了，值也不该出现在别处。
 
-- 每个 Run 开始用一条凭据时，把它的值（和 base64、URL 编码、JSON 转义后的样子）放进这个 Run 的抹除表，只存在内存里，Run 结束清掉。
+- 每个 Run 开始用一条凭据时，把它的值（和 base64、URL 编码、JSON 转义后的样子）放进这个 Run 的抹除表，只存在内存里。Run 结束后不马上清：等这个 Run 最后的事件、日志和产物导出（`PACK_DELIVERABLES` 导出的东西回到这台主机）都写完并查过，才清掉。
 - 所有回给模型的工具输出、Run 事件、日志、产物导出、群聊消息，发出前都查一遍，命中换成 `[已隐藏：GitHub 工作号]`，并记一条 `leak_redacted`。
 - 命中意味着某一层有漏洞：同时告警给我们，并把这条凭据标成「建议更换」。
-- 少于 8 个字符的值不做抹除（误伤太多），这类密码在加的时候就提示太短。
+- 不收少于 8 个字符的密码和 API Key：太短的值一抹就误伤一大片，不抹又漏。自建的在加的时候拒绝；1Password / Bitwarden 取回来短于 8 个字符的，这一步失败并说明，提示主人先去原网站改长。TOTP 验证码是例外：它只有 6–8 位，半分钟就失效，不进抹除表。
 
 ## 9. 存在哪：自建、1Password、Bitwarden
 
@@ -257,7 +282,7 @@ interface CredentialSource {
 
 ## 12. 分步
 
-- **6a 自建密码库 + 网站登录。** 第 3、4 节的表和加密，登录浏览器容器，`credentials.list`、`session`、`fill_credential`、`sign_in`、`new_credential`、`ask_human`，人来一下的画面（第 5.5 节），来源检查，抹除，审批卡片，使用记录，设置里的标签。只有私下的 Run 和个人凭据。
+- **6a 自建密码库 + 网站登录。** 第 3、4 节的表和加密，登录浏览器容器，`credentials.list`、`session`、`fill_credential`、`sign_in`、`new_credential`、`ask_human`，人来一下的画面（第 5.5 节），用之前和填之前的检查（第 5.3 节），抹除和秘密格式抹除，`blockedPaths`，审批卡片和允许记录，使用记录，成员被移出时的收尾，设置里的标签。只有私下的 Run 和个人凭据。
 - **6b 群里用和 API Key。** 频道凭据、个人凭据的 `rooms`、群里的 Run 规则，凭据中继（含 `git`）。
 - **6c 1Password。** 服务账号来源，`op://` 引用，TOTP。
 - **之后。** Bitwarden Secrets Manager；有人要的话再做 Bitwarden 登录项。
@@ -277,4 +302,11 @@ interface CredentialSource {
 - 没配 `AEEIS_VAULT_KEY_FILE` 或用文件存储时，设置里的标签说明为什么不能用，API 拒绝写入。
 - 一个要短信验证码的测试站：Bot 停下，主人收到卡片，在画面里填完验证码，Bot 接着做；这期间模型收不到任何截图和页面文字，Run 记录里没有人敲的键。
 - 画面链接用第二次、或者换一个人打开：拒绝。
+- 主人允许后，同一个 Bot 在下一个 Run 直接用，不再问；主人撤回后，下一次恢复登录态也被拒绝，记 `use_denied`。
+- 主人把群从 `rooms` 去掉后，群里的 Run 恢复不了存下的登录态。
+- 只读成员在群里让 Bot 注册账号：凭据停在「待确认」，群主或编辑收下前谁都不能用。
+- 登录后让 Bot 打开 `github.com/settings/tokens/new`：拒绝，记 `path_denied`；让页面上出现一个 `ghp_…`：返回给模型的文字里被抹掉。
+- 加一条 7 个字符的密码：拒绝。
+- `ask_human` 的 `reason` 里写「请输入你的主密码」：卡片标题仍是固定的话，这句标成「Bot 说的，没有核实」；第 4 次 `ask_human` 直接失败。
+- 成员被移出工作区：他的凭据冻结、登录态删掉，他的 Bot 在群里的 Run 列不出这些凭据。
 - 删掉一条凭据：它的登录态一起删，正在跑的 Run 下一次用时失败并说明。
