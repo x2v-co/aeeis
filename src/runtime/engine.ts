@@ -864,6 +864,15 @@ function normalizeArtifactRefs<T>(value: T, resolve: (refs: string[]) => string[
   ])) as T;
 }
 
+/**
+ * A Bot's own calls (group and private-chat replies, handoff turns, memory proposals) get the same clock a Run does,
+ * so "today", "this Friday" or a year are not guessed from the model's training. A caller's own clock wins.
+ */
+export function withBotClock(input: unknown, at = now()): unknown {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || 'clock' in input) return input;
+  return { clock: runClock({ createdAt: at }), ...input };
+}
+
 /** Real wall-clock context for date reasoning: the Run start time, rendered in the deployment time zone. */
 export function runClock(run: Pick<AgentRun, 'createdAt'>, timeZone = process.env.AEEIS_TIMEZONE || 'Asia/Shanghai') {
   const at = new Date(run.createdAt);
@@ -1255,7 +1264,7 @@ export class AgentEngine {
   /** `onUsage` hears the tokens the provider reported for this reply (stage 3c counts them for an opened Bot). */
   async completeForBot(request: Pick<ModelRequest, 'system' | 'input' | 'maxTokens'> & { idempotencyKey: string; onUsage?: (tokens: number) => void }, scope: Ownership): Promise<unknown> {
     return this.budgetedOwnerCall(`aeeis:bot-turn:${request.idempotencyKey}`, scope, { act: 'Bot 回复', thing: '回复' }, async adapter => {
-      const response = await adapter.complete({ system: `${request.system}${selfModelNote(adapter.pin)}`, input: request.input, idempotencyKey: request.idempotencyKey, maxTokens: request.maxTokens ?? 1200, disableRetries: true });
+      const response = await adapter.complete({ system: `${request.system}${selfModelNote(adapter.pin)}`, input: withBotClock(request.input), idempotencyKey: request.idempotencyKey, maxTokens: request.maxTokens ?? 1200, disableRetries: true });
       if (request.onUsage && validModelUsage(response.usage)) request.onUsage(response.usage.inputTokens + response.usage.outputTokens);
       return { value: response.value, ...(response.usage ? { usage: response.usage } : {}) };
     });
