@@ -967,9 +967,12 @@ export class AeeisService {
 
   /** Groups where `principalId` may write channel memory: active, not a direct chat or side thread, as owner or editor. */
   async listChannelShareTargets(principalId: string, tenantId: string): Promise<Array<{ id: string; title: string }>> {
-    return (await this.listRoomsForPrincipal(principalId, tenantId))
-      .filter(room => room.status === 'active' && room.chat !== 'direct' && room.description !== SIDE_THREAD_TITLE && (room.memberRole === 'owner' || room.memberRole === 'editor'))
-      .map(room => ({ id: room.id, title: room.title }));
+    // Archived rooms, direct chats and side threads are dropped before any role is looked up, so the lookups are few.
+    const memberRoomIds = this.memberships ? await this.memberships.activeRoomIds(principalId, tenantId) : [];
+    const rooms = (await this.store.getRooms({ owner: principalId, tenantId }, undefined, memberRoomIds)).map(channelRoom)
+      .filter(room => room.status === 'active' && room.chat !== 'direct' && room.description !== SIDE_THREAD_TITLE);
+    const roles = await Promise.all(rooms.map(room => this.roomRole(room, principalId, tenantId)));
+    return rooms.filter((_, index) => roles[index] === 'owner' || roles[index] === 'editor').map(room => ({ id: room.id, title: room.title }));
   }
 
   /** What a group's Bots proposed and nobody has decided yet; any member reads it, owners and editors may decide. */

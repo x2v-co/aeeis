@@ -7791,12 +7791,13 @@ async function loadGroupMemoryCards(force = false): Promise<void> {
   const signature = JSON.stringify([found.canDecide, found.candidates.map(item => [item.id, item.content])]);
   if (!force && signature === groupCardsSignature && (host.childElementCount || !found.candidates.length)) return;
   groupCardsSignature = signature;
-  const note = element('small', '', 'muted'); note.setAttribute('role', 'status');
   const done = async (work: () => Promise<unknown>, said: string): Promise<void> => {
     try { await work(); await loadGroupMemoryCards(true); if (!$('channel-memory')?.hidden) await renderChannelMemory(); message(said); }
-    catch (error) { note.textContent = errorMessage(error); }
+    // A refused confirm may still have put the proposal away (the group already remembers it): show the cards as they are now.
+    // The reload replaces this note, so the reason goes to the status line the way success does.
+    catch (error) { await loadGroupMemoryCards(true).catch(() => undefined); message(errorMessage(error)); }
   };
-  host.replaceChildren(...found.candidates.map(item => channelCandidateCard(item, found, done)), ...(found.candidates.length ? [note] : []));
+  host.replaceChildren(...found.candidates.map(item => channelCandidateCard(item, found, done)));
   host.hidden = found.candidates.length === 0;
   if (panel) {
     panel.replaceChildren(...(found.candidates.length ? [element('p', `Bot 想记进这个频道的（${found.candidates.length}）`, 'muted'), ...found.candidates.map(item => channelCandidateCard(item, found, done))] : []));
