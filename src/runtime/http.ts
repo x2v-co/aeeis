@@ -95,6 +95,7 @@ import { previewServerFactory, type PreviewProxy } from '../preview-proxy.js';
 import type { Mailer } from '../mail/smtp-mailer.js';
 import { sendInviteMail } from '../mail/invite-mail.js';
 import { MemoryProblem, PersonalMemories, memorySecretKind, rememberedText } from '../personal-memories.js';
+import { CredentialProblem, type CredentialVault } from '../credential-vault.js';
 import { CHANNEL_PENDING_LIMIT, MEMORY_PROPOSAL_MAX_TOKENS, MEMORY_PROPOSAL_SYSTEM, MemoryProposer, type ChannelProposalPort, type MemoryProposalQueue } from '../memory-proposals.js';
 import { starterBot } from '../starter-bots.js';
 import { InMemoryTenantMemberStore, MemberProblem, TenantMembers, canNameMembers, displayNameSchema, isTenantAdmin } from '../tenant-members.js';
@@ -120,6 +121,8 @@ interface Options { /** Sends invite mails (SMTP). Without it the inviting page 
   memories?: PersonalMemories;
   /** Stage 5b: the queue of finished Runs and quiet chats a Bot may propose memories for. */
   memoryProposals?: MemoryProposalQueue;
+  /** The credential vault (stage 6a), or why it is off: no PostgreSQL, or no AEEIS_VAULT_KEY_FILE. */
+  credentials?: { vault: CredentialVault } | { disabledReason: string };
   /** Releases every Bot computer one person holds, when they are suspended (stage 4b). Returns how many. */
   releaseMachines?: (scope: Ownership) => Promise<number>;
   /** Removing members (stage 4c): the grace period, the background deletion and the groups handed over. Without it
@@ -675,7 +678,7 @@ export function buildApp(options: Options) {
       // A tenant owner never acquires installation operator privileges.
       const operatorRoute = route === '/metrics' || /^\/api\/(?:skills|agents|knowledge)(?:\/|$)/.test(route) || route === '/api/brain/semantic-reindex' || route === '/api/admin/reconcile' || route.startsWith('/api/admin/change-audit/');
       if ((route === '/api/bot-dialogues' || route.includes('/dialogue') || route.endsWith('/deliver')) && !principal.roles.includes('owner')) return reply.code(403).send({ error: 'Resource owner role required' });
-      if ((route.startsWith('/api/memories') || route === '/api/bots' || route === '/api/bots/:id' || route.startsWith('/api/bots/:id/open') || route === '/api/open-bots' || route.startsWith('/api/chats') || route.startsWith('/api/members') || route.startsWith('/api/people/')) && !principal.roles.includes('owner')) return reply.code(403).send({ error: 'Resource owner role required' });
+      if ((route.startsWith('/api/memories') || route.startsWith('/api/credentials') || route === '/api/bots' || route === '/api/bots/:id' || route.startsWith('/api/bots/:id/open') || route === '/api/open-bots' || route.startsWith('/api/chats') || route.startsWith('/api/members') || route.startsWith('/api/people/')) && !principal.roles.includes('owner')) return reply.code(403).send({ error: 'Resource owner role required' });
       if (operatorRoute && !principal.roles.includes('operator')) return reply.code(403).send({ error: 'Installation operator role required' });
       // Installation-wide operator views read as the system; every other principal reads as its tenant.
       if (!operatorRoute) request.aeeisDbTenant = principal.tenantId;
@@ -1412,6 +1415,51 @@ export function buildApp(options: Options) {
   app.post<{ Params: { id: string } }>('/api/memories/:id/retract', async (request, reply) => {
     try { return await memories().retract(conversationScope(request), request.params.id, request.body as never); }
     catch (error) { return memoryFailure(reply, error); }
+  });
+  // 密码与登录 (credential vault stage 6a): the signed-in person's own credentials. Nothing here ever returns a
+  // username or a value; there is no way to show a password (§10). Bodies are not logged (logger is off).
+  const vault = () => {
+    const setup = options.credentials;
+    if (!setup) throw new CredentialProblem(503, '密码库没开');
+    if (!('vault' in setup)) throw new CredentialProblem(503, setup.disabledReason);
+    return setup.vault;
+  };
+  const credentialFailure = (reply: FastifyReply, error: unknown) => {
+    if (error instanceof CredentialProblem) return reply.code(error.status).send({ error: error.message, ...(error.code ? { code: error.code } : {}) });
+    if (error instanceof z.ZodError) return reply.code(400).send({ error: error.issues[0]?.message ?? '凭据写得不对' });
+    throw error;
+  };
+  app.get('/api/credentials', async (request, reply) => {
+    const setup = options.credentials;
+    if (!setup || !('vault' in setup)) return { enabled: false, reason: setup ? setup.disabledReason : '密码库没开', credentials: [] };
+    try { return { enabled: true, credentials: await setup.vault.list(conversationScope(request)) }; }
+    catch (error) { return credentialFailure(reply, error); }
+  });
+  app.post('/api/credentials', { bodyLimit: 64 * 1024 }, async (request, reply) => {
+    try { return reply.code(201).send(await vault().create(conversationScope(request), request.body)); }
+    catch (error) { return credentialFailure(reply, error); }
+  });
+  app.put<{ Params: { id: string } }>('/api/credentials/:id', { bodyLimit: 64 * 1024 }, async (request, reply) => {
+    try { return await vault().update(conversationScope(request), request.params.id, request.body); }
+    catch (error) { return credentialFailure(reply, error); }
+  });
+  app.delete<{ Params: { id: string } }>('/api/credentials/:id', async (request, reply) => {
+    try { await vault().remove(conversationScope(request), request.params.id); return reply.code(204).send(); }
+    catch (error) { return credentialFailure(reply, error); }
+  });
+  app.get<{ Params: { id: string } }>('/api/credentials/:id/uses', async (request, reply) => {
+    try {
+      const query = z.object({ limit: z.coerce.number().int().min(1).max(200).optional() }).strict().parse(request.query ?? {});
+      return { uses: await vault().uses(conversationScope(request), request.params.id, query.limit) };
+    } catch (error) { return credentialFailure(reply, error); }
+  });
+  app.get<{ Params: { id: string } }>('/api/credentials/:id/grants', async (request, reply) => {
+    try { return { grants: await vault().grants(conversationScope(request), request.params.id) }; }
+    catch (error) { return credentialFailure(reply, error); }
+  });
+  app.delete<{ Params: { id: string; grantId: string } }>('/api/credentials/:id/grants/:grantId', async (request, reply) => {
+    try { await vault().revokeGrant(conversationScope(request), request.params.id, request.params.grantId); return reply.code(204).send(); }
+    catch (error) { return credentialFailure(reply, error); }
   });
   app.get('/api/members', async request => {
     const principal = principalOf(request);

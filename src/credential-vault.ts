@@ -1,0 +1,952 @@
+import { randomBytes } from 'node:crypto';
+import pg from 'pg';
+import { z } from 'zod';
+import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
+import { postgresAdvisoryXactLock } from './adapters/postgres-lock.js';
+import { createPostgresPool } from './adapters/postgres-pool.js';
+import { batchLimit, type PersonScope } from './person-purge.js';
+import { ContentCipher, InMemoryContentKeyStore, PostgresContentKeyStore, dataKeysMigration, parseMasterKey, type ContentKeyStore } from './content-encryption.js';
+
+/**
+ * The credential vault, stage 6a-1 of docs/design/2026-12-05-credential-vault.md: what a credential is, how it is
+ * sealed and stored, and the two checks of §5.3 that decide whether a Run may use one (eligibility and permission).
+ * The login browser, the Run pass and the approval cards come in later steps; nothing here ever returns a value to
+ * a caller: the credential host (6a-2) will open it at the moment it types, after `check`.
+ *
+ * Values are sealed with their own master key (`AEEIS_VAULT_KEY_FILE`), never the content key (§4). Without
+ * PostgreSQL or that key the vault stays off: file stores are plaintext.
+ */
+export const SECRET_MIN_CHARS = 8;
+export const SECRET_MAX_BYTES = 8 * 1024;
+export const CREDENTIALS_PER_OWNER = 200;
+export const LABEL_MAX = 80;
+
+const identity = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/);
+export const credentialIdSchema = z.string().regex(/^cred_[a-f0-9]{32}$/);
+const grantIdSchema = z.string().regex(/^cgr_[a-f0-9]{32}$/);
+const isoDate = z.string().datetime({ offset: true });
+const noControl = (value: string) => !/[\u0000-\u001f\u007f]/.test(value);
+
+export class CredentialProblem extends Error {
+  constructor(readonly status: 400 | 403 | 404 | 409 | 503, message: string, readonly code?: string) { super(message); this.name = 'CredentialProblem'; }
+}
+
+/** An exact `https://host[:port]` origin, lower-cased, no path. */
+export const credentialOriginSchema = z.string().max(300).transform((value, context) => {
+  let url: URL;
+  try { url = new URL(value.trim()); } catch { context.addIssue({ code: 'custom', message: `网站要写成 https://example.com 这样：${value.slice(0, 80)}` }); return z.NEVER; }
+  if (url.protocol !== 'https:' || url.username || url.password || (url.pathname !== '/' && url.pathname !== '') || url.search || url.hash) {
+    context.addIssue({ code: 'custom', message: `网站只写 https:// 加域名，不带路径：${value.slice(0, 80)}` });
+    return z.NEVER;
+  }
+  return url.origin;
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// blockedPaths (§3): `[METHOD ][origin]path`, prefix match, `*` is one segment.
+
+const METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] as const;
+export interface BlockedPath { method?: string; origin?: string; segments: string[] }
+const BLOCKED_PATH = /^(?:([A-Z]+) )?(https:\/\/[^/\s]+)?(\/[^\s?#]*)$/;
+
+/** Path segments as compared: percent-decoded, lower-cased, empty segments dropped (`//a//b` and `/a%2Fb` are `/a/b`). */
+export function pathSegments(path: string): string[] {
+  // Decoded before splitting, so an encoded slash (`%2F`) separates segments as a plain one does.
+  return path.split('/').flatMap(segment => {
+    let decoded = segment;
+    try { decoded = decodeURIComponent(segment); } catch { /* keep as written */ }
+    return decoded.toLowerCase().split('/');
+  }).filter(Boolean);
+}
+
+export function parseBlockedPath(text: string): BlockedPath {
+  const match = BLOCKED_PATH.exec(text.trim());
+  if (!match) throw new CredentialProblem(400, `挡住的页面写成 \`[请求方法] [来源]路径\`，比如 \`/settings/tokens\` 或 \`POST https://api.github.com/app/installations/*/access_tokens\`：${text.slice(0, 80)}`);
+  const [, method, origin, path] = match;
+  if (method && !(METHODS as readonly string[]).includes(method)) throw new CredentialProblem(400, `不认识的请求方法：${method}`);
+  const parsedOrigin = origin ? credentialOriginSchema.safeParse(origin) : undefined;
+  if (parsedOrigin && !parsedOrigin.success) throw new CredentialProblem(400, parsedOrigin.error.issues[0]!.message);
+  const segments = pathSegments(path!);
+  if (!segments.length) throw new CredentialProblem(400, '挡住整个网站等于不能用这条凭据；至少写一段路径');
+  return { ...(method ? { method } : {}), ...(parsedOrigin?.success ? { origin: parsedOrigin.data } : {}), segments };
+}
+
+const blockedPathSchema = z.string().trim().min(2).max(300).superRefine((value, context) => {
+  try { parseBlockedPath(value); } catch (error) { context.addIssue({ code: 'custom', message: (error as Error).message }); }
+});
+
+/** Token and key pages of the common code hosts; they apply only to the credential's own origins. */
+export const DEFAULT_BLOCKED_PATHS: readonly string[] = [
+  '/settings/tokens', '/settings/personal-access-tokens', '/settings/keys', '/settings/apps/new',
+  '/-/user_settings/personal_access_tokens', '/-/profile/personal_access_tokens',
+  'POST /app/installations/*/access_tokens',
+];
+
+/** Whether the page or request is one the owner blocked. Unparseable rules block nothing; the schema refuses them. */
+export function isBlocked(rules: readonly string[], target: URL, method: string, credentialOrigins: readonly string[]): string | undefined {
+  const segments = pathSegments(target.pathname);
+  for (const text of rules) {
+    let rule: BlockedPath;
+    try { rule = parseBlockedPath(text); } catch { continue; }
+    if (rule.method && rule.method !== method.toUpperCase()) continue;
+    if (rule.origin ? rule.origin !== target.origin : !credentialOrigins.includes(target.origin)) continue;
+    if (rule.segments.length > segments.length) continue;
+    // Prefix by segment, except that the last rule segment is a prefix of its segment: `/settings/token` blocks `/settings/tokens`.
+    const last = rule.segments.length - 1;
+    if (rule.segments.every((want, index) => want === '*' || (index === last ? segments[index]!.startsWith(want) : segments[index] === want))) return text;
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Records
+
+export const credentialStatusSchema = z.enum(['active', 'signing_up', 'unconfirmed', 'awaiting_acceptance', 'frozen']);
+export type CredentialStatus = z.infer<typeof credentialStatusSchema>;
+export const approvalSchema = z.enum(['first_use', 'each_run', 'auto']);
+
+export const credentialPolicySchema = z.object({
+  /** Personal: empty means all of the owner's Bots. Channel: every Bot in the group. */
+  bots: z.array(identity).max(50).default([]),
+  /** Personal credentials only: the groups whose Runs may use it besides the owner's private Runs (stage 6b). */
+  rooms: z.array(identity).max(50).default([]),
+  approval: approvalSchema.default('first_use'),
+  blockedPaths: z.array(blockedPathSchema).max(50).default([...DEFAULT_BLOCKED_PATHS]),
+}).strict();
+export type CredentialPolicy = z.infer<typeof credentialPolicySchema>;
+/**
+ * A change to some policy fields. No defaults here: a field left out keeps its stored value (a `.partial()` of the
+ * policy schema would still fill every missing field with its default and overwrite the owner's choices).
+ */
+export const policyPatchSchema = z.object({
+  bots: z.array(identity).max(50).optional(),
+  rooms: z.array(identity).max(50).optional(),
+  approval: approvalSchema.optional(),
+  blockedPaths: z.array(blockedPathSchema).max(50).optional(),
+}).strict();
+
+export const credentialSchema = z.object({
+  schemaVersion: z.literal(1),
+  id: credentialIdSchema,
+  tenantId: identity,
+  ownerKind: z.enum(['user', 'channel']),
+  /** A person's id, or the group's room id. */
+  ownerId: identity,
+  label: z.string().trim().min(1).max(LABEL_MAX).refine(noControl),
+  /** 6a: website logins. API keys come with the relay (6b). */
+  kind: z.literal('login'),
+  origins: z.array(z.string().url()).min(1).max(20),
+  source: z.literal('builtin'),
+  policy: credentialPolicySchema,
+  status: credentialStatusSchema,
+  /** Goes up whenever the value changes. */
+  version: z.number().int().positive(),
+  /** The masked username; the whole one is sealed with the value. */
+  usernameHint: z.string().max(120),
+  hasTotp: z.boolean(),
+  createdBy: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('person'), id: identity }).strict(),
+    z.object({ kind: z.literal('bot'), botId: identity, runId: z.string().min(1).max(200) }).strict(),
+  ]),
+  createdAt: isoDate,
+  updatedAt: isoDate,
+  lastUsedAt: isoDate.optional(),
+  /** Set when a value was found where it should not have been (§8): the settings page suggests changing it. */
+  rotateSuggested: z.literal(true).optional(),
+}).strict();
+export type Credential = z.infer<typeof credentialSchema>;
+
+export const credentialSecretSchema = z.object({
+  kind: z.literal('login'),
+  username: z.string().min(1).max(320),
+  password: z.string().min(1).max(SECRET_MAX_BYTES),
+  /** Base32 TOTP seed. */
+  totp: z.string().regex(/^[A-Z2-7]{16,128}$/).optional(),
+}).strict();
+export type CredentialSecret = z.infer<typeof credentialSecretSchema>;
+
+export const credentialGrantSchema = z.object({
+  id: grantIdSchema,
+  tenantId: identity,
+  credentialId: credentialIdSchema,
+  botId: identity,
+  /** Null for private Runs; the group when a personal credential is used there, or the channel's own room. */
+  roomId: identity.nullable(),
+  scope: z.enum(['lasting', 'run']),
+  runId: z.string().min(1).max(200).optional(),
+  grantedBy: identity,
+  grantedAt: isoDate,
+  revokedAt: isoDate.optional(),
+  revokedReason: z.string().max(200).optional(),
+}).strict().refine(grant => (grant.scope === 'run') === Boolean(grant.runId), 'Only a one-Run grant names its Run');
+export type CredentialGrant = z.infer<typeof credentialGrantSchema>;
+
+export const credentialActionSchema = z.enum([
+  'create', 'update', 'delete', 'grant', 'revoke', 'fill', 'session_restore',
+  'use_denied', 'fill_denied', 'path_denied', 'reveal_denied', 'leak_redacted',
+]);
+export const credentialUseSchema = z.object({
+  tenantId: identity,
+  credentialId: credentialIdSchema,
+  action: credentialActionSchema,
+  /** A person's id, or `bot:<id>` when a Bot acted in a Run. */
+  actor: z.string().min(1).max(210),
+  runId: z.string().min(1).max(200).optional(),
+  botId: identity.optional(),
+  origin: z.string().max(300).optional(),
+  outcome: z.enum(['ok', 'denied', 'failed']),
+  reason: z.string().max(300).optional(),
+  at: isoDate,
+}).strict();
+export type CredentialUse = z.infer<typeof credentialUseSchema>;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Values (§8)
+
+/**
+ * What is stored and later typed: a leading BOM and line breaks at either end are dropped (pasting brings them);
+ * spaces are kept, they may be part of the password. Then 8 characters to 8 KB, no control characters.
+ */
+export function normalizeSecret(raw: string, what = '密码'): { value: string; edgeSpaces: boolean } {
+  const value = raw.replace(/^[\r\n]*﻿/, '').replace(/^[\r\n]+|[\r\n]+$/g, '');
+  if ([...value].length < SECRET_MIN_CHARS) throw new CredentialProblem(400, `${what}至少 ${SECRET_MIN_CHARS} 个字符：太短的值没法从输出里可靠地抹掉`);
+  if (Buffer.byteLength(value, 'utf8') > SECRET_MAX_BYTES) throw new CredentialProblem(400, `${what}最多 8 KB`);
+  if (!noControl(value)) throw new CredentialProblem(400, `${what}不能含控制字符（中间的换行、制表符也不行）`);
+  return { value, edgeSpaces: /^\s|\s$/u.test(value) };
+}
+
+function normalizeTotp(raw: string): string {
+  const seed = raw.replace(/[\s-]/g, '').replace(/=+$/, '').toUpperCase();
+  if (!/^[A-Z2-7]{16,128}$/.test(seed)) throw new CredentialProblem(400, '两步验证密钥要写网站给的那串字母数字（Base32，16 位以上）');
+  return seed;
+}
+
+function normalizeUsername(raw: string): string {
+  const value = raw.replace(/^[\r\n]*﻿/, '').replace(/^[\r\n]+|[\r\n]+$/g, '');
+  if (!value.trim() || value.length > 320 || !noControl(value)) throw new CredentialProblem(400, '用户名不能是空的、不能超过 320 个字符，也不能含控制字符');
+  return value;
+}
+
+/** `alice@example.com` → `al***@ex***.com`; `alice` → `al***`. Enough to tell two accounts apart. */
+export function maskUsername(username: string): string {
+  const keep = (part: string) => { const chars = [...part]; return chars.length <= 2 ? `${chars[0] ?? ''}***` : `${chars.slice(0, 2).join('')}***`; };
+  const at = username.lastIndexOf('@');
+  if (at <= 0) return keep(username);
+  const domain = username.slice(at + 1);
+  const dot = domain.lastIndexOf('.');
+  return `${keep(username.slice(0, at))}@${dot > 0 ? `${keep(domain.slice(0, dot))}${domain.slice(dot)}` : keep(domain)}`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The two checks before every use (§5.3, §7)
+
+export interface RunUseContext {
+  tenantId: string;
+  runId: string;
+  botId: string;
+  /** Whose Bot it is. */
+  botOwner: string;
+  /** Whom the Run works for: the chat's person, or the schedule's owner. */
+  requester: string;
+  /** Set for group Runs (`source.kind === 'room'` or `task.roomId`). */
+  roomId?: string;
+}
+export type UseDecision =
+  | { ok: true; via: 'auto' | 'lasting' | 'run' | 'signing_up' }
+  | { ok: false; needsApproval: boolean; reason: string };
+
+/** Check 1: may this Run use this credential at all. Undefined when it may. */
+export function ineligibility(credential: Credential, run: RunUseContext): string | undefined {
+  if (credential.tenantId !== run.tenantId) return '这条凭据不在这个工作区';
+  if (credential.status === 'signing_up') {
+    if (credential.createdBy.kind !== 'bot' || credential.createdBy.runId !== run.runId) return '这条凭据还在注册中，只有建它的那个 Run 能用';
+  } else if (credential.status !== 'active') {
+    return { unconfirmed: '这条凭据没确认注册成功，主人在设置里决定留下以后才能用', awaiting_acceptance: '这条凭据等群主或编辑收下', frozen: '这条凭据已冻结' }[credential.status];
+  }
+  if (credential.ownerKind === 'user') {
+    if (credential.ownerId !== run.botOwner) return '只能用这个 Bot 主人自己的凭据';
+    if (run.roomId) { if (!credential.policy.rooms.includes(run.roomId)) return '主人没让这条凭据在这个群里用'; }
+    else if (run.requester !== credential.ownerId) return '别人借用 Bot 的对话里不能用主人的凭据';
+  } else if (!run.roomId || run.roomId !== credential.ownerId) {
+    return '频道凭据只在它那个群里的 Run 用';
+  }
+  if (credential.policy.bots.length && !credential.policy.bots.includes(run.botId)) return '这个 Bot 不在能用这条凭据的名单里';
+  return undefined;
+}
+
+/** Check 2: is there a permission that covers this Run. Assumes check 1 passed. */
+export function permission(credential: Credential, grants: readonly CredentialGrant[], run: RunUseContext): UseDecision {
+  if (credential.status === 'signing_up') return { ok: true, via: 'signing_up' };
+  if (credential.policy.approval === 'auto') return { ok: true, via: 'auto' };
+  const live = grants.filter(grant => grant.credentialId === credential.id && grant.tenantId === run.tenantId && grant.botId === run.botId && !grant.revokedAt);
+  if (live.some(grant => grant.scope === 'run' && grant.runId === run.runId)) return { ok: true, via: 'run' };
+  if (credential.policy.approval === 'first_use' && live.some(grant => grant.scope === 'lasting' && grant.roomId === (run.roomId ?? null))) return { ok: true, via: 'lasting' };
+  return { ok: false, needsApproval: true, reason: credential.policy.approval === 'each_run' ? '这条凭据每个 Run 都要主人允许' : '这个 Bot 第一次用这条凭据，要主人允许' };
+}
+
+export function decideUse(credential: Credential, grants: readonly CredentialGrant[], run: RunUseContext): UseDecision {
+  const reason = ineligibility(credential, run);
+  return reason ? { ok: false, needsApproval: false, reason } : permission(credential, grants, run);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Sealing: the vault's own master key, its own data keys (`aeeis_vault_keys`).
+
+export class VaultCipher {
+  constructor(private readonly cipher: ContentCipher) {}
+  /** The value is bound to the credential and its version: an old envelope cannot be put back under a newer record. */
+  sealSecret(credential: Pick<Credential, 'tenantId' | 'id' | 'version'>, secret: CredentialSecret): Promise<string> {
+    return this.cipher.seal({ aggregate: 'credential-secret', tenantId: credential.tenantId, id: `${credential.id}#${credential.version}` }, credentialSecretSchema.parse(secret));
+  }
+  async openSecret(credential: Pick<Credential, 'tenantId' | 'id' | 'version'>, sealed: string): Promise<CredentialSecret> {
+    return credentialSecretSchema.parse(await this.cipher.open({ aggregate: 'credential-secret', tenantId: credential.tenantId, id: `${credential.id}#${credential.version}` }, sealed));
+  }
+  sealRecord(credential: Credential): Promise<string> {
+    return this.cipher.seal({ aggregate: 'credential', tenantId: credential.tenantId, id: credential.id }, credentialSchema.parse(credential));
+  }
+  async openRecord(tenantId: string, id: string, sealed: string): Promise<Credential> {
+    const record = credentialSchema.parse(await this.cipher.open({ aggregate: 'credential', tenantId, id }, sealed));
+    if (record.tenantId !== tenantId || record.id !== id) throw new Error('A credential record does not match its row');
+    return record;
+  }
+  rewrap() { return this.cipher.rewrap(); }
+}
+
+export function vaultCipher(master: Buffer, store: ContentKeyStore = new InMemoryContentKeyStore(), previous: Buffer[] = []): VaultCipher {
+  return new VaultCipher(new ContentCipher(master, store, previous));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Storage
+
+export interface CredentialChange {
+  credential: Credential;
+  /** A new value; the record's version must be one higher than before. */
+  secret?: CredentialSecret;
+  /**
+   * Grants to revoke in the same write: all of them when origins change, the lasting ones when approval becomes
+   * each_run, and those of Bots or groups the policy no longer names. `match` sees each live grant.
+   */
+  revoke?: { match: (grant: CredentialGrant) => boolean; reason: string };
+  /** Saved logins to drop in the same write: the origins, the username or the password changed (§5: 改密码时登录态一起删). */
+  dropSessions?: boolean;
+}
+
+export interface CredentialStore {
+  init?(): Promise<void>;
+  list(tenantId: string, ownerKind: Credential['ownerKind'], ownerId: string): Promise<Credential[]>;
+  get(tenantId: string, id: string): Promise<Credential | undefined>;
+  /** The value, opened at the moment of use. Undefined when the credential is gone. */
+  secret(tenantId: string, id: string): Promise<{ credential: Credential; secret: CredentialSecret } | undefined>;
+  /** Refuses when the owner already has CREDENTIALS_PER_OWNER. */
+  insert(credential: Credential, secret: CredentialSecret, use: CredentialUse): Promise<void>;
+  /** One change at a time per credential, across processes; `work` sees the current record. */
+  update(tenantId: string, id: string, work: (current: Credential) => CredentialChange, use: (next: Credential) => CredentialUse): Promise<Credential>;
+  /** Removes the credential, its saved logins and its grants. Uses stay: they are the record of what happened. */
+  delete(tenantId: string, id: string, use: CredentialUse): Promise<boolean>;
+  grants(tenantId: string, credentialId: string): Promise<CredentialGrant[]>;
+  addGrant(grant: CredentialGrant, use: CredentialUse): Promise<void>;
+  revokeGrant(tenantId: string, credentialId: string, grantId: string, at: string, reason: string, use: CredentialUse): Promise<boolean>;
+  recordUse(use: CredentialUse): Promise<void>;
+  /** Newest first. */
+  uses(tenantId: string, credentialId: string, limit: number): Promise<CredentialUse[]>;
+  /** Member removal (§7): up to `limit` of the person's own credentials, with their saved logins, grants and uses; then the uses of credentials they deleted earlier. 0 when done. */
+  purgePerson(scope: PersonScope, limit: number): Promise<number>;
+  close?(): Promise<void>;
+}
+
+function revokeIn(grants: CredentialGrant[], match: (grant: CredentialGrant) => boolean, at: string, reason: string): CredentialGrant[] {
+  return grants.map(grant => !grant.revokedAt && match(grant) ? { ...grant, revokedAt: at, revokedReason: reason } : grant);
+}
+function checkedChange(current: Credential, change: CredentialChange): Credential {
+  const next = credentialSchema.parse(change.credential);
+  if (next.id !== current.id || next.tenantId !== current.tenantId || next.ownerKind !== current.ownerKind || next.ownerId !== current.ownerId) throw new Error('A credential cannot move to another tenant or owner');
+  if (change.secret ? next.version !== current.version + 1 : next.version !== current.version) throw new Error('A credential version changes exactly when its value does');
+  return next;
+}
+
+/** Tests and the vault's own checks: the same sealing as PostgreSQL, rows kept in memory. */
+export class InMemoryCredentialStore implements CredentialStore {
+  private readonly rows = new Map<string, { record: string; secret: string; tenantId: string; ownerKind: string; ownerId: string }>();
+  private grantRows: CredentialGrant[] = [];
+  /** Each use with its credential's owner, as PostgreSQL keeps it: a removal finds uses of deleted credentials too. */
+  private useRows: Array<{ use: CredentialUse; ownerKind: string; ownerId: string }> = [];
+  private pushUse(use: CredentialUse, owner: { ownerKind: string; ownerId: string }): void { this.useRows.push({ use: credentialUseSchema.parse(use), ownerKind: owner.ownerKind, ownerId: owner.ownerId }); }
+  private tail: Promise<unknown> = Promise.resolve();
+  constructor(private readonly cipher: VaultCipher) {}
+  private key(tenantId: string, id: string) { return `${tenantId}\u0000${id}`; }
+  private serial<T>(work: () => Promise<T>): Promise<T> { const next = this.tail.then(work); this.tail = next.catch(() => undefined); return next; }
+  /** What is at rest, for tests that look for plaintext. */
+  dump(): string { return JSON.stringify([...this.rows.values()]); }
+  async list(tenantId: string, ownerKind: Credential['ownerKind'], ownerId: string): Promise<Credential[]> {
+    const rows = [...this.rows.entries()].filter(([, row]) => row.tenantId === tenantId && row.ownerKind === ownerKind && row.ownerId === ownerId);
+    return (await Promise.all(rows.map(([key, row]) => this.cipher.openRecord(tenantId, key.split('\u0000')[1]!, row.record)))).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  }
+  async get(tenantId: string, id: string): Promise<Credential | undefined> {
+    const row = this.rows.get(this.key(tenantId, id));
+    return row ? this.cipher.openRecord(tenantId, id, row.record) : undefined;
+  }
+  async secret(tenantId: string, id: string) {
+    const row = this.rows.get(this.key(tenantId, id));
+    if (!row) return undefined;
+    const credential = await this.cipher.openRecord(tenantId, id, row.record);
+    return { credential, secret: await this.cipher.openSecret(credential, row.secret) };
+  }
+  insert(credential: Credential, secret: CredentialSecret, use: CredentialUse): Promise<void> {
+    return this.serial(async () => {
+      const parsed = credentialSchema.parse(credential);
+      if ([...this.rows.values()].filter(row => row.tenantId === parsed.tenantId && row.ownerKind === parsed.ownerKind && row.ownerId === parsed.ownerId).length >= CREDENTIALS_PER_OWNER) throw new CredentialProblem(409, `最多存 ${CREDENTIALS_PER_OWNER} 条凭据`);
+      if (this.rows.has(this.key(parsed.tenantId, parsed.id))) throw new CredentialProblem(409, '这条凭据已经存在');
+      this.rows.set(this.key(parsed.tenantId, parsed.id), { record: await this.cipher.sealRecord(parsed), secret: await this.cipher.sealSecret(parsed, secret), tenantId: parsed.tenantId, ownerKind: parsed.ownerKind, ownerId: parsed.ownerId });
+      this.pushUse(use, parsed);
+    });
+  }
+  update(tenantId: string, id: string, work: (current: Credential) => CredentialChange, use: (next: Credential) => CredentialUse): Promise<Credential> {
+    return this.serial(async () => {
+      const row = this.rows.get(this.key(tenantId, id));
+      if (!row) throw new CredentialProblem(404, '没有这条凭据');
+      const current = await this.cipher.openRecord(tenantId, id, row.record);
+      const change = work(current);
+      const next = checkedChange(current, change);
+      this.rows.set(this.key(tenantId, id), { ...row, record: await this.cipher.sealRecord(next), secret: change.secret ? await this.cipher.sealSecret(next, change.secret) : row.secret });
+      if (change.revoke) {
+        const at = next.updatedAt;
+        this.grantRows = [...this.grantRows.filter(grant => !(grant.tenantId === tenantId && grant.credentialId === id)), ...revokeIn(this.grantRows.filter(grant => grant.tenantId === tenantId && grant.credentialId === id), change.revoke.match, at, change.revoke.reason)];
+      }
+      this.pushUse(use(next), next);
+      return next;
+    });
+  }
+  delete(tenantId: string, id: string, use: CredentialUse): Promise<boolean> {
+    return this.serial(async () => {
+      const row = this.rows.get(this.key(tenantId, id));
+      if (!row) return false;
+      this.rows.delete(this.key(tenantId, id));
+      this.grantRows = this.grantRows.filter(grant => !(grant.tenantId === tenantId && grant.credentialId === id));
+      this.pushUse(use, row);
+      return true;
+    });
+  }
+  async grants(tenantId: string, credentialId: string): Promise<CredentialGrant[]> {
+    return structuredClone(this.grantRows.filter(grant => grant.tenantId === tenantId && grant.credentialId === credentialId));
+  }
+  addGrant(grant: CredentialGrant, use: CredentialUse): Promise<void> {
+    return this.serial(async () => {
+      const row = this.rows.get(this.key(grant.tenantId, grant.credentialId));
+      if (!row) throw new CredentialProblem(404, '没有这条凭据');
+      this.grantRows.push(credentialGrantSchema.parse(grant));
+      this.pushUse(use, row);
+    });
+  }
+  revokeGrant(tenantId: string, credentialId: string, grantId: string, at: string, reason: string, use: CredentialUse): Promise<boolean> {
+    return this.serial(async () => {
+      const grant = this.grantRows.find(item => item.tenantId === tenantId && item.credentialId === credentialId && item.id === grantId && !item.revokedAt);
+      const row = this.rows.get(this.key(tenantId, credentialId));
+      if (!grant || !row) return false;
+      grant.revokedAt = at; grant.revokedReason = reason;
+      this.pushUse(use, row);
+      return true;
+    });
+  }
+  recordUse(use: CredentialUse): Promise<void> {
+    return this.serial(async () => { const row = this.rows.get(this.key(use.tenantId, use.credentialId)); if (row) this.pushUse(use, row); });
+  }
+  async uses(tenantId: string, credentialId: string, limit: number): Promise<CredentialUse[]> {
+    return this.useRows.map(row => row.use).filter(use => use.tenantId === tenantId && use.credentialId === credentialId).reverse().slice(0, limit).map(use => ({ ...use }));
+  }
+  purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.serial(async () => {
+      const ids = [...this.rows.entries()].filter(([, row]) => row.tenantId === scope.tenantId && row.ownerKind === 'user' && row.ownerId === scope.owner)
+        .slice(0, batchLimit(limit)).map(([key]) => key.split('\u0000')[1]!);
+      if (ids.length) {
+        for (const id of ids) this.rows.delete(this.key(scope.tenantId, id));
+        const gone = (item: { tenantId: string; credentialId: string }) => item.tenantId === scope.tenantId && ids.includes(item.credentialId);
+        this.grantRows = this.grantRows.filter(grant => !gone(grant));
+        this.useRows = this.useRows.filter(row => !gone(row.use));
+        return ids.length;
+      }
+      // No credential left: the uses of ones the person deleted earlier.
+      const orphaned = this.useRows.filter(row => row.use.tenantId === scope.tenantId && row.ownerKind === 'user' && row.ownerId === scope.owner).slice(0, batchLimit(limit));
+      this.useRows = this.useRows.filter(row => !orphaned.includes(row));
+      return orphaned.length;
+    });
+  }
+}
+
+export const credentialTablesMigration = `${dataKeysMigration('aeeis_vault_keys')}
+CREATE TABLE IF NOT EXISTS aeeis_credentials (
+  tenant_id text NOT NULL, id text NOT NULL, owner_kind text NOT NULL CHECK (owner_kind IN ('user', 'channel')), owner_id text NOT NULL,
+  status text NOT NULL, version integer NOT NULL CHECK (version > 0), record text NOT NULL, secret text NOT NULL, updated_at timestamptz NOT NULL,
+  PRIMARY KEY (tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS aeeis_credentials_owner_idx ON aeeis_credentials(tenant_id, owner_kind, owner_id);
+CREATE TABLE IF NOT EXISTS aeeis_credential_sessions (
+  tenant_id text NOT NULL, credential_id text NOT NULL, origin text NOT NULL, sealed_state text NOT NULL,
+  created_at timestamptz NOT NULL, expires_at timestamptz,
+  PRIMARY KEY (tenant_id, credential_id, origin)
+);
+CREATE TABLE IF NOT EXISTS aeeis_credential_grants (
+  tenant_id text NOT NULL, id text NOT NULL, credential_id text NOT NULL, state jsonb NOT NULL,
+  PRIMARY KEY (tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS aeeis_credential_grants_credential_idx ON aeeis_credential_grants(tenant_id, credential_id);
+CREATE TABLE IF NOT EXISTS aeeis_credential_uses (
+  tenant_id text NOT NULL, id bigserial NOT NULL, credential_id text NOT NULL, at timestamptz NOT NULL, state jsonb NOT NULL,
+  owner_kind text NOT NULL, owner_id text NOT NULL,
+  PRIMARY KEY (tenant_id, id)
+);
+-- owner_kind/owner_id: the credential's owner on every use, so removing a member also finds the uses of credentials
+-- they deleted earlier. No server had the vault on before these columns, so there is no upgrade step.
+CREATE INDEX IF NOT EXISTS aeeis_credential_uses_credential_idx ON aeeis_credential_uses(tenant_id, credential_id, at DESC);
+CREATE INDEX IF NOT EXISTS aeeis_credential_uses_owner_idx ON aeeis_credential_uses(tenant_id, owner_kind, owner_id);`;
+
+type Queryable = pg.Pool | pg.PoolClient;
+type CredentialOwner = Pick<Credential, 'ownerKind' | 'ownerId'>;
+async function insertUse(client: Queryable, use: CredentialUse, owner: CredentialOwner): Promise<void> {
+  const parsed = credentialUseSchema.parse(use);
+  await client.query('INSERT INTO aeeis_credential_uses(tenant_id, credential_id, at, state, owner_kind, owner_id) VALUES($1,$2,$3,$4,$5,$6)', [parsed.tenantId, parsed.credentialId, parsed.at, parsed, owner.ownerKind, owner.ownerId]);
+}
+/** The lock `insert` counts an owner's credentials under; `purgePerson` takes it too, so a credential saved during a removal is not missed. */
+const ownerLockKey = (owner: CredentialOwner) => `owner:${owner.ownerKind}:${owner.ownerId}`;
+
+/**
+ * The record (label, origins, policy, masked username) and the value are each sealed with the vault key. Only the
+ * tenant, owner, status and version are in the clear. Grants and uses carry no secret and stay readable.
+ */
+export class PostgresCredentialStore implements CredentialStore {
+  private readonly pool: pg.Pool;
+  constructor(connectionString: string, private readonly cipher: VaultCipher) { this.pool = createPostgresPool(connectionString); }
+  /** The vault's data keys live in the same database; the cipher needs a store before `init`. */
+  static keyStore(connectionString: string): { keys: PostgresContentKeyStore; close(): Promise<void> } {
+    const pool = createPostgresPool(connectionString, { max: 2 });
+    return { keys: new PostgresContentKeyStore(pool, 'aeeis_vault_keys'), close: () => pool.end() };
+  }
+  async init(): Promise<void> {
+    await withPostgresMigrationLock(this.pool, 'credential-vault', async client => { await client.query(credentialTablesMigration); });
+  }
+  private async transaction<T>(tenantId: string, id: string, work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await postgresAdvisoryXactLock(client, 'aeeis:credential', `${tenantId}\u0000${id}`);
+      const result = await work(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally { client.release(); }
+  }
+  async list(tenantId: string, ownerKind: Credential['ownerKind'], ownerId: string): Promise<Credential[]> {
+    const result = await this.pool.query<{ id: string; record: string }>('SELECT id, record FROM aeeis_credentials WHERE tenant_id=$1 AND owner_kind=$2 AND owner_id=$3', [tenantId, ownerKind, ownerId]);
+    return (await Promise.all(result.rows.map(row => this.cipher.openRecord(tenantId, row.id, row.record)))).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  }
+  async get(tenantId: string, id: string): Promise<Credential | undefined> {
+    const result = await this.pool.query<{ record: string }>('SELECT record FROM aeeis_credentials WHERE tenant_id=$1 AND id=$2', [tenantId, id]);
+    return result.rows[0] ? this.cipher.openRecord(tenantId, id, result.rows[0].record) : undefined;
+  }
+  async secret(tenantId: string, id: string) {
+    const result = await this.pool.query<{ record: string; secret: string }>('SELECT record, secret FROM aeeis_credentials WHERE tenant_id=$1 AND id=$2', [tenantId, id]);
+    const row = result.rows[0];
+    if (!row) return undefined;
+    const credential = await this.cipher.openRecord(tenantId, id, row.record);
+    return { credential, secret: await this.cipher.openSecret(credential, row.secret) };
+  }
+  async insert(credential: Credential, secret: CredentialSecret, use: CredentialUse): Promise<void> {
+    const parsed = credentialSchema.parse(credential);
+    const [record, sealed] = [await this.cipher.sealRecord(parsed), await this.cipher.sealSecret(parsed, secret)];
+    // The per-owner limit is counted under the owner's lock.
+    await this.transaction(parsed.tenantId, ownerLockKey(parsed), async client => {
+      const count = await client.query<{ n: string }>('SELECT count(*) AS n FROM aeeis_credentials WHERE tenant_id=$1 AND owner_kind=$2 AND owner_id=$3', [parsed.tenantId, parsed.ownerKind, parsed.ownerId]);
+      if (Number(count.rows[0]?.n ?? 0) >= CREDENTIALS_PER_OWNER) throw new CredentialProblem(409, `最多存 ${CREDENTIALS_PER_OWNER} 条凭据`);
+      await client.query('INSERT INTO aeeis_credentials(tenant_id, id, owner_kind, owner_id, status, version, record, secret, updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+        [parsed.tenantId, parsed.id, parsed.ownerKind, parsed.ownerId, parsed.status, parsed.version, record, sealed, parsed.updatedAt]);
+      await insertUse(client, use, parsed);
+    });
+  }
+  async update(tenantId: string, id: string, work: (current: Credential) => CredentialChange, use: (next: Credential) => CredentialUse): Promise<Credential> {
+    return this.transaction(tenantId, id, async client => {
+      const found = await client.query<{ record: string; secret: string }>('SELECT record, secret FROM aeeis_credentials WHERE tenant_id=$1 AND id=$2', [tenantId, id]);
+      if (!found.rows[0]) throw new CredentialProblem(404, '没有这条凭据');
+      const current = await this.cipher.openRecord(tenantId, id, found.rows[0].record);
+      const change = work(current);
+      const next = checkedChange(current, change);
+      const secret = change.secret ? await this.cipher.sealSecret(next, change.secret) : found.rows[0].secret;
+      await client.query('UPDATE aeeis_credentials SET status=$3, version=$4, record=$5, secret=$6, updated_at=$7 WHERE tenant_id=$1 AND id=$2',
+        [tenantId, id, next.status, next.version, await this.cipher.sealRecord(next), secret, next.updatedAt]);
+      if (change.revoke) {
+        const grants = await client.query<{ id: string; state: unknown }>('SELECT id, state FROM aeeis_credential_grants WHERE tenant_id=$1 AND credential_id=$2', [tenantId, id]);
+        for (const grant of revokeIn(grants.rows.map(row => credentialGrantSchema.parse(row.state)), change.revoke.match, next.updatedAt, change.revoke.reason)) {
+          await client.query('UPDATE aeeis_credential_grants SET state=$3 WHERE tenant_id=$1 AND id=$2', [tenantId, grant.id, grant]);
+        }
+      }
+      if (change.dropSessions) await client.query('DELETE FROM aeeis_credential_sessions WHERE tenant_id=$1 AND credential_id=$2', [tenantId, id]);
+      await insertUse(client, use(next), next);
+      return next;
+    });
+  }
+  async delete(tenantId: string, id: string, use: CredentialUse): Promise<boolean> {
+    return this.transaction(tenantId, id, async client => {
+      const removed = await client.query<{ owner_kind: Credential['ownerKind']; owner_id: string }>('DELETE FROM aeeis_credentials WHERE tenant_id=$1 AND id=$2 RETURNING owner_kind, owner_id', [tenantId, id]);
+      const owner = removed.rows[0];
+      if (!owner) return false;
+      await client.query('DELETE FROM aeeis_credential_sessions WHERE tenant_id=$1 AND credential_id=$2', [tenantId, id]);
+      await client.query('DELETE FROM aeeis_credential_grants WHERE tenant_id=$1 AND credential_id=$2', [tenantId, id]);
+      await insertUse(client, use, { ownerKind: owner.owner_kind, ownerId: owner.owner_id });
+      return true;
+    });
+  }
+  /** The credential's owner, read under its lock; undefined when it is gone. */
+  private async ownerOf(client: pg.PoolClient, tenantId: string, id: string): Promise<CredentialOwner | undefined> {
+    const found = await client.query<{ owner_kind: Credential['ownerKind']; owner_id: string }>('SELECT owner_kind, owner_id FROM aeeis_credentials WHERE tenant_id=$1 AND id=$2', [tenantId, id]);
+    const row = found.rows[0];
+    return row ? { ownerKind: row.owner_kind, ownerId: row.owner_id } : undefined;
+  }
+  async grants(tenantId: string, credentialId: string): Promise<CredentialGrant[]> {
+    const result = await this.pool.query<{ state: unknown }>('SELECT state FROM aeeis_credential_grants WHERE tenant_id=$1 AND credential_id=$2', [tenantId, credentialId]);
+    return result.rows.map(row => credentialGrantSchema.parse(row.state));
+  }
+  async addGrant(grant: CredentialGrant, use: CredentialUse): Promise<void> {
+    const parsed = credentialGrantSchema.parse(grant);
+    await this.transaction(parsed.tenantId, parsed.credentialId, async client => {
+      const owner = await this.ownerOf(client, parsed.tenantId, parsed.credentialId);
+      if (!owner) throw new CredentialProblem(404, '没有这条凭据');
+      await client.query('INSERT INTO aeeis_credential_grants(tenant_id, id, credential_id, state) VALUES($1,$2,$3,$4)', [parsed.tenantId, parsed.id, parsed.credentialId, parsed]);
+      await insertUse(client, use, owner);
+    });
+  }
+  async revokeGrant(tenantId: string, credentialId: string, grantId: string, at: string, reason: string, use: CredentialUse): Promise<boolean> {
+    return this.transaction(tenantId, credentialId, async client => {
+      const found = await client.query<{ state: unknown }>('SELECT state FROM aeeis_credential_grants WHERE tenant_id=$1 AND credential_id=$2 AND id=$3', [tenantId, credentialId, grantId]);
+      const grant = found.rows[0] ? credentialGrantSchema.parse(found.rows[0].state) : undefined;
+      const owner = await this.ownerOf(client, tenantId, credentialId);
+      if (!grant || grant.revokedAt || !owner) return false;
+      await client.query('UPDATE aeeis_credential_grants SET state=$3 WHERE tenant_id=$1 AND id=$2', [tenantId, grantId, { ...grant, revokedAt: at, revokedReason: reason }]);
+      await insertUse(client, use, owner);
+      return true;
+    });
+  }
+  /** Under the credential's lock, and only while it exists: a use never outlives its credential's purge. */
+  async recordUse(use: CredentialUse): Promise<void> {
+    const parsed = credentialUseSchema.parse(use);
+    await this.transaction(parsed.tenantId, parsed.credentialId, async client => {
+      const owner = await this.ownerOf(client, parsed.tenantId, parsed.credentialId);
+      if (owner) await insertUse(client, parsed, owner);
+    });
+  }
+  async uses(tenantId: string, credentialId: string, limit: number): Promise<CredentialUse[]> {
+    const result = await this.pool.query<{ state: unknown }>('SELECT state FROM aeeis_credential_uses WHERE tenant_id=$1 AND credential_id=$2 ORDER BY at DESC, id DESC LIMIT $3', [tenantId, credentialId, limit]);
+    return result.rows.map(row => credentialUseSchema.parse(row.state));
+  }
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    if (!scope.tenantId || !scope.owner) throw new Error('A person purge needs both a tenant and a person');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // The owner lock first, as `insert` takes it: a credential being saved now is either seen here or waits for this batch.
+      await postgresAdvisoryXactLock(client, 'aeeis:credential', `${scope.tenantId}\u0000${ownerLockKey({ ownerKind: 'user', ownerId: scope.owner })}`);
+      const found = await client.query<{ id: string }>("SELECT id FROM aeeis_credentials WHERE tenant_id=$1 AND owner_kind='user' AND owner_id=$2 ORDER BY id LIMIT $3", [scope.tenantId, scope.owner, batchLimit(limit)]);
+      // The same lock every other write to a credential takes, in id order: a grant or use being written now lands
+      // before the delete (and goes with it) or finds the credential gone.
+      for (const row of found.rows) await postgresAdvisoryXactLock(client, 'aeeis:credential', `${scope.tenantId}\u0000${row.id}`);
+      const ids = found.rows.map(row => row.id);
+      if (ids.length) {
+        for (const table of ['aeeis_credential_sessions', 'aeeis_credential_grants', 'aeeis_credential_uses']) {
+          await client.query(`DELETE FROM ${table} WHERE tenant_id=$1 AND credential_id = ANY($2::text[])`, [scope.tenantId, ids]);
+        }
+        await client.query('DELETE FROM aeeis_credentials WHERE tenant_id=$1 AND id = ANY($2::text[])', [scope.tenantId, ids]);
+        await client.query('COMMIT');
+        return ids.length;
+      }
+      // No credential left: the uses of ones the person deleted earlier, which no credential id leads to any more.
+      const orphaned = await client.query(`DELETE FROM aeeis_credential_uses WHERE tenant_id=$1 AND id IN (
+        SELECT id FROM aeeis_credential_uses WHERE tenant_id=$1 AND owner_kind='user' AND owner_id=$2 LIMIT $3)`, [scope.tenantId, scope.owner, batchLimit(limit)]);
+      await client.query('COMMIT');
+      return orphaned.rowCount ?? 0;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally { client.release(); }
+  }
+  async close(): Promise<void> { await this.pool.end(); }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The service: personal credentials of the signed-in person (6a). Group credentials come in 6b.
+
+export interface VaultScope { owner: string; tenantId: string }
+/** What the settings page shows. Never the username or the value. */
+export interface CredentialView {
+  id: string; label: string; kind: Credential['kind']; origins: string[]; status: CredentialStatus; policy: CredentialPolicy;
+  usernameHint: string; hasTotp: boolean; createdAt: string; updatedAt: string; lastUsedAt?: string; rotateSuggested?: true;
+  createdBy: Credential['createdBy'];
+}
+/** What `credentials.list` gives the model (§5.2). The masked username only in the owner's own private Runs. */
+export interface RunCredentialView { id: string; label: string; origins: string[]; usernameHint?: string; hasTotp: boolean }
+
+export const createCredentialSchema = z.object({
+  label: z.string().trim().min(1, '起个名字，比如「GitHub 工作号」').max(LABEL_MAX).refine(noControl, '名字不能含控制字符'),
+  origins: z.array(credentialOriginSchema).min(1, '至少写一个网站').max(20),
+  username: z.string().max(400),
+  password: z.string().max(SECRET_MAX_BYTES + 16),
+  totp: z.string().max(200).optional(),
+  policy: policyPatchSchema.optional(),
+  /** The page asked 「首尾有空格，确定吗」 and the person said yes. */
+  confirmEdgeSpaces: z.boolean().optional(),
+}).strict();
+export const updateCredentialSchema = z.object({
+  label: createCredentialSchema.shape.label.optional(),
+  origins: createCredentialSchema.shape.origins.optional(),
+  username: z.string().max(400).optional(),
+  password: z.string().max(SECRET_MAX_BYTES + 16).optional(),
+  /** Null removes the two-step key. */
+  totp: z.string().max(200).nullable().optional(),
+  policy: policyPatchSchema.optional(),
+  confirmEdgeSpaces: z.boolean().optional(),
+}).strict();
+
+export interface CredentialVaultDeps {
+  /** The person's own live Bots; `policy.bots` may only name these. */
+  ownedBotIds(scope: VaultScope): Promise<string[]>;
+  now?: () => Date;
+}
+
+/** The stored policy with a patch applied, duplicates dropped. */
+export type PolicyPatch = { [K in keyof CredentialPolicy]?: CredentialPolicy[K] | undefined };
+export function mergePolicy(base: CredentialPolicy, patch: PolicyPatch | undefined): CredentialPolicy {
+  const given = Object.fromEntries(Object.entries(patch ?? {}).filter(([, value]) => value !== undefined));
+  const policy = credentialPolicySchema.parse({ ...base, ...given });
+  return { ...policy, bots: [...new Set(policy.bots)], rooms: [...new Set(policy.rooms)], blockedPaths: [...new Set(policy.blockedPaths.map(item => item.trim()))] };
+}
+
+/**
+ * Which permissions a change takes away (§3, §7). A permission was given for the origins, approval, Bots and groups as
+ * they were; one that no longer fits is revoked, so putting a Bot or group back later asks again.
+ */
+export function revocation(before: Credential, after: Credential, originsChanged: boolean): CredentialChange['revoke'] {
+  if (originsChanged) return { match: () => true, reason: '网站改了' };
+  const reasons: string[] = [];
+  const toEachRun = after.policy.approval === 'each_run' && before.policy.approval !== 'each_run';
+  if (toEachRun) reasons.push('改成每个 Run 都问');
+  const botGone = (grant: CredentialGrant) => after.policy.bots.length > 0 && !after.policy.bots.includes(grant.botId);
+  // A personal credential's group permission goes with the group; a channel credential's room is its owner.
+  const roomGone = (grant: CredentialGrant) => after.ownerKind === 'user' && grant.roomId !== null && !after.policy.rooms.includes(grant.roomId);
+  const match = (grant: CredentialGrant) => (toEachRun && grant.scope === 'lasting') || botGone(grant) || roomGone(grant);
+  if (before.policy.bots.join() !== after.policy.bots.join()) reasons.push('能用的 Bot 改了');
+  if (before.policy.rooms.join() !== after.policy.rooms.join()) reasons.push('能用的群改了');
+  return reasons.length ? { match, reason: reasons.join('；') } : undefined;
+}
+
+export const newCredentialId = () => `cred_${randomBytes(16).toString('hex')}`;
+export const newGrantId = () => `cgr_${randomBytes(16).toString('hex')}`;
+
+export class CredentialVault {
+  constructor(private readonly store: CredentialStore, private readonly deps: CredentialVaultDeps) {}
+  private now(): string { return (this.deps.now?.() ?? new Date()).toISOString(); }
+
+  static view(credential: Credential): CredentialView {
+    return {
+      id: credential.id, label: credential.label, kind: credential.kind, origins: [...credential.origins], status: credential.status,
+      policy: structuredClone(credential.policy), usernameHint: credential.usernameHint, hasTotp: credential.hasTotp,
+      createdAt: credential.createdAt, updatedAt: credential.updatedAt, createdBy: credential.createdBy,
+      ...(credential.lastUsedAt ? { lastUsedAt: credential.lastUsedAt } : {}), ...(credential.rotateSuggested ? { rotateSuggested: true as const } : {}),
+    };
+  }
+
+  private async mine(scope: VaultScope, id: string): Promise<Credential> {
+    if (!credentialIdSchema.safeParse(id).success) throw new CredentialProblem(404, '没有这条凭据');
+    const credential = await this.store.get(scope.tenantId, id);
+    // Someone else's credential reads as missing: its existence is not theirs to learn.
+    if (!credential || credential.ownerKind !== 'user' || credential.ownerId !== scope.owner) throw new CredentialProblem(404, '没有这条凭据');
+    return credential;
+  }
+
+  private async checkedPolicy(scope: VaultScope, base: CredentialPolicy, patch: PolicyPatch | undefined): Promise<CredentialPolicy> {
+    if (patch?.bots?.length) {
+      const own = new Set(await this.deps.ownedBotIds(scope));
+      if (patch.bots.some(bot => !own.has(bot))) throw new CredentialProblem(400, '只能选你自己的 Bot');
+    }
+    // Group use (6b) checks that the owner is in each group; until then no group can be named.
+    if (patch?.rooms?.length) throw new CredentialProblem(400, '在群里用凭据还没开放');
+    return mergePolicy(base, patch);
+  }
+
+  private static password(raw: string, confirmEdgeSpaces: boolean | undefined): string {
+    const { value, edgeSpaces } = normalizeSecret(raw);
+    if (edgeSpaces && !confirmEdgeSpaces) throw new CredentialProblem(400, '密码首尾有空格，确定吗？确定的话再存一次', 'edge_spaces');
+    return value;
+  }
+
+  async list(scope: VaultScope): Promise<CredentialView[]> {
+    return (await this.store.list(scope.tenantId, 'user', scope.owner)).map(CredentialVault.view);
+  }
+
+  async create(scope: VaultScope, input: unknown): Promise<CredentialView> {
+    const body = createCredentialSchema.parse(input);
+    const username = normalizeUsername(body.username);
+    const password = CredentialVault.password(body.password, body.confirmEdgeSpaces);
+    const totp = body.totp?.trim() ? normalizeTotp(body.totp) : undefined;
+    const at = this.now();
+    const credential: Credential = {
+      schemaVersion: 1, id: newCredentialId(), tenantId: scope.tenantId, ownerKind: 'user', ownerId: scope.owner,
+      label: body.label, kind: 'login', origins: [...new Set(body.origins)], source: 'builtin',
+      policy: await this.checkedPolicy(scope, credentialPolicySchema.parse({}), body.policy),
+      status: 'active', version: 1, usernameHint: maskUsername(username), hasTotp: Boolean(totp),
+      createdBy: { kind: 'person', id: scope.owner }, createdAt: at, updatedAt: at,
+    };
+    await this.store.insert(credential, { kind: 'login', username, password, ...(totp ? { totp } : {}) },
+      { tenantId: scope.tenantId, credentialId: credential.id, action: 'create', actor: scope.owner, outcome: 'ok', at });
+    return CredentialVault.view(credential);
+  }
+
+  async update(scope: VaultScope, id: string, input: unknown): Promise<CredentialView> {
+    const body = updateCredentialSchema.parse(input);
+    await this.mine(scope, id);
+    const valueChanges = body.username !== undefined || body.password !== undefined || body.totp !== undefined;
+    // Bot checks and value checks happen before the lock; the change itself is decided on the current record.
+    const policyPatch = body.policy;
+    // Only the Bots are checked here; the merge happens on the record as it is under the lock.
+    await this.checkedPolicy(scope, credentialPolicySchema.parse({}), { bots: policyPatch?.bots, rooms: policyPatch?.rooms });
+    const password = body.password !== undefined ? CredentialVault.password(body.password, body.confirmEdgeSpaces) : undefined;
+    const username = body.username !== undefined ? normalizeUsername(body.username) : undefined;
+    const totp = body.totp === undefined ? undefined : body.totp === null || !body.totp.trim() ? null : normalizeTotp(body.totp);
+    const current = valueChanges ? await this.store.secret(scope.tenantId, id) : undefined;
+    const at = this.now();
+    const next = await this.store.update(scope.tenantId, id, credential => {
+      if (credential.ownerKind !== 'user' || credential.ownerId !== scope.owner) throw new CredentialProblem(404, '没有这条凭据');
+      if (credential.status === 'frozen') throw new CredentialProblem(409, '这条凭据已冻结，不能改');
+      if (valueChanges && (!current || current.credential.version !== credential.version)) throw new CredentialProblem(409, '这条凭据刚被改过，刷新后再试');
+      const policy = mergePolicy(credential.policy, policyPatch);
+      const origins = body.origins ? [...new Set(body.origins)] : credential.origins;
+      const originsChanged = origins.length !== credential.origins.length || origins.some(origin => !credential.origins.includes(origin));
+      const secret = valueChanges && current ? {
+        kind: 'login' as const,
+        username: username ?? current.secret.username,
+        password: password ?? current.secret.password,
+        ...(totp === null ? {} : totp ? { totp } : current.secret.totp ? { totp: current.secret.totp } : {}),
+      } : undefined;
+      const updated: Credential = {
+        ...credential, label: body.label ?? credential.label, origins, policy, updatedAt: at,
+        ...(secret ? { version: credential.version + 1, usernameHint: maskUsername(secret.username), hasTotp: Boolean(secret.totp) } : {}),
+      };
+      // A changed value means the person already acted on the warning.
+      if (secret && password !== undefined) delete updated.rotateSuggested;
+      // §7: a permission was given for the origins as they were. Switching to each_run drops the lasting ones (§3).
+      const revoke = revocation(credential, { ...updated, policy }, originsChanged);
+      return { credential: updated, ...(secret ? { secret } : {}), ...(revoke ? { revoke } : {}), ...(originsChanged || (secret && (username !== undefined || password !== undefined)) ? { dropSessions: true } : {}) };
+    }, credential => ({ tenantId: scope.tenantId, credentialId: credential.id, action: 'update', actor: scope.owner, outcome: 'ok', at }));
+    return CredentialVault.view(next);
+  }
+
+  async remove(scope: VaultScope, id: string): Promise<void> {
+    await this.mine(scope, id);
+    const removed = await this.store.delete(scope.tenantId, id, { tenantId: scope.tenantId, credentialId: id, action: 'delete', actor: scope.owner, outcome: 'ok', at: this.now() });
+    if (!removed) throw new CredentialProblem(404, '没有这条凭据');
+  }
+
+  async grants(scope: VaultScope, id: string): Promise<CredentialGrant[]> {
+    await this.mine(scope, id);
+    return (await this.store.grants(scope.tenantId, id)).sort((a, b) => b.grantedAt.localeCompare(a.grantedAt));
+  }
+
+  async revokeGrant(scope: VaultScope, id: string, grantId: string): Promise<void> {
+    await this.mine(scope, id);
+    const at = this.now();
+    const revoked = await this.store.revokeGrant(scope.tenantId, id, grantId, at, '主人撤回', { tenantId: scope.tenantId, credentialId: id, action: 'revoke', actor: scope.owner, outcome: 'ok', at });
+    if (!revoked) throw new CredentialProblem(404, '没有这条允许，或者已经撤回了');
+  }
+
+  async uses(scope: VaultScope, id: string, limit = 50): Promise<CredentialUse[]> {
+    await this.mine(scope, id);
+    return this.store.uses(scope.tenantId, id, Math.min(Math.max(1, limit), 200));
+  }
+
+  /**
+   * The owner's answer on an approval card: 「允许」 is lasting, 「只允许这一次」 is this Run. The card names the Bot
+   * and, for a group Run, the group; both must still be eligible when the person answers.
+   */
+  async grant(scope: VaultScope, id: string, run: RunUseContext, kind: 'lasting' | 'run'): Promise<CredentialGrant> {
+    const credential = await this.mine(scope, id);
+    const reason = ineligibility(credential, run);
+    if (reason) throw new CredentialProblem(409, reason);
+    // Under each_run only this Run's permission counts, and auto needs none: a lasting one would wake up unseen later.
+    if (kind === 'lasting' && credential.policy.approval !== 'first_use') throw new CredentialProblem(409, credential.policy.approval === 'each_run' ? '这条凭据每个 Run 都问，只能允许这一次' : '这条凭据不用问，不需要允许');
+    const at = this.now();
+    const grant: CredentialGrant = {
+      id: newGrantId(), tenantId: scope.tenantId, credentialId: id, botId: run.botId, roomId: run.roomId ?? null, scope: kind,
+      ...(kind === 'run' ? { runId: run.runId } : {}), grantedBy: scope.owner, grantedAt: at,
+    };
+    await this.store.addGrant(grant, { tenantId: scope.tenantId, credentialId: id, action: 'grant', actor: scope.owner, runId: run.runId, botId: run.botId, outcome: 'ok', at });
+    return grant;
+  }
+
+  /** Checks 1 and 2 of §5.3 on the current record and grants. A refusal is recorded as `use_denied`. */
+  async check(run: RunUseContext, id: string): Promise<UseDecision> {
+    const credential = credentialIdSchema.safeParse(id).success ? await this.store.get(run.tenantId, id) : undefined;
+    if (!credential) return { ok: false, needsApproval: false, reason: '没有这条凭据' };
+    const decision = decideUse(credential, await this.store.grants(run.tenantId, id), run);
+    // Waiting for the owner is not a refusal; the approval card records its own answer.
+    if (!decision.ok && !decision.needsApproval) {
+      await this.store.recordUse({ tenantId: run.tenantId, credentialId: id, action: 'use_denied', actor: `bot:${run.botId}`, runId: run.runId, botId: run.botId, outcome: 'denied', reason: decision.reason.slice(0, 300), at: this.now() });
+    }
+    return decision;
+  }
+
+  /** Member removal (§7). Freezing at removal time, with the 30-day wait, comes in stage 6a-3. */
+  purgePerson(scope: PersonScope, limit: number): Promise<number> { return this.store.purgePerson(scope, limit); }
+
+  /** `credentials.list` for one Run (§5.2): what it is eligible for, whether or not a permission is still needed. */
+  async listForRun(run: RunUseContext): Promise<RunCredentialView[]> {
+    const personal = await this.store.list(run.tenantId, 'user', run.botOwner);
+    const channel = run.roomId ? await this.store.list(run.tenantId, 'channel', run.roomId) : [];
+    return [...personal, ...channel].filter(credential => !ineligibility(credential, run)).map(credential => ({
+      id: credential.id, label: credential.label, origins: [...credential.origins], hasTotp: credential.hasTotp,
+      // §7: in a group Run, nobody sees the owner's username, not even masked.
+      ...(!run.roomId && credential.ownerKind === 'user' ? { usernameHint: credential.usernameHint } : {}),
+    }));
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Startup
+
+/**
+ * Takes the vault keys out of the process environment right after `loadFileEnvironment`, before anything spawns a
+ * child process that would inherit them. Pass the result to `vaultFromEnv`.
+ */
+export function takeVaultEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const taken: NodeJS.ProcessEnv = { DATABASE_URL: env.DATABASE_URL, AEEIS_VAULT_KEY: env.AEEIS_VAULT_KEY, AEEIS_VAULT_PREVIOUS_KEYS: env.AEEIS_VAULT_PREVIOUS_KEYS };
+  delete env.AEEIS_VAULT_KEY;
+  delete env.AEEIS_VAULT_PREVIOUS_KEYS;
+  return taken;
+}
+
+/** The vault's master key and the previous ones, with an error that names the vault's settings, not the content key's. */
+export function parseVaultKeys(keyText: string, previousText = ''): { master: Buffer; previous: Buffer[] } {
+  try {
+    return { master: parseMasterKey(keyText.trim()), previous: previousText.split(/[\s,]+/).filter(Boolean).map(parseMasterKey) };
+  } catch {
+    throw new Error('AEEIS_VAULT_KEY_FILE (and each of AEEIS_VAULT_PREVIOUS_KEYS) must be 32 bytes written as base64 or 64 hex characters');
+  }
+}
+
+export type VaultSetup = { vault: CredentialVault; disabledReason?: undefined; close(): Promise<void> } | { vault?: undefined; disabledReason: string; close?: undefined };
+
+/**
+ * On only with PostgreSQL and `AEEIS_VAULT_KEY` (from `AEEIS_VAULT_KEY_FILE`). The key is removed from `env` once
+ * read, so child processes (docker, ssh) never inherit it. `AEEIS_VAULT_PREVIOUS_KEYS` opens data keys wrapped by an
+ * older master during a rotation.
+ */
+export async function vaultFromEnv(env: NodeJS.ProcessEnv, deps: CredentialVaultDeps): Promise<VaultSetup> {
+  const keyText = env.AEEIS_VAULT_KEY?.trim();
+  const previousText = env.AEEIS_VAULT_PREVIOUS_KEYS ?? '';
+  delete env.AEEIS_VAULT_KEY;
+  delete env.AEEIS_VAULT_PREVIOUS_KEYS;
+  if (!env.DATABASE_URL) return { disabledReason: '密码库要用 PostgreSQL：文件存储是明文，不能放密码。' };
+  if (!keyText) return { disabledReason: '没配密码库的主密钥（AEEIS_VAULT_KEY_FILE），密码库没开。' };
+  const { master, previous } = parseVaultKeys(keyText, previousText);
+  const keys = PostgresCredentialStore.keyStore(env.DATABASE_URL);
+  const store = new PostgresCredentialStore(env.DATABASE_URL, vaultCipher(master, keys.keys, previous));
+  try { await store.init(); } catch (error) { await store.close(); await keys.close(); throw error; }
+  return { vault: new CredentialVault(store, deps), close: async () => { await store.close(); await keys.close(); } };
+}

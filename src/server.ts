@@ -88,6 +88,7 @@ import { mailerFromEnv } from './mail/smtp-mailer.js';
 import { prepareDatabaseSecurity } from './database-security.js';
 import { JsonDeviceSessionRepository, PostgresDeviceSessionRepository, type DeviceSessionRepository } from './device-sessions.js';
 import { JsonUiEventCountStore, PostgresUiEventCountStore, type UiEventCountStore } from './ui-event-counts.js';
+import { takeVaultEnvironment, vaultFromEnv } from './credential-vault.js';
 import { JsonPersonalMemoryStore, PersonalMemories, PostgresPersonalMemoryStore, type PersonalMemoryStore } from './personal-memories.js';
 import { ChannelMemories } from './channel-memory.js';
 import { JsonMemoryProposalQueue, PostgresMemoryProposalQueue, type MemoryProposalQueue } from './memory-proposals.js';
@@ -103,6 +104,8 @@ import { JsonMemberRemovalStore, MemberRemovals, forgetInBrain, PostgresMemberRe
 
 // Validate credentials before opening stores and acquiring writer locks.
 loadFileEnvironment();
+// The vault's master key leaves process.env before anything can spawn a child that would inherit it.
+const vaultEnvironment = takeVaultEnvironment(process.env);
 validateRuntimeConfig();
 // Before any store opens: once a key is configured nothing is written in plaintext.
 const databaseSecurity = await prepareDatabaseSecurity();
@@ -367,6 +370,11 @@ const memoryUsageStore: MemoryUsageStore = process.env.DATABASE_URL
   : new JsonMemoryUsageStore(`${process.env.AEEIS_DATA_DIR ?? 'data/runs'}/memory-usage.json`);
 await memoryUsageStore.init?.();
 personalMemories.usage = memoryUsageStore;
+// Stage 6a: the credential vault. On only with PostgreSQL and AEEIS_VAULT_KEY_FILE; otherwise settings say why.
+const credentialSetup = await vaultFromEnv(vaultEnvironment, {
+  ownedBotIds: async scope => (await ownedBots.list(scope)).filter(bot => !bot.retiredAt && bot.owner === scope.owner && bot.tenantId === scope.tenantId).map(bot => bot.id),
+});
+if (credentialSetup.vault) console.log(JSON.stringify({ protocol: 'aeeis-credential-vault/1', enabled: true }));
 // People already on the list are active members, and a listed operator is an administrator.
 await withSystemScope(() => tenantMembers.syncListed());
 const domain = new AeeisService(domainStore, projectionTargets, roomMemberships, new MemberDirectory(tenantMembers, principalDirectory), ownedBots);
@@ -725,6 +733,7 @@ try {
       uiEvents, actionPolicies, workGrants, taskDispatches: taskDispatchRepository, collaboration: collaborationRepository, collaborationTriggers: collaborationTriggerStore,
       projection, rsiClaims: rsiProposalClaims, ...(globalBudgetLedger ? { globalBudget: globalBudgetLedger } : {}), personUsage: personUsageStore,
       personalMemories: personalMemoryStore, memoryProposals: memoryProposalQueue, memoryUsage: memoryUsageStore,
+      ...(credentialSetup.vault ? { credentials: credentialSetup.vault } : {}),
       // One row for the whole installation: the person's claims leave through the state's compare-and-swap save.
       brain: { forget: scope => forgetInBrain(brain, brainStore, scope) },
       ...(brainSemanticIndex ? { brainEmbeddings: brainSemanticIndex } : {}),
@@ -755,6 +764,7 @@ try {
     personQuota,
     memories: personalMemories,
     memoryProposals: memoryProposalQueue,
+    credentials: credentialSetup.vault ? { vault: credentialSetup.vault } : { disabledReason: credentialSetup.disabledReason },
     memberRemovals,
     ...(localToolkit ? { releaseMachines: (scope: { owner: string; tenantId: string }) => localToolkit!.releasePrincipal(scope.owner, scope.tenantId) } : {}),
     ...(mailer ? { mailer } : {}),
@@ -1207,7 +1217,7 @@ try {
     // Detach change notifications before draining pumps. A callback already
     // in flight is covered by the pump drains; no callback can start another
     // scan after this point.
-    await unsubscribeRunChanges?.(); await localToolkit?.close(); await app.close(); await app.aeeisBots?.drain(); await Promise.allSettled([...backgroundWork]); await reminderPump.drain(); await rsiProposalPump.drain(); await rsiAutomation?.drain(); await collaborationTriggerPump.drain(); await dispatcher?.close(); await memoryProposalQueue.close?.(); await memoryUsageStore.close?.(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await personalMemoryStore.close?.(); await memberRemovalStore.close?.(); await memberIndex.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close();
+    await unsubscribeRunChanges?.(); await localToolkit?.close(); await app.close(); await app.aeeisBots?.drain(); await Promise.allSettled([...backgroundWork]); await reminderPump.drain(); await rsiProposalPump.drain(); await rsiAutomation?.drain(); await collaborationTriggerPump.drain(); await dispatcher?.close(); await memoryProposalQueue.close?.(); await memoryUsageStore.close?.(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await personalMemoryStore.close?.(); await credentialSetup.close?.(); await memberRemovalStore.close?.(); await memberIndex.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close();
   };
   process.once('SIGINT', () => void close()); process.once('SIGTERM', () => void close());
-} catch (error) { await localToolkit?.close(); await dispatcher?.close(); await memoryProposalQueue.close?.(); await memoryUsageStore.close?.(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await personalMemoryStore.close?.(); await memberIndex.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close(); throw error; }
+} catch (error) { await localToolkit?.close(); await dispatcher?.close(); await memoryProposalQueue.close?.(); await memoryUsageStore.close?.(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await personalMemoryStore.close?.(); await credentialSetup.close?.(); await memberIndex.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close(); throw error; }

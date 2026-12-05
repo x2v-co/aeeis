@@ -70,7 +70,8 @@ export const TENANT_POLICIES: ReadonlyArray<{ table: string; using: string }> = 
   ...['aeeis_conversations', 'aeeis_session_events', 'aeeis_run_events', 'aeeis_threads', 'aeeis_routines', 'aeeis_routine_deliveries', 'aeeis_reminders',
     'aeeis_action_policies', 'aeeis_owned_bots', 'aeeis_device_sessions', 'aeeis_ui_event_counts', 'aeeis_push_subscriptions', 'aeeis_push_seen', 'aeeis_room_memberships', 'aeeis_task_dispatches', 'aeeis_projection_events',
     'aeeis_competitions', 'aeeis_debates', 'aeeis_collaboration_trigger_policies', 'aeeis_collaboration_trigger_decisions', 'aeeis_global_budget_accounts',
-    'aeeis_project_source_checkpoints', 'aeeis_channel_noise_settings', 'aeeis_channel_metadata', 'aeeis_bot_dialogues', 'aeeis_memory_proposals', 'aeeis_bot_dialogue_room_aliases', 'aeeis_bot_dialogue_operations', 'aeeis_room_tasks', 'aeeis_task_board_controls', 'aeeis_conversation_threads', 'aeeis_chat_summaries', 'aeeis_chat_reads', 'aeeis_tenant_members', 'aeeis_tenant_invites', 'aeeis_open_bot_usage', 'aeeis_tenant_settings', 'aeeis_person_usage', 'aeeis_personal_memories', 'aeeis_member_removals', 'aeeis_memory_usage'].map(table => ({ table, using: visible('tenant_id') })),
+    'aeeis_project_source_checkpoints', 'aeeis_channel_noise_settings', 'aeeis_channel_metadata', 'aeeis_bot_dialogues', 'aeeis_memory_proposals', 'aeeis_bot_dialogue_room_aliases', 'aeeis_bot_dialogue_operations', 'aeeis_room_tasks', 'aeeis_task_board_controls', 'aeeis_conversation_threads', 'aeeis_chat_summaries', 'aeeis_chat_reads', 'aeeis_tenant_members', 'aeeis_tenant_invites', 'aeeis_open_bot_usage', 'aeeis_tenant_settings', 'aeeis_person_usage', 'aeeis_personal_memories', 'aeeis_member_removals', 'aeeis_memory_usage',
+    'aeeis_credentials', 'aeeis_credential_sessions', 'aeeis_credential_grants', 'aeeis_credential_uses'].map(table => ({ table, using: visible('tenant_id') })),
   ...['aeeis_rooms', 'aeeis_memories', 'aeeis_context_manifests'].map(table => ({ table, using: visible("COALESCE(tenant_id, 'local')") })),
   ...['aeeis_runs', 'aeeis_goals'].map(table => ({ table, using: visible("COALESCE(state->>'tenantId', 'local')") })),
   // Knowledge without a tenant is shared by the installation.
@@ -88,6 +89,8 @@ export const INSTALLATION_TABLES = ['aeeis_brain_state', 'aeeis_brain_embeddings
   'aeeis_knowledge_embedding_reindex', 'aeeis_projection_intents', 'aeeis_conversation_thread_seed', 'aeeis_chat_summary_seed',
   // Wrapped data keys are useless without the master key; a save that rewrites several tenants' rows needs each tenant's key.
   'aeeis_content_keys',
+  // The credential vault's data keys, wrapped by its own master key (credential vault design §4).
+  'aeeis_vault_keys',
   // Sign-in looks a Google account up before its tenant is known; no address or name is stored there.
   'aeeis_member_index'] as const;
 
