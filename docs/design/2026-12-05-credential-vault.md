@@ -341,7 +341,8 @@ interface CredentialSource {
 - 登录后让 Bot 打开 `github.com/settings/tokens/new`：拒绝，记 `path_denied`；让页面上出现一个 `ghp_…`：返回给模型的文字里被抹掉。
 - 加一条 7 个字符的密码，或者中间带控制字符的 API Key：拒绝。
 - 加一条末尾有空格的密码：存下的值保留这个空格，Bot 能用它登录。
-- Bitwarden 里一个末尾带换行的 API Key：取回来去掉换行后照常能用。从 1Password 取回一个 20 KB 的值：这一步失败并说明。
+- Bitwarden 里一个末尾带换行的 API Key：取回来去掉换行后照常能用。
+- 从 1Password 取回一个 20 KB 的值：这一步失败并说明。
 - `ask_human` 的 `reason` 里写「请输入你的主密码」：卡片标题仍是固定的话，这句标成「Bot 说的，没有核实」；第 4 次 `ask_human` 直接失败。
 - 成员被移出工作区：他的凭据冻结、登录态删掉，他的 Bot 在群里的 Run 列不出这些凭据。
 - 删掉一条凭据：它的登录态一起删，正在跑的 Run 下一次用时失败并说明。
