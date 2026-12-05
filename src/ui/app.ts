@@ -1518,6 +1518,41 @@ function memorySourceLine(memory: PersonalMemoryView): string {
   // When this version was written, which pinning or 「开放时也可用」 do not change; 「很久没用了」 counts from it too.
   return [from, `${new Date(memory.createdAt).toLocaleDateString()} 确认`, memory.status === 'active' ? memoryUseLine(memory) : ''].filter(Boolean).join(' · ');
 }
+/**
+ * Stage 5d-3: where one of my memories can be shared: active groups (not direct chats or side threads) where I am the
+ * owner or an editor. Says plainly that everyone there will see it and that it is a copy.
+ */
+function memorySharePicker(memory: PersonalMemoryView, share: (roomId: string, title: string, content: string) => Promise<void>): HTMLElement {
+  const box = element('div', '', 'memory-share');
+  box.append(element('small', '读取你能写的群…', 'muted'));
+  void api<RoomSummary[] | { items?: RoomSummary[] }>('/rooms?limit=100').then(answer => {
+    const rooms = (Array.isArray(answer) ? answer : answer.items ?? []).filter(room => room.status === 'active' && room.chat !== 'direct' && room.description !== '侧线程' && (room.memberRole === 'owner' || room.memberRole === 'editor'));
+    box.replaceChildren();
+    if (!rooms.length) { box.append(element('small', '你还不是哪个群的群主或编辑，没有可以分享的群。', 'muted')); return; }
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', '分享到哪个群');
+    for (const room of rooms) { const option = document.createElement('option'); option.value = room.id; option.textContent = room.title; select.append(option); }
+    // The words the group reads; 「我」 in my memory means nobody there, so the hint asks for a name instead.
+    const words = document.createElement('textarea');
+    words.value = memory.text; words.maxLength = 500; words.rows = 2;
+    words.setAttribute('aria-label', '群里读到的这句话');
+    const hint = element('small', '', 'muted');
+    const sayHint = () => { hint.textContent = /我/.test(words.value) ? '这句话里有「我」：群里的人和 Bot 不知道指谁，最好换成你的名字。' : ''; };
+    words.addEventListener('input', sayHint); sayHint();
+    const go = element('button', '分享', '') as HTMLButtonElement; go.type = 'button';
+    const cancel = element('button', '取消', 'quiet-button') as HTMLButtonElement; cancel.type = 'button';
+    go.addEventListener('click', () => {
+      const room = rooms.find(item => item.id === select.value);
+      const content = words.value.trim();
+      if (!room || !content) return;
+      go.disabled = true;
+      void share(room.id, room.title, content).finally(() => { if (go.isConnected) go.disabled = false; });
+    });
+    cancel.addEventListener('click', () => box.remove());
+    box.append(element('small', '下面这句话会记进选中群的频道记忆，群里的人都会看到。分享的是一份复制：可以先改说法，你自己的这条不变；以后改或撤回你自己的这条，群里那条也不变。', 'muted'), words, hint, select, go, cancel);
+  }, error => { box.replaceChildren(element('small', errorMessage(error), 'muted')); });
+  return box;
+}
 /** Stage 5c: when it last went into a Run and how often memory.recall found it, or that it has not been used yet. */
 function memoryUseLine(memory: PersonalMemoryView): string {
   const ago = (at: string) => {
@@ -1713,6 +1748,16 @@ function renderMemoryPanel(host: HTMLElement, scopeRef?: string): void {
           void run(() => api(`/memories/${encodeURIComponent(memory.id)}`, { open: !open }, 'PUT'), open ? '好，别人和它聊天时不再带上这条，下一次回话就生效。' : '好，别人和它聊天时也会带上这条。');
         });
         extra.push(share);
+      }
+      // Stage 5d-3 「分享到群…」: a copy into a group where I am owner or editor; mine stays mine.
+      if (isPerson && !memory.expired) {
+        const shareButton = element('button', '分享到群…', 'quiet-button') as HTMLButtonElement; shareButton.type = 'button';
+        shareButton.addEventListener('click', () => {
+          const open = item.querySelector<HTMLElement>('.memory-share');
+          if (open) { open.remove(); return; }
+          item.append(memorySharePicker(memory, (roomId, title, content) => run(() => api(`/memories/${encodeURIComponent(memory.id)}/share`, { roomId, ...(content === memory.text ? {} : { content }) }, 'POST'), `分享到「${title}」了：群里的回话和任务开始带上。`)));
+        });
+        extra.push(shareButton);
       }
       actions.append(edit, pinned, ...extra, retract);
       item.append(actions);

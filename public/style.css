@@ -1873,3 +1873,7 @@ body.gb #chat-queue > details > summary { color: var(--muted); font: 500 11px va
 .memory-candidates { margin: 8px 0; }
 .memory-import { display: inline-block; cursor: pointer; margin-left: 8px; border: 1px solid var(--line-strong); border-radius: 4px; font-weight: 650; }
 .memory-import:hover { border-color: var(--ink); color: var(--ink); }
+
+/* Stage 5d-3: 分享到群… under a memory */
+.memory-share { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; }
+.memory-share small, .memory-share textarea { flex-basis: 100%; }

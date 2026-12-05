@@ -408,6 +408,7 @@ export class AeeisService {
       state: 'active',
       evidenceRefs,
       ...(input.evidenceRunId ? { evidenceRunId: input.evidenceRunId } : {}),
+      ...(input.sharedFrom ? { sharedFrom: input.sharedFrom } : {}),
       recordedBy: actor,
       createdAt: now,
       updatedAt: now,
@@ -932,6 +933,22 @@ export class AeeisService {
       room_ -= 1;
     }
     return made;
+  }
+
+  /**
+   * Stage 5d-3 「分享到群…」: a copy of one of the sharer's own memories as this group's channel memory, written by them.
+   * Only an owner or editor of an active group; internal like every member's write; refused when the group already
+   * remembers the same words. Later changes to the sharer's own memory do not reach the copy.
+   */
+  async shareToChannel(roomId: Id, actor: string, tenantId: string, input: { content: string; kind: MemoryEntry['kind']; sharedFrom: string; sharer: string }, now = new Date().toISOString()): Promise<MemoryEntry> {
+    const room = await this.getRoomForPrincipal(roomId, actor, tenantId);
+    if (room.status !== 'active' || room.chat === 'direct') throw new AeeisConflict('只能分享到还在用的群');
+    const role = await this.roomRole(room, actor, tenantId);
+    if (role !== 'owner' && role !== 'editor') throw new AeeisConflict('只有群主和编辑能写频道记忆');
+    const goal = await this.channelGoalOf(room, now);
+    const key = sameChannelText(input.content);
+    if ((await this.store.getMemories(goal.id)).map(normalizeMemory).some(memory => memory.state === 'active' && sameChannelText(memory.content) === key)) throw new AeeisConflict('这个群已经记着这句话了');
+    return this.addMemory(goal.id, { kind: input.kind, content: input.content, scope: 'project', classification: 'internal', source: `${input.sharer}分享的`, sharedFrom: input.sharedFrom }, now, actor, tenantId);
   }
 
   /** What a group's Bots proposed and nobody has decided yet; any member reads it, owners and editors may decide. */

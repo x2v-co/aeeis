@@ -1387,6 +1387,23 @@ export function buildApp(options: Options) {
       return reply.code(201).send(await memories().importCandidates(conversationScope(request), body.text));
     } catch (error) { return memoryFailure(reply, error); }
   });
+  // Stage 5d-3 「分享到群…」: a copy of one of my memories as a group's channel memory, where I am its owner or editor.
+  app.post<{ Params: { id: string } }>('/api/memories/:id/share', async (request, reply) => {
+    if (!options.domain) throw new NotFound('Goal service is not configured');
+    let shared: { id: string; text: string; kind: 'fact' | 'preference' | 'note' }, roomId: string, content: string;
+    try {
+      // `content`: the words as the group should read them (「我」 means nobody there); my own memory keeps its words.
+      const body = z.object({ roomId: z.string().trim().min(1).max(200), content: z.string().trim().min(1, '分享的话不能是空的').max(500, '分享的话最多 500 字').optional() }).strict().parse(request.body);
+      roomId = body.roomId;
+      shared = await memories().forSharing(conversationScope(request), request.params.id);
+      content = body.content ?? shared.text;
+      const secret = memorySecretKind(content);
+      if (secret) throw new MemoryProblem(400, `这句话看起来含有${secret}，不能记进频道记忆：群里的人都会看到。`);
+    } catch (error) { return memoryFailure(reply, error); }
+    const principal = principalOf(request);
+    const sharer = (await personName(principal.id, principal.tenantId).catch(() => undefined))?.trim() || principal.id;
+    return reply.code(201).send(await options.domain.shareToChannel(roomId, principal.id, principal.tenantId, { content, kind: shared.kind, sharedFrom: shared.id, sharer }));
+  });
   app.post<{ Params: { id: string } }>('/api/memories/:id/retract', async (request, reply) => {
     try { return await memories().retract(conversationScope(request), request.params.id, request.body as never); }
     catch (error) { return memoryFailure(reply, error); }
