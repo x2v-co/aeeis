@@ -2,7 +2,7 @@ import { channelRoom } from '../channel-metadata.js';
 import type { Ownership } from '../security/principal.js';
 import type { ChangeContext } from '../change-audit.js';
 import { afterCollectionCursor, decodeCollectionCursor, encodeCollectionCursor, recentFirst, validateCollectionLimit } from '../adapters/collection-query.js';
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   AeeisSnapshot,
   ContextManifest,
@@ -475,8 +475,9 @@ export class AeeisService {
     validateCollectionLimit(limit);
     const goal = await this.assertReadableGoal(await this.store.getGoal(goalId), goalId, owner, tenantId);
     const memories = (await this.store.getMemories(goalId, limit)).map(normalizeMemory);
+    // Stage 5d-2: a Bot's proposal waits on its own list (listChannelCandidates) and is nobody's memory until confirmed.
     return this.owns(goal, owner, tenantId)
-      ? memories.filter(memory => this.owns(memory, owner, tenantId))
+      ? memories.filter(memory => this.owns(memory, owner, tenantId) && memory.state !== 'candidate')
       : memories.filter(memory => memory.state === 'active' && memory.scope !== 'private' && classificationRank(memory.classification ?? 'internal') <= classificationRank('internal'));
   }
 
@@ -730,7 +731,7 @@ export class AeeisService {
     const goal = await this.assertReadableGoal(await this.store.getGoal(plan.goalId), plan.goalId, owner, tenantId);
     const memories = (await this.store.getMemories(plan.goalId)).map(normalizeMemory);
     const visibleMemories = this.owns(goal, owner, tenantId)
-      ? memories
+      ? memories.filter(memory => memory.state !== 'candidate')
       : memories.filter(memory => memory.state === 'active' && memory.scope !== 'private' && classificationRank(memory.classification ?? 'internal') <= classificationRank('internal'));
     return { goal, plan, receipts: await this.store.getReceipts(planId), memories: visibleMemories };
   }
@@ -870,6 +871,118 @@ export class AeeisService {
   }
 
 
+  // ---------------------------------------------------------------- stage 5d-2: Bots propose channel memory
+
+  /** The Goal a group's channel memory lives on: its active Goal, else its first; created as the group owner's when there is none. */
+  private async channelGoalOf(room: Room, now: string): Promise<Goal> {
+    // One at a time per group, so a Run's proposal and a quiet chat's arriving together do not each create a Goal.
+    const before = this.channelGoalLocks.get(room.id) ?? Promise.resolve();
+    const work = before.catch(() => undefined).then(() => this.findOrCreateChannelGoal(room, now));
+    const settled = work.then(() => undefined, () => undefined);
+    this.channelGoalLocks.set(room.id, settled);
+    void settled.then(() => { if (this.channelGoalLocks.get(room.id) === settled) this.channelGoalLocks.delete(room.id); });
+    return work;
+  }
+  private readonly channelGoalLocks = new Map<string, Promise<void>>();
+  private async findOrCreateChannelGoal(room: Room, now: string): Promise<Goal> {
+    const goals = (await this.store.getGoals()).filter(goal => goal.roomId === room.id && (goal.tenantId ?? 'local') === (room.tenantId ?? 'local'));
+    const found = goals.find(goal => goal.status === 'active') ?? goals[0];
+    return found ?? this.createGoal({ title: room.title, roomId: room.id }, now, room.owner ?? 'owner', room.tenantId ?? 'local');
+  }
+  private liveCandidates(memories: MemoryEntry[], now: string): MemoryEntry[] {
+    return memories.map(normalizeMemory).filter(memory => memory.state === 'candidate' && !(memory.expiresAt && memory.expiresAt <= now));
+  }
+
+  /**
+   * A Bot's proposals for a group's channel memory. `payer` is whoever the proposal is made for (the Run's owner, or the
+   * group owner for a quiet group chat) and must still be in the group. The candidates are the Goal owner's like every
+   * entry, internal, and wait for an owner or editor. Text already remembered, already waiting or turned down before is
+   * not proposed again; a group with CHANNEL_CANDIDATE_LIMIT waiting gets no more.
+   */
+  async proposeChannelMemories(roomId: Id, payer: Ownership, input: { botId: string; botName: string; runId?: string; origins: string[]; items: Array<{ content: string; kind: MemoryEntry['kind'] }>; key: string }, now = new Date().toISOString()): Promise<MemoryEntry[]> {
+    const room = await this.store.getRoom(roomId);
+    if (!room || (room.tenantId ?? 'local') !== payer.tenantId || room.status !== 'active' || room.chat === 'direct') return [];
+    if (!await this.roomRole(room, payer.owner, payer.tenantId)) return [];
+    const goal = await this.channelGoalOf(room, now);
+    const all = (await this.store.getMemories(goal.id)).map(normalizeMemory);
+    const waiting = this.liveCandidates(all, now).length;
+    let room_ = Math.max(0, CHANNEL_CANDIDATE_LIMIT - waiting);
+    // Already said: anything remembered now or before (a corrected version too), waiting, turned down, or a Bot's own
+    // words that a person changed before confirming.
+    const seen = new Set(all.filter(memory => memory.state === 'active' || memory.state === 'superseded' || (memory.state === 'candidate' && !(memory.expiresAt && memory.expiresAt <= now)) || (memory.state === 'retracted' && memory.proposedBy))
+      .flatMap(memory => [memory.content, ...(memory.proposedContent ? [memory.proposedContent] : [])]).map(sameChannelText));
+    const expiresAt = new Date(Date.parse(now) + CHANNEL_CANDIDATE_DAYS * 86_400_000).toISOString();
+    const made: MemoryEntry[] = [];
+    for (const [index, item] of input.items.entries()) {
+      const content = item.content.trim();
+      const key = sameChannelText(content);
+      if (!content || content.length > 500 || !key || seen.has(key) || room_ <= 0) continue;
+      seen.add(key);
+      const id = `memory_${stableUuid(`${input.key}#${index}#${key}`)}`;
+      if (all.some(memory => memory.id === id)) continue;
+      const memory: MemoryEntry = {
+        id, goalId: goal.id, owner: goal.owner ?? 'owner', tenantId: goal.tenantId ?? 'local', kind: item.kind, scope: 'project', classification: 'internal',
+        content, source: `${input.botName}提议`, confidence: 1, version: 1, state: 'candidate', evidenceRefs: input.runId ? [input.runId] : [],
+        proposedBy: { kind: 'bot', botId: input.botId, botName: input.botName, roomId: room.id, ...(input.runId ? { runId: input.runId } : {}) },
+        ...(input.origins.length ? { origins: [...new Set(input.origins)].slice(0, 8) } : {}),
+        expiresAt, createdAt: now, updatedAt: now,
+      };
+      await this.store.saveMemory(memory, { actor: { kind: 'agent', id: input.botId }, reason: { ...(input.runId ? { runId: input.runId } : { taskId: goal.id }), trigger: 'channel-memory.propose' } });
+      made.push(memory);
+      room_ -= 1;
+    }
+    return made;
+  }
+
+  /** What a group's Bots proposed and nobody has decided yet; any member reads it, owners and editors may decide. */
+  async listChannelCandidates(roomId: Id, principalId: string, tenantId: string, now = new Date().toISOString()): Promise<{ goalId?: string; canDecide: boolean; candidates: MemoryEntry[] }> {
+    const room = await this.getRoomForPrincipal(roomId, principalId, tenantId);
+    const role = await this.roomRole(room, principalId, tenantId);
+    const goals = (await this.store.getGoals()).filter(goal => goal.roomId === room.id && (goal.tenantId ?? 'local') === tenantId);
+    const goal = goals.find(item => item.status === 'active') ?? goals[0];
+    const canDecide = room.status === 'active' && (role === 'owner' || role === 'editor');
+    if (!goal) return { canDecide, candidates: [] };
+    const candidates = this.liveCandidates(await this.store.getMemories(goal.id), now).sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
+    return { goalId: goal.id, canDecide, candidates };
+  }
+
+  /** An owner or editor confirms a proposal, perhaps after changing its words: it becomes channel memory written by them. */
+  async confirmChannelCandidate(goalId: Id, memoryId: Id, actor: string, tenantId: string, edit: { content?: string; kind?: MemoryEntry['kind'] } = {}, now = new Date().toISOString()): Promise<MemoryEntry> {
+    const owner = (await this.writableMemoryGoal(goalId, actor, tenantId)).owner ?? 'owner';
+    const stored = (await this.store.getMemories(goalId)).find(memory => memory.id === memoryId);
+    const current = normalizeMemory(stored);
+    if (!this.owns(current, owner, tenantId) || current.state !== 'candidate') throw new AeeisNotFound(`Unknown proposal: ${memoryId}`);
+    if (current.expiresAt && current.expiresAt <= now) throw new AeeisConflict('这条提议放了太久，已经不能确认了');
+    const content = edit.content?.trim() ?? current.content;
+    if (!content) throw new Error('Memory content is required');
+    const { expiresAt: _expires, ...rest } = current;
+    const next: MemoryEntry = { ...rest, state: 'active', content, kind: edit.kind ?? current.kind, recordedBy: actor, updatedAt: now, ...(content !== current.content ? { proposedContent: current.content } : {}) };
+    const runId = current.proposedBy?.runId;
+    try {
+      await this.store.commitMemoryUpdate(stored!, next, { actor: { kind: 'user', id: actor }, reason: { ...(runId ? { runId } : { taskId: goalId }), trigger: 'channel-memory.confirm' } });
+      return next;
+    } catch (error) {
+      if (error instanceof MemoryWriteConflict) throw new AeeisConflict('这条提议刚被处理过；刷新后再看');
+      throw error;
+    }
+  }
+
+  /** 「不要」: kept as turned down, so the same words are not proposed again. */
+  async dismissChannelCandidate(goalId: Id, memoryId: Id, actor: string, tenantId: string, now = new Date().toISOString()): Promise<MemoryEntry> {
+    const owner = (await this.writableMemoryGoal(goalId, actor, tenantId)).owner ?? 'owner';
+    const stored = (await this.store.getMemories(goalId)).find(memory => memory.id === memoryId);
+    const current = normalizeMemory(stored);
+    if (!this.owns(current, owner, tenantId) || current.state !== 'candidate') throw new AeeisNotFound(`Unknown proposal: ${memoryId}`);
+    const next: MemoryEntry = { ...current, state: 'retracted', retractedAt: now, retractedBy: actor, retractionReason: '不要（Bot 的提议）', updatedAt: now };
+    try {
+      await this.store.commitMemoryUpdate(stored!, next, { actor: { kind: 'user', id: actor }, reason: { ...(current.proposedBy?.runId ? { runId: current.proposedBy.runId } : { taskId: goalId }), trigger: 'channel-memory.dismiss' } });
+      return next;
+    } catch (error) {
+      if (error instanceof MemoryWriteConflict) throw new AeeisConflict('这条提议刚被处理过；刷新后再看');
+      throw error;
+    }
+  }
+
   private owns(value: { owner?: string; tenantId?: string }, owner: string, tenantId: string): boolean { return (value.owner ?? "owner") === owner && (value.tenantId ?? "local") === tenantId; }
   /** Who may write a Goal's memory: its owner, or an owner or editor of the active group it belongs to (stage 5d-1). */
   private async writableMemoryGoal(goalId: Id, actor: string, tenantId: string): Promise<Goal> {
@@ -1003,4 +1116,15 @@ function mergeContextItems<T extends { id: string }>(items: T[]): T[] {
 /** What a group member who is not the Goal owner may read of its memory: the same as listMemories gives them. */
 function memberReadableMemory(memory: MemoryEntry): boolean {
   return (memory.state ?? 'active') === 'active' && memory.scope !== 'private' && classificationRank(memory.classification ?? 'internal') <= classificationRank('internal');
+}
+
+/** Stage 5d-2: at most this many proposals wait in one group, and each waits this many days. */
+export const CHANNEL_CANDIDATE_LIMIT = 20;
+export const CHANNEL_CANDIDATE_DAYS = 14;
+/** The same words, whatever the spacing and closing punctuation. */
+export function sameChannelText(text: string): string { return text.normalize('NFKC').toLowerCase().replace(/[\s。．.!！]+/g, ''); }
+/** A UUID-shaped id that is the same for the same proposal, so a retried proposal does not land twice. */
+function stableUuid(seed: string): string {
+  const hex = createHash('sha256').update(seed).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }

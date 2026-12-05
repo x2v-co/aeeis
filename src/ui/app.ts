@@ -31,7 +31,7 @@ interface SessionEventSummary {
 interface ChannelNoiseSettings { mode: 'quiet' | 'lively'; digestMinutes: number; quietHours: { start: string; end: string; timeZone: string } | null; canEdit: boolean }
 interface SessionEventPage { items: SessionEventSummary[]; nextCursor?: string; previousCursor?: string }
 interface GoalSummary { id: string; title: string; status: string; createdAt: string; roomId?: string }
-interface MemoryView { id: string; goalId?: string; kind: string; scope: string; classification?: string; content: string; source: string; confidence: number; version?: number; state?: string; evidenceRefs?: string[]; evidenceRunId?: string; supersedesId?: string; retractionReason?: string; recordedBy?: string; updatedAt: string }
+interface MemoryView { proposedBy?: { kind: 'bot'; botId: string; botName?: string; runId?: string; roomId: string }; origins?: string[]; expiresAt?: string; createdAt?: string; id: string; goalId?: string; kind: string; scope: string; classification?: string; content: string; source: string; confidence: number; version?: number; state?: string; evidenceRefs?: string[]; evidenceRunId?: string; supersedesId?: string; retractionReason?: string; recordedBy?: string; updatedAt: string }
 interface DomainPlanSummary { id: string; version: number; nodes: Array<{ id: string; title: string; instruction?: string; status: string; dependsOn: string[]; evidenceRefs?: string[]; evidenceRunId?: string }> }
 interface TaskDispatchSummary { id: string; planId: string; taskId: string; runId: string; workflowId: string; runner: string; state: string; dispatchAttempts: number; updatedAt: string; lastRunStatus?: string; lastError?: string }
 interface EvolutionSummary { id: string; target: string; proposedVersion: string; risk: string; status: string; proposalSignalId?: string; evaluations: Array<{ kind: string; passed: boolean }>; shadowObservations?: Array<{ id: string; passed: boolean; score: number }>; canaryObservations?: Array<{ id: string; passed: boolean; score: number }>; rolloutAttempts?: Array<{ id: string; phase: string; caseId: string; state: string; error?: string }> }
@@ -5583,6 +5583,7 @@ async function loadGroup(id: string): Promise<void> {
   if (channelReadFlight) await channelReadFlight.catch(() => undefined);
   if (openGroupId !== id) return;
   if (upgradesRoomId !== id) void renderChannelUpgrades(id).catch(error => message(errorMessage(error)));
+  void loadGroupMemoryCards();
   if (channelLoadedRoomId === id) return trackChannelRead(refreshLoadedChannel(id));
   return trackChannelRead(loadGroupFromStart(id));
 }
@@ -7695,11 +7696,71 @@ async function renderChannelMemory(): Promise<void> {
     list.append(row);
   }
 }
+// ---------------------------------------------------------------- stage 5d-2: 「想记进这个频道」
+interface ChannelCandidates { goalId?: string; canDecide: boolean; candidates: MemoryView[] }
+const CHANNEL_KIND: Record<string, string> = { fact: '事实', preference: '偏好', decision: '决定', note: '备注' };
+/** One proposal: owners and editors get 确认, 改了再确认 and 不要; everyone else sees it waiting for them. */
+function channelCandidateCard(memory: MemoryView, found: ChannelCandidates, done: (work: () => Promise<unknown>, said: string) => Promise<void>): HTMLElement {
+  const card = element('div', '', 'member-row memory-row memory-card');
+  card.dataset.memory = memory.id;
+  card.append(element('strong', `想记进这个频道：${memory.content}`, 'memory-text'));
+  const bot = memory.proposedBy?.botName || (memory.proposedBy?.botId === 'aeeis' ? 'AEEIS' : memory.proposedBy ? memoryBotName(memory.proposedBy.botId) : '');
+  const origins = (memory.origins ?? []).map(origin => MEMORY_ORIGIN[origin] ?? origin);
+  card.append(element('small', [bot ? `${bot} 提议` : '', CHANNEL_KIND[memory.kind] ?? memory.kind, memory.proposedBy?.runId ? '来自群里交出去的任务' : '来自群聊',
+    origins.length ? `任务读过${origins.join('、')}` : '', memory.expiresAt ? `${new Date(memory.expiresAt).toLocaleDateString()} 前不处理就不再显示` : ''].filter(Boolean).join(' · ')));
+  const actions = element('div', '', 'member-actions');
+  const goalId = found.goalId ?? memory.goalId ?? '';
+  const path = `/goals/${encodeURIComponent(goalId)}/memories/${encodeURIComponent(memory.id)}`;
+  const action = (label: string, work: () => Promise<void>, quiet = true): void => {
+    const button = element('button', label, quiet ? 'quiet-button' : '') as HTMLButtonElement; button.type = 'button';
+    button.addEventListener('click', () => { button.disabled = true; void work().finally(() => { if (button.isConnected) button.disabled = false; }); });
+    actions.append(button);
+  };
+  if (found.canDecide && goalId) {
+    action('确认', () => done(() => api(`${path}/confirm`, {}, 'POST'), '记进频道了。群里的回话和任务开始带上。'), false);
+    action('改了再确认', async () => {
+      const text = window.prompt('改成（确认后记进频道）', memory.content)?.trim();
+      if (text) await done(() => api(`${path}/confirm`, text === memory.content ? {} : { content: text }, 'POST'), '改好记进频道了。');
+    });
+    action('不要', () => done(() => api(`${path}/dismiss`, {}, 'POST'), '好，不记。同样的话以后不再提。'));
+  } else actions.append(element('small', '等群主或编辑确认', 'muted'));
+  card.append(actions);
+  return card;
+}
+let groupCardsRoom = '', groupCardsLoadedAt = 0, groupCardsSignature = '';
+/** The open group's proposals, above its composer and on its memory panel; refreshed at most every 45 seconds. */
+async function loadGroupMemoryCards(force = false): Promise<void> {
+  const host = $('group-memory-cards'), panel = $('channel-memory-candidates');
+  const roomId = openGroupId;
+  if (!host || !roomId) { if (host) { host.hidden = true; host.replaceChildren(); } return; }
+  if (!force && groupCardsRoom === roomId && Date.now() - groupCardsLoadedAt < 45_000) return;
+  groupCardsRoom = roomId; groupCardsLoadedAt = Date.now();
+  let found: ChannelCandidates;
+  try {
+    const answer = await api<Partial<ChannelCandidates> | undefined>(`/rooms/${encodeURIComponent(roomId)}/memory-candidates`);
+    // An older server, or one without Goal memory, has no list: show no cards rather than fail.
+    found = { ...(answer?.goalId ? { goalId: answer.goalId } : {}), canDecide: answer?.canDecide === true, candidates: Array.isArray(answer?.candidates) ? answer.candidates : [] };
+  } catch { return; }
+  if (openGroupId !== roomId) return;
+  const signature = JSON.stringify([found.canDecide, found.candidates.map(item => [item.id, item.content])]);
+  if (!force && signature === groupCardsSignature && (host.childElementCount || !found.candidates.length)) return;
+  groupCardsSignature = signature;
+  const note = element('small', '', 'muted'); note.setAttribute('role', 'status');
+  const done = async (work: () => Promise<unknown>, said: string): Promise<void> => {
+    try { await work(); await loadGroupMemoryCards(true); if (!$('channel-memory')?.hidden) await renderChannelMemory(); message(said); }
+    catch (error) { note.textContent = errorMessage(error); }
+  };
+  host.replaceChildren(...found.candidates.map(item => channelCandidateCard(item, found, done)), ...(found.candidates.length ? [note] : []));
+  host.hidden = found.candidates.length === 0;
+  if (panel) {
+    panel.replaceChildren(...(found.candidates.length ? [element('p', `Bot 想记进这个频道的（${found.candidates.length}）`, 'muted'), ...found.candidates.map(item => channelCandidateCard(item, found, done))] : []));
+  }
+}
 async function openChannelMemory(): Promise<void> {
   const panel = $('channel-memory');
   if (!panel || !openGroupId) return;
   panel.hidden = false;
-  await renderChannelMemory();
+  await Promise.all([renderChannelMemory(), loadGroupMemoryCards(true)]);
 }
 async function saveChannelMemory(event: Event): Promise<void> {
   event.preventDefault();

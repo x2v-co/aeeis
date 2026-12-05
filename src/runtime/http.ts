@@ -67,7 +67,8 @@ import { InMemoryConversationThreadIndex, type ConversationThreadIndex } from '.
 import type { ChatSummaryService } from '../chat-summaries.js';
 import { FeishuSignatureError, parseEnvelope, type FeishuDebateIngress } from '../feishu-debate-ingress.js';
 import { FeishuChannelIngress, type FeishuLifeRoute } from '../channel-ingress.js';
-import { BotTeam } from '../bot-team.js';
+import { BotTeam, SIDE_THREAD } from '../bot-team.js';
+import { ChannelMemories } from '../channel-memory.js';
 import { RoutineConflict, RoutineNotFound, RoutineRateLimitError, RoutineService, RoutineSignatureError, type RoutineStore } from '../routines.js';
 import type { HermesDebateIngress } from '../hermes-debate-ingress.js';
 import { collaborationTriggerEventSchema, collaborationTriggerReconcileSchema, CollaborationTriggerNotFound, type CollaborationTriggerService } from '../collaboration-triggers.js';
@@ -94,7 +95,7 @@ import { previewServerFactory, type PreviewProxy } from '../preview-proxy.js';
 import type { Mailer } from '../mail/smtp-mailer.js';
 import { sendInviteMail } from '../mail/invite-mail.js';
 import { MemoryProblem, PersonalMemories, memorySecretKind, rememberedText } from '../personal-memories.js';
-import { MEMORY_PROPOSAL_MAX_TOKENS, MEMORY_PROPOSAL_SYSTEM, MemoryProposer, type MemoryProposalQueue } from '../memory-proposals.js';
+import { CHANNEL_PENDING_LIMIT, MEMORY_PROPOSAL_MAX_TOKENS, MEMORY_PROPOSAL_SYSTEM, MemoryProposer, type ChannelProposalPort, type MemoryProposalQueue } from '../memory-proposals.js';
 import { starterBot } from '../starter-bots.js';
 import { InMemoryTenantMemberStore, MemberProblem, TenantMembers, canNameMembers, displayNameSchema, isTenantAdmin } from '../tenant-members.js';
 import { privacyPage, type PrivacyPageOptions } from '../privacy-page.js';
@@ -227,9 +228,28 @@ export function buildApp(options: Options) {
     const memories = options.memories;
     dialogues.memorySummary = (scope, botId) => memories.summary(scope, botId ? { botId } : {});
   }
+  // Stage 5d-2: what the proposer files in and reads of a group. Proposals wait as Goal Memory candidates.
+  const channelProposals: ChannelProposalPort | undefined = options.domain && options.sessionEvents ? (() => {
+    const domain = options.domain!, events = options.sessionEvents!, channelMemories = new ChannelMemories(domain);
+    return {
+      propose: async (roomId, payer, input) => (await domain.proposeChannelMemories(roomId, payer, input)).length,
+      waiting: (roomId, scope) => domain.listChannelCandidates(roomId, scope.owner, scope.tenantId).then(found => found.candidates.length, () => CHANNEL_PENDING_LIMIT),
+      existing: (roomId, scope) => channelMemories.summary(scope, roomId).then(summary => summary ? [summary.rules, summary.memory].filter(Boolean).join('\n') : '', () => ''),
+      lines: async (roomId, scope, afterId) => {
+        const room = await domain.getRoomForPrincipal(roomId, scope.owner, scope.tenantId).catch(() => undefined);
+        if (!room || room.status !== 'active' || room.chat === 'direct' || room.description === SIDE_THREAD) return undefined;
+        // By sequence, so a marker that scrolled out of the last 100 lines still keeps the lines before it out.
+        const marker = afterId ? await events.get(afterId, scope.owner, scope.tenantId).catch(() => undefined) : undefined;
+        const page = await events.pageBefore(roomId, scope.owner, scope.tenantId, 100);
+        return page.items.filter(event => event.type === 'message' && event.operation === 'publish' && (!marker || marker.roomId !== roomId || event.sequence > marker.sequence))
+          .map(event => ({ id: event.id, person: event.actorType === 'principal', text: event.content }));
+      },
+    } satisfies ChannelProposalPort;
+  })() : undefined;
   // Stage 5b: Bots propose memories after a Run in a chat and after a private chat goes quiet, paid by whoever started it.
   const proposer = options.memories && options.memoryProposals && options.engine && options.conversationStore ? new MemoryProposer({
     queue: options.memoryProposals, memories: options.memories, conversations: options.conversationStore, runs: options.repository, active: memberActive,
+    ...(channelProposals ? { channel: channelProposals } : {}),
     complete: (input, key, scope) => options.engine!.completeForBot({ system: MEMORY_PROPOSAL_SYSTEM, input, idempotencyKey: key, maxTokens: MEMORY_PROPOSAL_MAX_TOKENS }, scope),
     botProfile: async (botId, owner) => {
       const bot = await options.ownedBots?.get(botId).catch(() => undefined);
@@ -1771,6 +1791,16 @@ export function buildApp(options: Options) {
     const event = await options.sessionEvents.create(request.params.id, { ...(body.goalId === undefined ? {} : { goalId: body.goalId }), type: body.type, content: body.content, contextManifestId: body.contextManifestId, ...(body.evidenceRefs === undefined ? {} : { evidenceRefs: body.evidenceRefs }), idempotencyKey: body.idempotencyKey, ...(body.actor === undefined ? {} : { actor: body.actor }) }, principal.id, principal.tenantId);
     // A person's message gets its reply after this request returns.
     if (botTeam && event.type === 'message' && (event.actorType === 'principal' || event.actorType === 'agent')) botTeam.enqueue(() => botTeam.respond(event));
+    // Stage 5d-2: a person's line in a group makes it due for a proposal once it goes quiet, paid by the group owner.
+    // Direct chats and side threads have no channel memory; queueing happens after this request returns.
+    if (proposer && options.domain && event.type === 'message' && event.actorType === 'principal') {
+      const domain = options.domain;
+      void (async () => {
+        const room = await domain.getRoomForPrincipal(event.roomId, principal.id, principal.tenantId);
+        if (room.status !== 'active' || room.chat === 'direct' || room.description === SIDE_THREAD) return;
+        await proposer.roomTouched({ owner: event.owner, tenantId: event.tenantId }, event.roomId, event.id);
+      })().catch(error => console.error('AEEIS group memory proposal was not queued', error instanceof Error ? error.message : error));
+    }
     return event;
   });
   app.post<{ Params: { id: string; eventId: string } }>('/api/rooms/:id/session-events/:eventId/revise', async request => {
@@ -1914,6 +1944,24 @@ export function buildApp(options: Options) {
       ...(body.confidence === undefined ? {} : { confidence: body.confidence }),
       evidenceRefs, evidenceRunId: run.id,
     }, undefined, principal.id, principal.tenantId);
+  });
+  // Stage 5d-2: what a group's Bots proposed for its channel memory; any member sees them, owners and editors decide.
+  app.get<{ Params: { id: string } }>('/api/rooms/:id/memory-candidates', async request => {
+    if (!options.domain) throw new Error('Goal service is not configured');
+    const principal = principalOf(request);
+    return options.domain.listChannelCandidates(request.params.id, principal.id, principal.tenantId);
+  });
+  app.post<{ Params: { id: string; memoryId: string } }>('/api/goals/:id/memories/:memoryId/confirm', async request => {
+    if (!options.domain) throw new Error('Goal service is not configured');
+    const body = z.object({ content: z.string().trim().min(1).max(500).optional(), kind: z.enum(['fact', 'decision', 'preference', 'note']).optional() }).strict().parse(request.body ?? {});
+    const principal = principalOf(request);
+    return options.domain.confirmChannelCandidate(request.params.id, request.params.memoryId, principal.id, principal.tenantId, { ...(body.content === undefined ? {} : { content: body.content }), ...(body.kind === undefined ? {} : { kind: body.kind }) });
+  });
+  app.post<{ Params: { id: string; memoryId: string } }>('/api/goals/:id/memories/:memoryId/dismiss', async request => {
+    if (!options.domain) throw new Error('Goal service is not configured');
+    z.object({}).strict().parse(request.body ?? {});
+    const principal = principalOf(request);
+    return options.domain.dismissChannelCandidate(request.params.id, request.params.memoryId, principal.id, principal.tenantId);
   });
   app.post<{ Params: { id: string; memoryId: string } }>('/api/goals/:id/memories/:memoryId/correct', async request => {
     if (!options.domain) throw new Error('Goal service is not configured');
