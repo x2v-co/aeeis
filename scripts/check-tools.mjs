@@ -6,6 +6,7 @@
 // be combined, is caught before any running container is replaced. The sandbox host (which may be paused) is only reported.
 // It starts no server, worker, store or Run.
 import { loadFileEnvironment } from '../dist/config-secrets.js';
+import { takeVaultEnvironment } from '../dist/credential-vault.js';
 import { validateRuntimeConfig } from '../dist/config-validation.js';
 import { LocalToolGateway } from '../dist/local-tools.js';
 import { remoteToolGateway } from '../dist/toolkit-config.js';
@@ -13,6 +14,8 @@ import { resolveToolDefaults, toolkitUnreachable } from '../dist/tool-defaults.j
 import { checkCombinedTools } from '../dist/tool-check.js';
 
 loadFileEnvironment();
+// As in the server: the vault's master key leaves the environment before any tool check can spawn a child.
+takeVaultEnvironment(process.env);
 validateRuntimeConfig();
 console.log('startup checks: ok');
 const remote = remoteToolGateway(process.env);

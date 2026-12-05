@@ -92,6 +92,29 @@ describe('the vault (§3, §4, §10)', () => {
     expect((await store.get('team-a', created.id))?.label).toBe('改个名字');
   });
 
+  it('takes away the permission of a Bot that leaves the list, so putting it back asks again (§7)', async () => {
+    const { vault } = setup();
+    const created = await vault.create(alice, login());
+    await vault.grant(alice, created.id, privateRun(), 'lasting');
+    const forB = await vault.grant(alice, created.id, privateRun({ botId: 'bot-b' }), 'lasting');
+    await vault.update(alice, created.id, { policy: { bots: ['bot-b'] } });
+    await vault.update(alice, created.id, { policy: { bots: [] } });
+    expect(await vault.check(privateRun(), created.id)).toMatchObject({ ok: false, needsApproval: true });
+    expect(await vault.check(privateRun({ botId: 'bot-b' }), created.id)).toEqual({ ok: true, via: 'lasting' });
+    expect((await vault.grants(alice, created.id)).find(grant => grant.id === forB.id)?.revokedAt).toBeUndefined();
+  });
+
+  it('gives a lasting permission only under first_use, and names no group before 6b', async () => {
+    const { vault } = setup();
+    const created = await vault.create(alice, login({ policy: { approval: 'each_run' } }));
+    await expect(vault.grant(alice, created.id, privateRun(), 'lasting')).rejects.toMatchObject({ status: 409 });
+    expect((await vault.grant(alice, created.id, privateRun(), 'run')).scope).toBe('run');
+    await vault.update(alice, created.id, { policy: { approval: 'auto' } });
+    await expect(vault.grant(alice, created.id, privateRun(), 'lasting')).rejects.toMatchObject({ status: 409 });
+    await expect(vault.create(alice, login({ policy: { rooms: ['room-1'] } }))).rejects.toThrow('群里用');
+    await expect(vault.update(alice, created.id, { policy: { rooms: ['room-1'] } })).rejects.toThrow('群里用');
+  });
+
   it('changes the value under a new version and keeps what was not changed', async () => {
     const { store, vault } = setup();
     const created = await vault.create(alice, login({ totp: 'JBSWY3DPEHPK3PXP' }));
@@ -190,10 +213,14 @@ describe('who may use it (§5.3 checks 1 and 2, §7)', () => {
 
   it('records refusals and lists for a Run without usernames in groups', async () => {
     const { store, vault } = setup();
-    const created = await vault.create(alice, login({ policy: { rooms: ['room-1'] } }));
+    const created = await vault.create(alice, login());
+    // Group use opens in 6b; set the group straight in the store to see how a group Run lists it.
+    await store.update('team-a', created.id, credential => ({ credential: { ...credential, policy: { ...credential.policy, rooms: ['room-1'] } } }),
+      credential => ({ tenantId: 'team-a', credentialId: credential.id, action: 'update', actor: 'alice', outcome: 'ok', at: credential.updatedAt }));
     expect(await vault.check(privateRun(), created.id)).toMatchObject({ ok: false, needsApproval: true });
     expect(await vault.check(privateRun({ requester: 'bob' }), created.id)).toMatchObject({ ok: false, needsApproval: false });
-    expect((await store.uses('team-a', created.id, 10)).map(use => use.action)).toEqual(['use_denied', 'use_denied', 'create']);
+    // Waiting for the owner is not a refusal: only the borrowed chat is recorded.
+    expect((await store.uses('team-a', created.id, 10)).map(use => use.action)).toEqual(['use_denied', 'update', 'create']);
     await vault.grant(alice, created.id, privateRun(), 'lasting');
     expect(await vault.check(privateRun({ runId: 'run-9' }), created.id)).toEqual({ ok: true, via: 'lasting' });
     expect(await vault.listForRun(privateRun())).toEqual([{ id: created.id, label: 'GitHub 工作号', origins: ['https://github.com'], hasTotp: false, usernameHint: 'al***@ex***.com' }]);
@@ -260,6 +287,7 @@ describe('turning the vault on (§4)', () => {
     const deps = { ownedBotIds: async () => [] };
     expect(await vaultFromEnv(taken, deps)).toMatchObject({ disabledReason: expect.stringContaining('PostgreSQL') });
     expect(await vaultFromEnv({ DATABASE_URL: 'postgres://localhost/x' }, deps)).toMatchObject({ disabledReason: expect.stringContaining('AEEIS_VAULT_KEY_FILE') });
+    await expect(vaultFromEnv({ DATABASE_URL: 'postgres://localhost/x', AEEIS_VAULT_KEY: 'too-short' }, deps)).rejects.toThrow('AEEIS_VAULT_KEY_FILE');
   });
 });
 

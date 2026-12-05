@@ -44,6 +44,6 @@ describe('PostgreSQL credential vault (credential vault design §3, §4)', () =>
     expect(await vault.check(run, created.id)).toMatchObject({ ok: false, needsApproval: true });
     await vault.remove(alice, created.id);
     expect((await raw.query('SELECT count(*)::int AS n FROM aeeis_credential_grants')).rows[0].n).toBe(0);
-    expect((await store.uses('team-a', created.id, 10)).map(use => use.action)).toEqual(['delete', 'use_denied', 'update', 'grant', 'create']);
+    expect((await store.uses('team-a', created.id, 10)).map(use => use.action)).toEqual(['delete', 'update', 'grant', 'create']);
   });
 });
