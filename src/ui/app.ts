@@ -1525,8 +1525,9 @@ function memorySourceLine(memory: PersonalMemoryView): string {
 function memorySharePicker(memory: PersonalMemoryView, share: (roomId: string, title: string, content: string) => Promise<void>): HTMLElement {
   const box = element('div', '', 'memory-share');
   box.append(element('small', '读取你能写的群…', 'muted'));
-  void api<RoomSummary[] | { items?: RoomSummary[] }>('/rooms?limit=100').then(answer => {
-    const rooms = (Array.isArray(answer) ? answer : answer.items ?? []).filter(room => room.status === 'active' && room.chat !== 'direct' && room.description !== '侧线程' && (room.memberRole === 'owner' || room.memberRole === 'editor'));
+  // The server lists every group I may write to (active, not a direct chat or side thread, owner or editor).
+  void api<{ groups?: Array<{ id: string; title: string }> }>('/memories/share-targets').then(answer => {
+    const rooms = answer.groups ?? [];
     box.replaceChildren();
     if (!rooms.length) { box.append(element('small', '你还不是哪个群的群主或编辑，没有可以分享的群。', 'muted')); return; }
     const select = document.createElement('select');

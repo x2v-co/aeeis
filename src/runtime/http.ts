@@ -1388,6 +1388,11 @@ export function buildApp(options: Options) {
     } catch (error) { return memoryFailure(reply, error); }
   });
   // Stage 5d-3 「分享到群…」: a copy of one of my memories as a group's channel memory, where I am its owner or editor.
+  // Stage 5d-3: every group I may share into, however many rooms I am in (the picker used to see only the newest 100).
+  app.get('/api/memories/share-targets', async request => {
+    const principal = principalOf(request);
+    return { groups: options.domain ? await options.domain.listChannelShareTargets(principal.id, principal.tenantId) : [] };
+  });
   app.post<{ Params: { id: string } }>('/api/memories/:id/share', async (request, reply) => {
     if (!options.domain) throw new NotFound('Goal service is not configured');
     let shared: { id: string; text: string; kind: 'fact' | 'preference' | 'note' }, roomId: string, content: string;

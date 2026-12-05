@@ -115,4 +115,44 @@ describe('分享到群… (§6)', () => {
     expect((await w.app.inject({ method: 'POST', url: `/api/memories/${bobs.id}/share`, headers: w.as('alice'), payload: { roomId, extra: 1 } })).statusCode).toBe(400);
     expect((await new ChannelMemories(w.domain).summary(alice, roomId))?.memory ?? '').toBe('');
   });
+
+  it('refuses a side thread, and lists every group I may share into however many rooms I am in', async () => {
+    const w = await world();
+    const side = (await w.app.inject({ method: 'POST', url: '/api/rooms', headers: w.as('alice'), payload: { title: '阿研 ↔ 阿写', description: '侧线程' } })).json().id as string;
+    const mine = await w.remember('alice', 'alice 周五不在');
+    expect((await w.share('alice', side, side)).statusCode).toBe(404);
+    expect((await w.share('alice', mine.id, side)).statusCode).toBe(409);
+    const oldest = await w.room('alice', '最早的群');
+    const viewerOnly = await w.room('bob', 'bob 的群');
+    await w.member(viewerOnly, 'bob', 'alice', 'viewer');
+    for (let index = 0; index < 105; index += 1) await w.room('alice', `私聊 ${index}`, 'direct');
+    const targets = (await w.app.inject({ method: 'GET', url: '/api/memories/share-targets', headers: w.as('alice') })).json() as { groups: Array<{ id: string; title: string }> };
+    expect(targets.groups.map(group => group.id)).toEqual([oldest]);
+  });
+
+  it('lets only one of two shares of the same words land at once', async () => {
+    const w = await world();
+    const roomId = await w.room('alice', '发布协作');
+    const mine = await w.remember('alice', '青松项目的发布由 alice 负责');
+    const answers = await Promise.all([w.share('alice', mine.id, roomId), w.share('alice', mine.id, roomId)]);
+    expect(answers.map(answer => answer.statusCode).sort()).toEqual([201, 409]);
+  });
+
+  it('puts away a Bot proposal of the same words, whether it is shared first or confirmed after', async () => {
+    const w = await world();
+    const roomId = await w.room('alice', '发布协作');
+    const propose = (content: string, key: string) => w.domain.proposeChannelMemories(roomId, alice, { botId: 'bot-a', botName: '阿研', origins: [], items: [{ content, kind: 'fact' }], key });
+    const [waiting] = await propose('青松项目的发布由 alice 负责', 'first');
+    const mine = await w.remember('alice', '青松项目的发布由 alice 负责。');
+    expect((await w.share('alice', mine.id, roomId)).statusCode).toBe(201);
+    expect((await w.domain.listChannelCandidates(roomId, 'alice', 'team-a')).candidates).toEqual([]);
+    expect((await w.domain.listMemories(waiting!.goalId, 'alice', 'team-a')).find(item => item.id === waiting!.id)?.state).toBe('retracted');
+    // A proposal confirmed after someone already wrote its words is put away instead of remembered twice.
+    const [later] = await propose('发布前先跑一遍回归', 'second');
+    await w.domain.addMemory(later!.goalId, { kind: 'note', content: '发布前先跑一遍回归', scope: 'project', classification: 'internal', source: 'alice' }, undefined, 'alice', 'team-a');
+    await expect(w.domain.confirmChannelCandidate(later!.goalId, later!.id, 'alice', 'team-a')).rejects.toThrow('已经记着');
+    const active = (await w.domain.listMemories(later!.goalId, 'alice', 'team-a')).filter(item => (item.state ?? 'active') === 'active' && item.content.includes('回归'));
+    expect(active).toHaveLength(1);
+    expect((await w.domain.listChannelCandidates(roomId, 'alice', 'team-a')).candidates).toEqual([]);
+  });
 });
