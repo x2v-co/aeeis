@@ -59,7 +59,8 @@ export interface Goal {
 
 export type MemoryKind = "fact" | "decision" | "preference" | "note";
 export type MemoryScope = "private" | "project" | "session";
-export type MemoryState = "active" | "superseded" | "retracted";
+/** `candidate` (stage 5d-2): a Bot proposed it for a group; nothing reads it until an owner or editor confirms it. */
+export type MemoryState = "active" | "superseded" | "retracted" | "candidate";
 export type MemoryClassification = "public" | "internal" | "confidential" | "private";
 
 export interface MemoryEntry {
@@ -87,6 +88,14 @@ export interface MemoryEntry {
   recordedBy?: string;
   /** Stage 5d-1: who retracted it. */
   retractedBy?: string;
+  /** Stage 5d-2: the Bot that proposed it, and the Run or the group chat it came from. */
+  proposedBy?: { kind: 'bot'; botId: string; botName?: string; runId?: string; roomId: string };
+  /** Stage 5d-2: the Bot's own words, kept when a person changed them before confirming, so they are not proposed again. */
+  proposedContent?: string;
+  /** Stage 5d-2: where a proposal's words came from besides the group's own chat (web pages, files, tools ...). */
+  origins?: string[];
+  /** Stage 5d-2: a candidate left this long is no longer shown and cannot be confirmed. */
+  expiresAt?: string;
   retractedAt?: string;
   retractionReason?: string;
   createdAt: string;
