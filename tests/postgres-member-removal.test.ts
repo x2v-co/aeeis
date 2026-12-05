@@ -22,6 +22,7 @@ import { MemberRemovals, PostgresMemberRemovalStore, forgetInBrain, type Removal
 import { PostgresOpenBotUsageStore } from '../src/open-bots.js';
 import { PostgresOwnedBotStore } from '../src/owned-bots.js';
 import { PostgresPersonUsageStore } from '../src/person-quota.js';
+import { PostgresCredentialStore, vaultCipher } from '../src/credential-vault.js';
 import { PostgresMemoryProposalQueue } from '../src/memory-proposals.js';
 import { PostgresMemoryUsageStore } from '../src/memory-usage.js';
 import { PostgresPersonalMemoryStore } from '../src/personal-memories.js';
@@ -56,7 +57,7 @@ const carol: Principal = { id: 'carol', tenantId: T, roles: ['owner', 'admin'] }
 /** Tables seeded by their own stores below, or tenant-wide (not anyone's). */
 const SPECIAL = new Set(['aeeis_tenant_members', 'aeeis_tenant_invites', 'aeeis_tenant_settings', 'aeeis_member_removals', 'aeeis_project_source_checkpoints', 'aeeis_knowledge_records']);
 /** Parents first, so children can point at them. */
-const ORDER = ['aeeis_runs', 'aeeis_threads', 'aeeis_goals', 'aeeis_plans'];
+const ORDER = ['aeeis_runs', 'aeeis_threads', 'aeeis_goals', 'aeeis_plans', 'aeeis_credentials'];
 
 async function stores(url: string) {
   const all = {
@@ -68,7 +69,7 @@ async function stores(url: string) {
     actionPolicies: new PostgresActionPolicyStore(url), workGrants: new PostgresWorkGrantStore(url), taskDispatches: new PostgresTaskDispatchRepository(url),
     collaboration: new PostgresCollaborationRepository(url), collaborationTriggers: new PostgresCollaborationTriggerStore(url), projection: new PostgresProjectionOutbox(url),
     rsiClaims: new PostgresRsiProposalClaimStore(url), globalBudget: new PostgresGlobalBudgetLedger(url), personUsage: new PostgresPersonUsageStore(url), personalMemories: new PostgresPersonalMemoryStore(url), memoryProposals: new PostgresMemoryProposalQueue(url),
-    memoryUsage: new PostgresMemoryUsageStore(url),
+    memoryUsage: new PostgresMemoryUsageStore(url), credentials: new PostgresCredentialStore(url, vaultCipher(randomBytes(32))),
   };
   const extra = { members: new PostgresTenantMemberStore(url), index: new PostgresMemberIndex(url), jobs: new PostgresMemberRemovalStore(url), brainStore: new PostgresBrainStore(url), checkpoints: new PostgresProjectSourceCheckpointStore(url) };
   for (const store of [...Object.values(all), ...Object.values(extra)]) await (store as { init(): Promise<void> }).init();
@@ -89,14 +90,20 @@ async function seedRaw(pool: pg.Pool, who: Who, parents: Record<string, string>)
     if (table === 'aeeis_threads') parents.thread = id;
     if (table === 'aeeis_goals') parents.goal = id;
     if (table === 'aeeis_plans') parents.plan = id;
+    if (table === 'aeeis_credentials') parents.credential = id;
     const names: string[] = [], values: unknown[] = [];
     for (const column of columns) {
-      if (column.is_generated === 'ALWAYS' || column.is_identity === 'YES') continue;
+      if (column.is_generated === 'ALWAYS' || column.is_identity === 'YES' || column.column_default?.startsWith('nextval(')) continue;
       const name = column.column_name;
       let value: unknown;
       if (name === 'tenant_id') value = who.tenantId;
       else if (['owner', 'principal_id', 'bot_owner'].includes(name)) value = who.owner;
       else if (name === 'requester') value = 'someone';
+      // A personal credential is the person's by owner_id; its sessions, grants and uses point at it.
+      else if (name === 'owner_id' && table === 'aeeis_credentials') value = who.owner;
+      else if (name === 'owner_kind' && table === 'aeeis_credentials') value = 'user';
+      else if (name === 'version' && table === 'aeeis_credentials') value = 1;
+      else if (name === 'credential_id') value = parents.credential;
       else if (name === 'run_id' || name === 'parent_run_id') value = table === 'aeeis_runs' || name === 'parent_run_id' ? null : parents.run;
       else if (name === 'thread_id') value = table === 'aeeis_runs' ? null : parents.thread;
       else if (name === 'goal_id' && table === 'aeeis_plans') value = parents.goal;
