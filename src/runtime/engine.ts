@@ -1,4 +1,5 @@
 import { baseEvidenceRef, canonicalEvidenceRef, evidenceIdShape } from './evidence-refs.js';
+import { deploymentTimeZone } from '../clock.js';
 import { partialUnknownSection, populateRunLimitations, stripRuntimeUnknown } from './run-limitations.js';
 import { normalizeArtifactLists } from './artifact-lists.js';
 import { preserveRunOutput } from './run-output.js';
@@ -872,16 +873,17 @@ function normalizeArtifactRefs<T>(value: T, resolve: (refs: string[]) => string[
  */
 export function withBotClock(input: unknown, at = now()): unknown {
   if (!input || typeof input !== 'object' || Array.isArray(input) || 'clock' in input) return input;
-  const hour = new Date(Math.floor(Date.parse(at) / 3_600_000) * 3_600_000).toISOString();
-  const { currentDate, localTime, timeZone } = runClock({ createdAt: hour });
+  // Rounded in local time, so a zone half an hour off UTC still reads on the hour and changes date at its own midnight.
+  const exact = runClock({ createdAt: at });
+  const { currentDate, timeZone } = exact;
+  const localTime = exact.localTime.replace(/T(\d{2}):\d{2}/, 'T$1:00');
   return { ...input, clock: { currentDate, localTime, timeZone, note: 'Use currentDate as "today"; localTime is rounded down to the hour. Dates in the conversation describe what people said, not the current date.' } };
 }
 
 /** Real wall-clock context for date reasoning: the Run start time, rendered in the deployment time zone. */
 export function runClock(run: Pick<AgentRun, 'createdAt'>, timeZone = process.env.AEEIS_TIMEZONE || 'Asia/Shanghai') {
   const at = new Date(run.createdAt);
-  let zone = timeZone;
-  try { new Intl.DateTimeFormat('en-CA', { timeZone: zone }); } catch { zone = 'UTC'; }
+  const zone = deploymentTimeZone(timeZone);
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'longOffset' }).formatToParts(at).map(part => [part.type, part.value]));
   const offset = String(parts.timeZoneName ?? 'GMT').replace(/^GMT$/, 'GMT+00:00').replace('GMT', '');
   return { runStartedAt: at.toISOString(), currentDate: `${parts.year}-${parts.month}-${parts.day}`, localTime: `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}${offset}`, timeZone: zone,
