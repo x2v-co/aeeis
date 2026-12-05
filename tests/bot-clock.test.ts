@@ -16,6 +16,8 @@ describe('a Bot knows what day it is', () => {
     await engine.completeForBot({ system: 's', input: { message: { text: '周五发布' } }, idempotencyKey: 'k1' }, { owner: 'alice', tenantId: 'team-a' });
     const input = seen[0]!.input as { clock: { currentDate: string; timeZone: string; note: string }; message: unknown };
     expect(input.message).toEqual({ text: '周五发布' });
+    // Last, so what comes before it stays the same from call to call.
+    expect(Object.keys(input)).toEqual(['message', 'clock']);
     expect(input.clock.timeZone).toBe('Asia/Shanghai');
     expect(input.clock.currentDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     expect(input.clock.note).toContain('today');
@@ -28,6 +30,10 @@ describe('a Bot knows what day it is', () => {
     const own = { clock: { currentDate: '2026-01-01' }, a: 1 };
     expect(withBotClock(own, '2026-12-17T17:30:00.000Z')).toBe(own);
     expect(withBotClock('text')).toBe('text');
+    // The same within the hour (a retry under the same key sends the same body); the next hour moves it.
+    expect(withBotClock({ a: 1 }, '2026-12-05T09:17:41.000Z')).toEqual(withBotClock({ a: 1 }, '2026-12-05T09:59:59.999Z'));
+    expect((withBotClock({ a: 1 }, '2026-12-05T09:17:41.000Z') as { clock: { localTime: string } }).clock.localTime).toBe('2026-12-05T17:00+08:00');
+    expect(withBotClock({ a: 1 }, '2026-12-05T10:00:00.000Z')).not.toEqual(withBotClock({ a: 1 }, '2026-12-05T09:59:59.999Z'));
     expect(withBotClock([1, 2])).toEqual([1, 2]);
   });
 });

@@ -865,12 +865,16 @@ function normalizeArtifactRefs<T>(value: T, resolve: (refs: string[]) => string[
 }
 
 /**
- * A Bot's own calls (group and private-chat replies, handoff turns, memory proposals) get the same clock a Run does,
- * so "today", "this Friday" or a year are not guessed from the model's training. A caller's own clock wins.
+ * A Bot's own calls (group and private-chat replies, handoff turns, memory proposals) get the date and the hour, in
+ * the deployment time zone, so "today", "this Friday" or a year are not guessed from the model's training. The clock
+ * goes last and moves only once an hour: the rest of the input stays a stable prefix for the provider's prompt cache,
+ * and a call retried under the same idempotency key within the hour sends the same body. A caller's own clock wins.
  */
 export function withBotClock(input: unknown, at = now()): unknown {
   if (!input || typeof input !== 'object' || Array.isArray(input) || 'clock' in input) return input;
-  return { clock: runClock({ createdAt: at }), ...input };
+  const hour = new Date(Math.floor(Date.parse(at) / 3_600_000) * 3_600_000).toISOString();
+  const { currentDate, localTime, timeZone } = runClock({ createdAt: hour });
+  return { ...input, clock: { currentDate, localTime, timeZone, note: 'Use currentDate as "today"; localTime is rounded down to the hour. Dates in the conversation describe what people said, not the current date.' } };
 }
 
 /** Real wall-clock context for date reasoning: the Run start time, rendered in the deployment time zone. */
