@@ -70,7 +70,7 @@ export const personalMemorySchema = z.object({
   audience: z.enum(['owner', 'open']),
   /** My memory only: when set, only these Bots of mine read it (§11.5). Missing means all of them. */
   bots: z.array(identity).min(1).max(50).optional(),
-  /** The last day it is used (inclusive, UTC). */
+  /** The last day it is used (inclusive, in the deployment time zone; see src/clock.ts). */
   validUntil: dateOnly.optional(),
   sourceRefs: z.array(z.string().min(1).max(200)).max(20),
   lastUsedAt: isoDate.optional(),
@@ -902,6 +902,20 @@ export class PersonalMemories {
     if (!this.usage || !memoryIds.length) return;
     await this.usage.selected(scope, memoryIds, new Date(this.now()).toISOString())
       .catch(error => console.error('AEEIS memory use was not recorded', error instanceof Error ? error.message : error));
+  }
+
+  /**
+   * Stage 5d-3 「分享到群…」: one of my own live memories, as it would be copied into a group. A Bot's memory is not
+   * shared (Bots do not read each other's memory): to use it, the Bot says it in the group or someone writes it there.
+   */
+  async forSharing(scope: Ownership, id: string): Promise<{ id: string; text: string; kind: 'fact' | 'preference' | 'note' }> {
+    const current = await this.store.get(scope.tenantId, scope.owner, id);
+    if (!current) throw new MemoryProblem(404, '没有这条记忆');
+    await this.authorize(scope, current.scopeRef);
+    if (current.scopeRef !== `person:${scope.owner}`) throw new MemoryProblem(409, '只能分享我的记忆。Bot 的记忆要用，就让 Bot 在群里说出来，或者手写一条频道记忆');
+    if (current.status !== 'active') throw new MemoryProblem(409, '这条记忆已经被改过或撤回了，请刷新');
+    if (current.validUntil && current.validUntil < today(this.now())) throw new MemoryProblem(409, '这条记忆已经过期了');
+    return { id: current.id, text: current.text, kind: current.kind === 'practice' ? 'note' : current.kind };
   }
 
   /** Stage 5c-2 「留着」 (§12.4): not marked 「很久没用了」 again for 90 days. */

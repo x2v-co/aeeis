@@ -408,6 +408,7 @@ export class AeeisService {
       state: 'active',
       evidenceRefs,
       ...(input.evidenceRunId ? { evidenceRunId: input.evidenceRunId } : {}),
+      ...(input.sharedFrom ? { sharedFrom: input.sharedFrom } : {}),
       recordedBy: actor,
       createdAt: now,
       updatedAt: now,
@@ -876,12 +877,16 @@ export class AeeisService {
   /** The Goal a group's channel memory lives on: its active Goal, else its first; created as the group owner's when there is none. */
   private async channelGoalOf(room: Room, now: string): Promise<Goal> {
     // One at a time per group, so a Run's proposal and a quiet chat's arriving together do not each create a Goal.
-    const before = this.channelGoalLocks.get(room.id) ?? Promise.resolve();
-    const work = before.catch(() => undefined).then(() => this.findOrCreateChannelGoal(room, now));
-    const settled = work.then(() => undefined, () => undefined);
-    this.channelGoalLocks.set(room.id, settled);
-    void settled.then(() => { if (this.channelGoalLocks.get(room.id) === settled) this.channelGoalLocks.delete(room.id); });
-    return work;
+    return this.underChannelLock(room.id, () => this.findOrCreateChannelGoal(room, now));
+  }
+  /** Runs `work` after every earlier piece of channel-memory work on this group has settled. */
+  private underChannelLock<T>(roomId: string, work: () => Promise<T>): Promise<T> {
+    const before = this.channelGoalLocks.get(roomId) ?? Promise.resolve();
+    const running = before.catch(() => undefined).then(work);
+    const settled = running.then(() => undefined, () => undefined);
+    this.channelGoalLocks.set(roomId, settled);
+    void settled.then(() => { if (this.channelGoalLocks.get(roomId) === settled) this.channelGoalLocks.delete(roomId); });
+    return running;
   }
   private readonly channelGoalLocks = new Map<string, Promise<void>>();
   private async findOrCreateChannelGoal(room: Room, now: string): Promise<Goal> {
@@ -934,6 +939,42 @@ export class AeeisService {
     return made;
   }
 
+  /**
+   * Stage 5d-3 「分享到群…」: a copy of one of the sharer's own memories as this group's channel memory, written by them.
+   * Only an owner or editor of an active group; internal like every member's write; refused when the group already
+   * remembers the same words. Later changes to the sharer's own memory do not reach the copy.
+   */
+  async shareToChannel(roomId: Id, actor: string, tenantId: string, input: { content: string; kind: MemoryEntry['kind']; sharedFrom: string; sharer: string }, now = new Date().toISOString()): Promise<MemoryEntry> {
+    const room = await this.getRoomForPrincipal(roomId, actor, tenantId);
+    // A side thread is two Bots talking over a handoff: nobody reads its memory, so it is no group to share into.
+    if (room.status !== 'active' || room.chat === 'direct' || room.description === SIDE_THREAD_TITLE) throw new AeeisConflict('只能分享到还在用的群');
+    const role = await this.roomRole(room, actor, tenantId);
+    if (role !== 'owner' && role !== 'editor') throw new AeeisConflict('只有群主和编辑能写频道记忆');
+    // Checked and written under the group's lock, so two shares at once (two tabs, a retry) do not both land.
+    return this.underChannelLock(room.id, async () => {
+      const goal = await this.findOrCreateChannelGoal(room, now);
+      const key = sameChannelText(input.content);
+      const all = (await this.store.getMemories(goal.id)).map(normalizeMemory);
+      if (all.some(memory => memory.state === 'active' && sameChannelText(memory.content) === key)) throw new AeeisConflict('这个群已经记着这句话了');
+      const shared = await this.addMemory(goal.id, { kind: input.kind, content: input.content, scope: 'project', classification: 'internal', source: `${input.sharer}分享的`, sharedFrom: input.sharedFrom }, now, actor, tenantId);
+      // A Bot's proposal of the same words is now settled: put it away rather than leave a card that would add it twice.
+      for (const waiting of this.liveCandidates(await this.store.getMemories(goal.id), now).filter(memory => sameChannelText(memory.content) === key)) {
+        await this.putAwayCandidate(goal.id, waiting.id, actor, '群里已经记着这句话', now).catch(() => undefined);
+      }
+      return shared;
+    });
+  }
+
+  /** Groups where `principalId` may write channel memory: active, not a direct chat or side thread, as owner or editor. */
+  async listChannelShareTargets(principalId: string, tenantId: string): Promise<Array<{ id: string; title: string }>> {
+    // Archived rooms, direct chats and side threads are dropped before any role is looked up, so the lookups are few.
+    const memberRoomIds = this.memberships ? await this.memberships.activeRoomIds(principalId, tenantId) : [];
+    const rooms = (await this.store.getRooms({ owner: principalId, tenantId }, undefined, memberRoomIds)).map(channelRoom)
+      .filter(room => room.status === 'active' && room.chat !== 'direct' && room.description !== SIDE_THREAD_TITLE);
+    const roles = await Promise.all(rooms.map(room => this.roomRole(room, principalId, tenantId)));
+    return rooms.filter((_, index) => roles[index] === 'owner' || roles[index] === 'editor').map(room => ({ id: room.id, title: room.title }));
+  }
+
   /** What a group's Bots proposed and nobody has decided yet; any member reads it, owners and editors may decide. */
   async listChannelCandidates(roomId: Id, principalId: string, tenantId: string, now = new Date().toISOString()): Promise<{ goalId?: string; canDecide: boolean; candidates: MemoryEntry[] }> {
     const room = await this.getRoomForPrincipal(roomId, principalId, tenantId);
@@ -948,13 +989,25 @@ export class AeeisService {
 
   /** An owner or editor confirms a proposal, perhaps after changing its words: it becomes channel memory written by them. */
   async confirmChannelCandidate(goalId: Id, memoryId: Id, actor: string, tenantId: string, edit: { content?: string; kind?: MemoryEntry['kind'] } = {}, now = new Date().toISOString()): Promise<MemoryEntry> {
-    const owner = (await this.writableMemoryGoal(goalId, actor, tenantId)).owner ?? 'owner';
-    const stored = (await this.store.getMemories(goalId)).find(memory => memory.id === memoryId);
+    const goal = await this.writableMemoryGoal(goalId, actor, tenantId);
+    // Under the group's lock, like sharing, so the same words are not confirmed and shared at once.
+    return goal.roomId ? this.underChannelLock(goal.roomId, () => this.confirmCandidate(goal, memoryId, actor, tenantId, edit, now)) : this.confirmCandidate(goal, memoryId, actor, tenantId, edit, now);
+  }
+  private async confirmCandidate(goal: Goal, memoryId: Id, actor: string, tenantId: string, edit: { content?: string; kind?: MemoryEntry['kind'] }, now: string): Promise<MemoryEntry> {
+    const goalId = goal.id, owner = goal.owner ?? 'owner';
+    const all = await this.store.getMemories(goalId);
+    const stored = all.find(memory => memory.id === memoryId);
     const current = normalizeMemory(stored);
     if (!this.owns(current, owner, tenantId) || current.state !== 'candidate') throw new AeeisNotFound(`Unknown proposal: ${memoryId}`);
     if (current.expiresAt && current.expiresAt <= now) throw new AeeisConflict('这条提议放了太久，已经不能确认了');
     const content = edit.content?.trim() ?? current.content;
     if (!content) throw new Error('Memory content is required');
+    // Someone already wrote or shared the same words: confirming would remember them twice, so the proposal is put away.
+    const key = sameChannelText(content);
+    if (all.map(normalizeMemory).some(memory => memory.state === 'active' && sameChannelText(memory.content) === key)) {
+      await this.putAwayCandidate(goalId, memoryId, actor, '群里已经记着这句话', now).catch(() => undefined);
+      throw new AeeisConflict('这个群已经记着这句话了，这条提议已收起');
+    }
     const { expiresAt: _expires, ...rest } = current;
     const next: MemoryEntry = { ...rest, state: 'active', content, kind: edit.kind ?? current.kind, recordedBy: actor, updatedAt: now, ...(content !== current.content ? { proposedContent: current.content } : {}) };
     const runId = current.proposedBy?.runId;
@@ -970,10 +1023,16 @@ export class AeeisService {
   /** 「不要」: kept as turned down, so the same words are not proposed again. */
   async dismissChannelCandidate(goalId: Id, memoryId: Id, actor: string, tenantId: string, now = new Date().toISOString()): Promise<MemoryEntry> {
     const owner = (await this.writableMemoryGoal(goalId, actor, tenantId)).owner ?? 'owner';
+    const current = normalizeMemory((await this.store.getMemories(goalId)).find(memory => memory.id === memoryId));
+    if (!this.owns(current, owner, tenantId) || current.state !== 'candidate') throw new AeeisNotFound(`Unknown proposal: ${memoryId}`);
+    return this.putAwayCandidate(goalId, memoryId, actor, '不要（Bot 的提议）', now);
+  }
+  /** Keeps a proposal as turned down (so it is not proposed again); the caller has checked who may decide. */
+  private async putAwayCandidate(goalId: Id, memoryId: Id, actor: string, reason: string, now: string): Promise<MemoryEntry> {
     const stored = (await this.store.getMemories(goalId)).find(memory => memory.id === memoryId);
     const current = normalizeMemory(stored);
-    if (!this.owns(current, owner, tenantId) || current.state !== 'candidate') throw new AeeisNotFound(`Unknown proposal: ${memoryId}`);
-    const next: MemoryEntry = { ...current, state: 'retracted', retractedAt: now, retractedBy: actor, retractionReason: '不要（Bot 的提议）', updatedAt: now };
+    if (current.state !== 'candidate') throw new AeeisNotFound(`Unknown proposal: ${memoryId}`);
+    const next: MemoryEntry = { ...current, state: 'retracted', retractedAt: now, retractedBy: actor, retractionReason: reason, updatedAt: now };
     try {
       await this.store.commitMemoryUpdate(stored!, next, { actor: { kind: 'user', id: actor }, reason: { ...(current.proposedBy?.runId ? { runId: current.proposedBy.runId } : { taskId: goalId }), trigger: 'channel-memory.dismiss' } });
       return next;
@@ -1119,6 +1178,8 @@ function memberReadableMemory(memory: MemoryEntry): boolean {
 }
 
 /** Stage 5d-2: at most this many proposals wait in one group, and each waits this many days. */
+/** A Bot-to-Bot handoff room's description; the same as bot-team's SIDE_THREAD, which imports this module. */
+export const SIDE_THREAD_TITLE = '侧线程';
 export const CHANNEL_CANDIDATE_LIMIT = 20;
 export const CHANNEL_CANDIDATE_DAYS = 14;
 /** The same words, whatever the spacing and closing punctuation. */

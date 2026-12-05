@@ -88,6 +88,8 @@ export interface MemoryEntry {
   recordedBy?: string;
   /** Stage 5d-1: who retracted it. */
   retractedBy?: string;
+  /** Stage 5d-3: the personal memory a person shared this from. A copy: changing or retracting theirs leaves this one. */
+  sharedFrom?: string;
   /** Stage 5d-2: the Bot that proposed it, and the Run or the group chat it came from. */
   proposedBy?: { kind: 'bot'; botId: string; botName?: string; runId?: string; roomId: string };
   /** Stage 5d-2: the Bot's own words, kept when a person changed them before confirming, so they are not proposed again. */
@@ -233,6 +235,8 @@ export interface CreateMemoryInput {
   evidenceRefs?: Id[];
   /** Only accepted by an evidence-bound writeback flow. */
   evidenceRunId?: Id;
+  /** Stage 5d-3: set by 分享到群… only; the sharer's own memory this channel memory was copied from. */
+  sharedFrom?: Id;
 }
 
 export interface CreateContextInput {
