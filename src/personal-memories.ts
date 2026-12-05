@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { localDate } from './clock.js';
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import pg from 'pg';
@@ -450,7 +451,8 @@ export interface MemoryView extends Omit<PersonalMemory, 'schemaVersion' | 'tena
 }
 export interface MemoryPage { scope: string; limit: number; activeCount: number; staleCount: number; memories: MemoryView[] }
 
-const today = (now: number) => new Date(now).toISOString().slice(0, 10);
+/** The deployment's day, the one Runs and Bots are told: a memory valid until a date lasts to that local midnight. */
+const today = (now: number) => localDate(now);
 /** A candidate past its 14 days: shown nowhere, confirmed never. */
 const candidateGone = (row: PersonalMemory, now: string) => row.status === 'candidate' && Boolean(row.expiresAt && row.expiresAt <= now);
 /** Two texts that say the same thing, give or take spaces, case and the final full stop. */

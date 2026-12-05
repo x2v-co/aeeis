@@ -1,4 +1,5 @@
 import { baseEvidenceRef, canonicalEvidenceRef, evidenceIdShape } from './evidence-refs.js';
+import { deploymentTimeZone } from '../clock.js';
 import { partialUnknownSection, populateRunLimitations, stripRuntimeUnknown } from './run-limitations.js';
 import { normalizeArtifactLists } from './artifact-lists.js';
 import { preserveRunOutput } from './run-output.js';
@@ -864,11 +865,25 @@ function normalizeArtifactRefs<T>(value: T, resolve: (refs: string[]) => string[
   ])) as T;
 }
 
+/**
+ * A Bot's own calls (group and private-chat replies, handoff turns, memory proposals) get the date and the hour, in
+ * the deployment time zone, so "today", "this Friday" or a year are not guessed from the model's training. The clock
+ * goes last and moves only once an hour: the rest of the input stays a stable prefix for the provider's prompt cache,
+ * and a call retried under the same idempotency key within the hour sends the same body. A caller's own clock wins.
+ */
+export function withBotClock(input: unknown, at = now()): unknown {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || 'clock' in input) return input;
+  // Rounded in local time, so a zone half an hour off UTC still reads on the hour and changes date at its own midnight.
+  const exact = runClock({ createdAt: at });
+  const { currentDate, timeZone } = exact;
+  const localTime = exact.localTime.replace(/T(\d{2}):\d{2}/, 'T$1:00');
+  return { ...input, clock: { currentDate, localTime, timeZone, note: 'Use currentDate as "today"; localTime is rounded down to the hour. Dates in the conversation describe what people said, not the current date.' } };
+}
+
 /** Real wall-clock context for date reasoning: the Run start time, rendered in the deployment time zone. */
 export function runClock(run: Pick<AgentRun, 'createdAt'>, timeZone = process.env.AEEIS_TIMEZONE || 'Asia/Shanghai') {
   const at = new Date(run.createdAt);
-  let zone = timeZone;
-  try { new Intl.DateTimeFormat('en-CA', { timeZone: zone }); } catch { zone = 'UTC'; }
+  const zone = deploymentTimeZone(timeZone);
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'longOffset' }).formatToParts(at).map(part => [part.type, part.value]));
   const offset = String(parts.timeZoneName ?? 'GMT').replace(/^GMT$/, 'GMT+00:00').replace('GMT', '');
   return { runStartedAt: at.toISOString(), currentDate: `${parts.year}-${parts.month}-${parts.day}`, localTime: `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}${offset}`, timeZone: zone,
@@ -1255,7 +1270,7 @@ export class AgentEngine {
   /** `onUsage` hears the tokens the provider reported for this reply (stage 3c counts them for an opened Bot). */
   async completeForBot(request: Pick<ModelRequest, 'system' | 'input' | 'maxTokens'> & { idempotencyKey: string; onUsage?: (tokens: number) => void }, scope: Ownership): Promise<unknown> {
     return this.budgetedOwnerCall(`aeeis:bot-turn:${request.idempotencyKey}`, scope, { act: 'Bot 回复', thing: '回复' }, async adapter => {
-      const response = await adapter.complete({ system: `${request.system}${selfModelNote(adapter.pin)}`, input: request.input, idempotencyKey: request.idempotencyKey, maxTokens: request.maxTokens ?? 1200, disableRetries: true });
+      const response = await adapter.complete({ system: `${request.system}${selfModelNote(adapter.pin)}`, input: withBotClock(request.input), idempotencyKey: request.idempotencyKey, maxTokens: request.maxTokens ?? 1200, disableRetries: true });
       if (request.onUsage && validModelUsage(response.usage)) request.onUsage(response.usage.inputTokens + response.usage.outputTokens);
       return { value: response.value, ...(response.usage ? { usage: response.usage } : {}) };
     });
