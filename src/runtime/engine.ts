@@ -18,7 +18,7 @@ import { automaticReviewCanClear, directApprovalReason, directPlanDraft, plannin
 import { actionRef, approveActionSchema, decideAction, normalizeActionPolicy, withActionDecision, type ActionCandidate, type ActionVerdict } from './action-policy.js';
 import { actionPolicyDigest, frozenRunPolicy, type ActionPolicyStore } from '../action-policy-store.js';
 import { WorkGrantConflict, workGrantDigest, workGrantRemaining, workGrantState, type WorkGrant, type WorkGrantStore } from '../work-grant-store.js';
-import type { AgentRun, ExternalToolInvocation, ExternalUsage, ModelCall, ModelPin, ModelUsage, ProjectPulseArtifact, ResourceSnapshot, RunStatus, Source, Step, TaskRequest, WebsiteBuilderArtifact, FillablePdfArtifact, PersonalMemoryManifest } from './contracts.js';
+import type { AgentRun, ExternalToolInvocation, ExternalUsage, ModelCall, ModelPin, ModelUsage, ProjectPulseArtifact, ResourceSnapshot, RunStatus, Source, Step, TaskRequest, WebsiteBuilderArtifact, FillablePdfArtifact, PersonalMemoryManifest, ChannelMemoryManifest } from './contracts.js';
 import type { TaskTransition } from '../contracts.js';
 import type { ModelAdapter, ModelRequest, ModelResponse } from './model.js';
 import { ModelAccountRefused, ModelOutcomeUnknown, ModelTimeout, ModelResponseIncomplete, ModelResponseRejected, modelAccountNotice } from './model.js';
@@ -42,6 +42,7 @@ import type { AeeisService } from '../application/aeeis-service.js';
 import { parseActivationChange, type ActiveEvolution, type EvolutionSnapshotProvider } from '../evolution-activation.js';
 import { DailyQuotaExceeded, MemberSuspended, SUSPENDED_NOTE, type PersonQuotaPort } from '../person-quota.js';
 import { MEMORY_RECALL_CALLS_PER_TASK, MEMORY_SUMMARY_TITLE, MEMORY_SUMMARY_TOKENS, OPEN_MEMORY_TOKENS, type MemoryRecall, type MemorySummary } from '../personal-memories.js';
+import { CHANNEL_MEMORY_TITLE, CHANNEL_MEMORY_TOKENS, CHANNEL_RULES_TITLE, CHANNEL_RULE_TOKENS, type ChannelMemorySummary } from '../channel-memory.js';
 import { globalBudgetReconciliationSchema, normalizeUsd, type GlobalBudgetLedger, type GlobalBudgetReservation, type GlobalBudgetSelector, type GlobalBudgetSelection, type GlobalBudgetUsage } from '../global-budget.js';
 import { escapeMaterialRef, materialContentHash, materialQueryTerms, materialExcerpt, materialFormat, materialForModel, presentedMaterials, readMaterialPage, isSmallTabularSource } from './materials.js';
 import { CsvQueryInputError, queryCsvSource } from './csv-query.js';
@@ -512,6 +513,10 @@ export function event(run: AgentRun, type: string, data: Record<string, unknown>
 export class Conflict extends Error {}
 /** A Bot reply could not be generated for a reason the owner should hear about (and can fix); its message is safe to post. */
 export class BotReplyNotice extends Conflict {}
+/** Stage 5d-1: where the engine reads a group's team rules and channel memory from (ChannelMemories), as `scope` sees them. */
+export interface ChannelMemoryReader {
+  summary(scope: { owner: string; tenantId: string }, roomId: string): Promise<ChannelMemorySummary | undefined>;
+}
 /** Where the engine reads a person's memory summary from (PersonalMemories). */
 export interface PersonalMemoryReader {
   summary(scope: { owner: string; tenantId: string }, options: { botId?: string }): Promise<MemorySummary>;
@@ -1187,6 +1192,7 @@ export class AgentEngine {
   personQuota: PersonQuotaPort | undefined;
   /** 我的记忆 and the Bot's memory (stage 5a): read once when a Run that asks for it is created. */
   personalMemory: PersonalMemoryReader | undefined;
+  channelMemory: ChannelMemoryReader | undefined;
   private resourceRegistry: ResourceRegistry | undefined;
   private actionPolicies: ActionPolicyStore | undefined;
   private workGrants: WorkGrantStore | undefined;
@@ -1211,11 +1217,11 @@ export class AgentEngine {
     callMaxMs: z.coerce.number().int().min(10_000).parse(process.env.AEEIS_MODEL_CALL_MAX_MS ?? 420_000),
     minCallMs: z.coerce.number().int().min(1_000).parse(process.env.AEEIS_MODEL_CALL_MIN_MS ?? 60_000),
   };
-  constructor(readonly repository: RunRepository, modelOrServices: ModelAdapter | { executionLimits?: Partial<ExecutionLimits>; model?: ModelAdapter; resolver?: ModelResolver; tools?: ToolGateway; verifier?: AcceptanceVerifier; skills?: SkillGovernance; agents?: AgentGateway; knowledge?: KnowledgeProvider; projectSources?: ProjectSourceProvider; projectSourceCheckpoints?: ProjectSourceCheckpointStore; actionPolicies?: ActionPolicyStore; workGrants?: WorkGrantStore; brain?: GovernedBrain; brainPersistence?: BrainPersistence; brainSemanticSearcher?: BrainSemanticSearcher; domain?: AeeisService; evolution?: EvolutionSnapshotProvider; globalBudget?: { ledger: GlobalBudgetLedger; select: GlobalBudgetSelector }; personQuota?: PersonQuotaPort; personalMemory?: PersonalMemoryReader; resourceRegistry?: ResourceRegistry; maxDerivationDepth?: number }) {
+  constructor(readonly repository: RunRepository, modelOrServices: ModelAdapter | { executionLimits?: Partial<ExecutionLimits>; model?: ModelAdapter; resolver?: ModelResolver; tools?: ToolGateway; verifier?: AcceptanceVerifier; skills?: SkillGovernance; agents?: AgentGateway; knowledge?: KnowledgeProvider; projectSources?: ProjectSourceProvider; projectSourceCheckpoints?: ProjectSourceCheckpointStore; actionPolicies?: ActionPolicyStore; workGrants?: WorkGrantStore; brain?: GovernedBrain; brainPersistence?: BrainPersistence; brainSemanticSearcher?: BrainSemanticSearcher; domain?: AeeisService; evolution?: EvolutionSnapshotProvider; globalBudget?: { ledger: GlobalBudgetLedger; select: GlobalBudgetSelector }; personQuota?: PersonQuotaPort; personalMemory?: PersonalMemoryReader; channelMemory?: ChannelMemoryReader; resourceRegistry?: ResourceRegistry; maxDerivationDepth?: number }) {
     this.executionLimits = executionLimitsSchema.parse('complete' in modelOrServices ? {} : modelOrServices.executionLimits ?? {});
     this.maxDerivationDepth = validMaxDerivationDepth(('complete' in modelOrServices ? undefined : modelOrServices.maxDerivationDepth) ?? DEFAULT_MAX_DERIVATION_DEPTH);
     if ('complete' in modelOrServices) this.defaultModel = modelOrServices;
-    else { this.defaultModel = modelOrServices.model; this.verifier = modelOrServices.verifier; this.resolver = modelOrServices.resolver; this.tools = modelOrServices.tools; this.skills = modelOrServices.skills; this.agents = modelOrServices.agents; this.knowledge = modelOrServices.knowledge; this.projectSources = modelOrServices.projectSources; this.projectSourceCheckpoints = modelOrServices.projectSourceCheckpoints; this.actionPolicies = modelOrServices.actionPolicies; this.workGrants = modelOrServices.workGrants; this.brain = modelOrServices.brain; this.brainPersistence = modelOrServices.brainPersistence; this.brainSemanticSearcher = modelOrServices.brainSemanticSearcher; this.domain = modelOrServices.domain; this.evolution = modelOrServices.evolution; this.globalBudget = modelOrServices.globalBudget; this.personQuota = modelOrServices.personQuota; this.personalMemory = modelOrServices.personalMemory; this.resourceRegistry = modelOrServices.resourceRegistry; }
+    else { this.defaultModel = modelOrServices.model; this.verifier = modelOrServices.verifier; this.resolver = modelOrServices.resolver; this.tools = modelOrServices.tools; this.skills = modelOrServices.skills; this.agents = modelOrServices.agents; this.knowledge = modelOrServices.knowledge; this.projectSources = modelOrServices.projectSources; this.projectSourceCheckpoints = modelOrServices.projectSourceCheckpoints; this.actionPolicies = modelOrServices.actionPolicies; this.workGrants = modelOrServices.workGrants; this.brain = modelOrServices.brain; this.brainPersistence = modelOrServices.brainPersistence; this.brainSemanticSearcher = modelOrServices.brainSemanticSearcher; this.domain = modelOrServices.domain; this.evolution = modelOrServices.evolution; this.globalBudget = modelOrServices.globalBudget; this.personQuota = modelOrServices.personQuota; this.personalMemory = modelOrServices.personalMemory; this.channelMemory = modelOrServices.channelMemory; this.resourceRegistry = modelOrServices.resourceRegistry; }
     if (!this.defaultModel && !this.resolver) throw new Error('A model or model resolver is required');
   }
   get modelPin() { return this.defaultModel?.pin; }
@@ -1505,6 +1511,26 @@ export class AgentEngine {
         if (summary.selected.length) await this.personalMemory.recordSelected?.({ owner: openOwner ?? owner, tenantId }, summary.selected.map(entry => entry.id));
       }
     }
+    // Stage 5d-1: a group's team rules and channel memory, read as the Run's owner, frozen with the Run like the rest.
+    let channelMemory: ChannelMemoryManifest | undefined;
+    if (request.channelMemory && this.channelMemory) {
+      const roomId = request.channelMemory.roomId;
+      const read = await prepare('channel-memory', async (): Promise<ChannelMemorySummary | { unavailable: true } | { none: true }> => {
+        try { return await this.channelMemory!.summary({ owner, tenantId }, roomId) ?? { none: true }; }
+        catch (error) { console.error('AEEIS channel memory unavailable; the Run starts without it', error instanceof Error ? error.message : error); return { unavailable: true }; }
+      });
+      if ('unavailable' in read) channelMemory = { roomId, ruleBudgetTokens: CHANNEL_RULE_TOKENS, budgetTokens: CHANNEL_MEMORY_TOKENS, ruleTokens: 0, usedTokens: 0, selected: [], omitted: [], sourceIds: [], unavailable: true };
+      else if (!('none' in read)) {
+        const sourceIds: string[] = [];
+        for (const [title, part, content] of [[CHANNEL_RULES_TITLE, 'rules', read.rules], [CHANNEL_MEMORY_TITLE, 'memory', read.memory]] as const) {
+          if (!content) continue;
+          const sourceId = id('source');
+          sourceIds.push(sourceId);
+          sources.push({ id: sourceId, title, content, source: `channel-memory:${roomId}/${part}`, hash: digest(content), contentHash: materialContentHash(content), kind: 'channel-memory', untrusted: true, classification: request.privacy });
+        }
+        channelMemory = { roomId, goalId: read.goalId, ruleBudgetTokens: read.ruleBudgetTokens, budgetTokens: read.budgetTokens, ruleTokens: read.ruleTokens, usedTokens: read.usedTokens, selected: read.selected, omitted: read.omitted, sourceIds };
+      }
+    }
     let memoryManifest: Awaited<ReturnType<AeeisService['createContextManifest']>> | undefined;
     if (request.goalId && this.domain) {
       const allowedMemoryClassifications = allowedKnowledgeClassifications(request.privacy);
@@ -1586,7 +1612,7 @@ export class AgentEngine {
       ...(request.taskExecution ? { domainPlanId: request.taskExecution.domainPlanId, taskExecution: { ...request.taskExecution, requestHash: taskRequestHash! } } : {}),
       ...(trusted?.lineage ? { lineage: lineageSchema.parse(trusted.lineage) } : {}),
       status: 'queued', createdAt: timestamp, updatedAt: timestamp,
-      context: { id: contextId, audience: [audience], sources, manifestHash: contextManifestHash, ...(memoryManifest ? { memoryManifestId: memoryManifest.id, memoryManifestHash: digest(memoryManifest), memoryRefs: memoryManifest.memoryRefs } : {}), ...(personalMemory ? { personalMemory } : {}), ...(projectSourceSync ? { projectSourceSync } : {}) }, privacy: request.privacy,
+      context: { id: contextId, audience: [audience], sources, manifestHash: contextManifestHash, ...(memoryManifest ? { memoryManifestId: memoryManifest.id, memoryManifestHash: digest(memoryManifest), memoryRefs: memoryManifest.memoryRefs } : {}), ...(personalMemory ? { personalMemory } : {}), ...(channelMemory ? { channelMemory } : {}), ...(projectSourceSync ? { projectSourceSync } : {}) }, privacy: request.privacy,
       capabilityCatalogVersion: 1, selfModelNoteVersion: 1, approvedAgents,
       ...(resourceSnapshot ? { resourceSnapshot } : {}),
       ...(request.builtinSkill ? { builtinSkill: request.builtinSkill } : {}),
@@ -1609,7 +1635,7 @@ export class AgentEngine {
       allowedTools: request.allowedTools, allowedAgents: request.allowedAgents, ...(request.brainScope ? { brainScope: request.brainScope } : {}), ...(request.brainQuery ? { brainQuery: request.brainQuery } : {}), brainMaxItems: request.brainMaxItems, ...(request.memoryQuery ? { memoryQuery: request.memoryQuery } : {}), memoryMaxItems: request.memoryMaxItems, ...(request.memoryClassifications ? { memoryClassifications: request.memoryClassifications } : {}), ...(request.knowledgeQuery ? { knowledgeQuery: request.knowledgeQuery } : {}), knowledgeMaxItems: request.knowledgeMaxItems, ...(request.projectSourceQuery ? { projectSourceQuery: request.projectSourceQuery } : {}), projectSourceMaxItems: request.projectSourceMaxItems, ...(request.projectSourceCursor ? { projectSourceCursor: request.projectSourceCursor } : {}), ...(toolApproval.selected.length ? { approvedTools: toolApproval.selected, toolManifestDigest: toolApproval.digest } : {}), toolReceipts: [], delegationOutcomes: [],
       ...(skillSelection ? { skillSelection } : {}),
     };
-    event(run, 'run.created', { contextId: run.context.id, contextManifestHash, sourceRefs: sources.map(s => s.id), model: run.model, ...(memoryManifest ? { memoryManifestId: memoryManifest.id, memoryManifestHash: run.context.memoryManifestHash, memoryRefs: memoryManifest.memoryRefs } : {}), ...(personalMemory ? { personalMemory: { selected: personalMemory.selected.length, omitted: personalMemory.omitted.length, usedTokens: personalMemory.usedTokens, ...(personalMemory.unavailable ? { unavailable: true } : {}) } } : {}), ...(projectSourceSync ? { projectSourceSyncProvider: projectSourceSync.provider, projectSourceSyncResponseHash: projectSourceSync.responseHash, projectSourceCursor: projectSourceSync.nextCursor } : {}) });
+    event(run, 'run.created', { contextId: run.context.id, contextManifestHash, sourceRefs: sources.map(s => s.id), model: run.model, ...(memoryManifest ? { memoryManifestId: memoryManifest.id, memoryManifestHash: run.context.memoryManifestHash, memoryRefs: memoryManifest.memoryRefs } : {}), ...(personalMemory ? { personalMemory: { selected: personalMemory.selected.length, omitted: personalMemory.omitted.length, usedTokens: personalMemory.usedTokens, ...(personalMemory.unavailable ? { unavailable: true } : {}) } } : {}), ...(channelMemory ? { channelMemory: { selected: channelMemory.selected.length, omitted: channelMemory.omitted.length, ruleTokens: channelMemory.ruleTokens, usedTokens: channelMemory.usedTokens, ...(channelMemory.unavailable ? { unavailable: true } : {}) } } : {}), ...(projectSourceSync ? { projectSourceSyncProvider: projectSourceSync.provider, projectSourceSyncResponseHash: projectSourceSync.responseHash, projectSourceCursor: projectSourceSync.nextCursor } : {}) });
     if (resolution.decision) event(run, 'model.selected', { decision: resolution.decision });
     if (skillSelection) event(run, 'skill.selected', { methodId: skillSelection.methodId ?? null, version: skillSelection.version ?? null, receiptRef: skillSelection.receiptRef ?? null });
     if (activeEvolution.length || evolutionSelection.traffic.length) event(run, 'evolution.snapshot', { candidateIds: activeEvolution.map(item => item.candidateId), versionDigest: digest(activeEvolution), ...(evolutionSelection.traffic.length ? { traffic: evolutionSelection.traffic } : {}) });

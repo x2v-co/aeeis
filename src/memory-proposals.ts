@@ -222,7 +222,7 @@ export function runOrigins(run: AgentRun): MemoryOrigin[] {
   for (const receipt of run.toolReceipts ?? []) origins.add(WEB_TOOL.test(`${receipt.provider} ${receipt.operation}`) ? 'web' : 'tool');
   if (run.delegationOutcomes?.length || run.agentProgress?.length || run.pendingDelegation) origins.add('agent');
   for (const source of run.context.sources) {
-    if (source.kind === 'personal-memory' || (source.kind === 'material' && OWN_SOURCE.test(source.source))) continue;
+    if (source.kind === 'personal-memory' || source.kind === 'channel-memory' || (source.kind === 'material' && OWN_SOURCE.test(source.source))) continue;
     origins.add(source.kind === 'material' ? 'file' : 'material');
   }
   return [...origins];

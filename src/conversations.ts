@@ -16,6 +16,8 @@ export interface ConversationTask {
   /** Handing this task to another Bot from a private chat (no group needed). The two Bots talk it over in their side
    * thread; an accepted handoff puts a new task in the receiver's chat and links it here. */
   handoff?: TaskHandoff;
+  /** Stage 5d-1: the group this task was handed out in. Its Runs bring that group's team rules and channel memory. */
+  roomId?: string;
 }
 export interface TaskHandoff {
   /** Stable per attempt; side-thread turns and outcomes are keyed by it. A new attempt gets a new id. */

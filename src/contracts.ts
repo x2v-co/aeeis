@@ -83,6 +83,10 @@ export interface MemoryEntry {
   evidenceRunId?: Id;
   /** Links a correction to the memory version it supersedes. */
   supersedesId?: Id;
+  /** Stage 5d-1: who wrote this version (the Goal owner, or a group editor); missing on older entries. */
+  recordedBy?: string;
+  /** Stage 5d-1: who retracted it. */
+  retractedBy?: string;
   retractedAt?: string;
   retractionReason?: string;
   createdAt: string;
