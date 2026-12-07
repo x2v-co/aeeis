@@ -122,6 +122,7 @@ class LoginBrowser:
         self.restored = False
         self.before_login = None  # the cookies as they were when a password was first typed
         self.blocked = {}  # rule -> refusals this browse; the first is reported at once, the rest in one line at the end
+        self.leaks_reported = set()  # (address, action, labels) already recorded, so an unchanged page is not counted twice
 
     # -- lifecycle ------------------------------------------------------------------------------------------------
 
@@ -332,15 +333,31 @@ class LoginBrowser:
             **({'expiresAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(expiry))} if expiry else {})}
         return bool(ask({'need': 'save', 'session': session}).get('ok'))
 
+    def settled_text(self):
+        """Title and body text. Right after a navigation fails Chromium is still swapping in its error page, and reading
+        then throws "Execution context was destroyed": wait a moment and read again."""
+        for attempt in range(4):
+            try:
+                self.page.wait_for_load_state('load', timeout=5000)
+            except Exception:
+                pass
+            try:
+                return self.page.title(), (self.page.inner_text('body') if self.page.query_selector('body') else '')
+            except Exception as error:
+                if attempt == 3 or 'context was destroyed' not in str(error):
+                    raise
+                self.page.wait_for_timeout(250)
+
     def view(self, screenshot):
         """What goes back to the model: address, title, text and a screenshot, all through the redaction table."""
         out = {}
         hits = []
+        out['url'], found = self.table.redact(self.page.url)
+        hits.extend(found)
         try:
-            for key, value in (('url', self.page.url), ('title', self.page.title()[:300])):
-                out[key], found = self.table.redact(value)
-                hits.extend(found)
-            body = self.page.inner_text('body') if self.page.query_selector('body') else ''
+            title, body = self.settled_text()
+            out['title'], found = self.table.redact(title[:300])
+            hits.extend(found)
             out['text'], found = self.table.redact(body[:TEXT_LIMIT * 2])
             out['text'] = out['text'][:TEXT_LIMIT]
             hits.extend(found)
@@ -365,7 +382,11 @@ class LoginBrowser:
             found = [hit for hit in hits if hit['kind'] == kind]
             if found:
                 names = ','.join(sorted({hit.get('name', hit['label']) for hit in found}))
-                self.report(action, f'返回的页面里有 {len(found)} 处被隐藏（{names}）'[:300], origin=vault_checks.origin_of(self.page.url))
+                # A refused step leaves the browser on the page it was on: describing it again is not a new leak.
+                seen = (self.page.url, action, names)
+                if seen not in self.leaks_reported:
+                    self.leaks_reported.add(seen)
+                    self.report(action, f'返回的页面里有 {len(found)} 处被隐藏（{names}）'[:300], origin=vault_checks.origin_of(self.page.url))
         out['hidden'] = len(hits)
         return out
 

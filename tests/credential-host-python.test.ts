@@ -289,6 +289,49 @@ describe('host.py (§5.1, §5.3)', () => {
   });
 });
 
+describe('what the login browser sends back (§5.4, §8)', () => {
+  // Found trying it live in Chromium: a refused step re-described the page it stayed on, and a failed navigation lost the address.
+  it('records a leak on a page once, and reads the page again while a failed navigation settles, keeping the address if it never does', () => {
+    const out = py(`
+import login_browser
+reports = []
+login_browser.ask = lambda m: reports.append(m['report']) or {'ok': True}
+class Body: pass
+class Page:
+    url = 'https://site.test/leak'
+    broken = 0
+    def wait_for_load_state(self, *a, **k): pass
+    def wait_for_timeout(self, ms): pass
+    def title(self):
+        if self.broken:
+            self.broken -= 1
+            raise Exception('Page.title: Execution context was destroyed')
+        return 'Leak'
+    def query_selector(self, s): return Body()
+    def inner_text(self, s): return 'your password is hunter2-secret'
+b = login_browser.LoginBrowser()
+b.table.add('Test site', 'hunter2-secret')
+b.page = Page()
+first = b.view(False)
+again = b.view(False)
+b.page.url = 'https://site.test/leak?again'
+moved = b.view(False)
+b.page.broken = 2
+settled = b.view(False)
+b.page.broken = 10
+failed = b.view(False)
+login_browser.PROTOCOL_OUT.write(json.dumps({'reports': [r['action'] for r in reports], 'first': first, 'again': again, 'settled': settled, 'failed': failed}))
+`, null);
+    expect(out.first.text).toBe('your password is [已隐藏：Test site]');
+    expect(out.again.hidden).toBe(1);
+    expect(out.reports).toEqual(['leak_redacted', 'leak_redacted']);
+    expect(out.settled).toMatchObject({ url: 'https://site.test/leak?again', title: 'Leak' });
+    expect(out.settled.viewError).toBeUndefined();
+    expect(out.failed.url).toBe('https://site.test/leak?again');
+    expect(out.failed.viewError).toContain('Execution context was destroyed');
+  });
+});
+
 describe('host.py keeps its browsers straight (§5.1, §5.3)', () => {
   it('ends only the browser that failed, never closes one mid-browse, and ends a finished Run’s browsers at once', () => {
     const dir = mkdtempSync(join(tmpdir(), 'aeeis-credential-host-'));
