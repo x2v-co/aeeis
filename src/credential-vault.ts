@@ -364,7 +364,8 @@ export interface CredentialChange {
   dropSessions?: boolean;
 }
 
-export type FillOutcome = 'ok' | 'limited' | 'gone';
+/** `limited_first`: the first refusal in the window, decided under the credential's lock, so the owner is told exactly once. */
+export type FillOutcome = 'ok' | 'limited' | 'limited_first' | 'gone';
 export interface CredentialStore {
   init?(): Promise<void>;
   list(tenantId: string, ownerKind: Credential['ownerKind'], ownerId: string): Promise<Credential[]>;
@@ -552,8 +553,9 @@ export class InMemoryCredentialStore implements CredentialStore {
       if (!row) return 'gone' as const;
       const recent = this.useRows.filter(item => item.use.tenantId === use.tenantId && item.use.credentialId === use.credentialId && item.use.action === 'fill' && item.use.field === 'password' && item.use.at >= since).length;
       const allowed = recent < limit;
+      const refusedBefore = !allowed && this.useRows.some(item => item.use.tenantId === use.tenantId && item.use.credentialId === use.credentialId && item.use.action === 'fill_denied' && item.use.reason === denied.reason && item.use.at >= since);
       this.pushUse(allowed ? use : denied, row);
-      return allowed ? 'ok' as const : 'limited' as const;
+      return allowed ? 'ok' as const : refusedBefore ? 'limited' as const : 'limited_first' as const;
     });
   }
   /** Tests: whether saved logins are at rest for a credential. */
@@ -791,8 +793,10 @@ export class PostgresCredentialStore implements CredentialStore {
       const count = await client.query<{ n: string }>(`SELECT count(*) AS n FROM aeeis_credential_uses WHERE tenant_id=$1 AND credential_id=$2 AND at >= $3
         AND state->>'action' = 'fill' AND state->>'field' = 'password'`, [parsed.tenantId, parsed.credentialId, since]);
       const allowed = Number(count.rows[0]?.n ?? 0) < limit;
+      const refusedBefore = !allowed && (await client.query(`SELECT 1 FROM aeeis_credential_uses WHERE tenant_id=$1 AND credential_id=$2 AND at >= $3
+        AND state->>'action' = 'fill_denied' AND state->>'reason' = $4 LIMIT 1`, [parsed.tenantId, parsed.credentialId, since, denied.reason ?? ''])).rowCount! > 0;
       await insertUse(client, allowed ? parsed : denied, owner);
-      return allowed ? 'ok' : 'limited';
+      return allowed ? 'ok' : refusedBefore ? 'limited' : 'limited_first';
     });
   }
   async close(): Promise<void> { await this.pool.end(); }
@@ -1136,11 +1140,10 @@ export class CredentialVault {
     const outcome = await this.store.recordFill(this.use(run, id, 'fill', 'ok', { origin: pageOrigin, field }), FILLS_PER_HOUR, since,
       this.use(run, id, 'fill_denied', 'denied', { origin: pageOrigin, field, reason: FILL_LIMIT_REASON }));
     if (outcome === 'gone') return { ok: false, needsApproval: false, reason: '没有这条凭据' };
-    if (outcome === 'limited') {
+    if (outcome === 'limited' || outcome === 'limited_first') {
       // Once per hour, not once per refusal: a Run stuck in a loop would otherwise send the owner one notice per try.
-      const recent = await this.store.uses(run.tenantId, id, 200);
-      const toldAlready = recent.slice(1).some(use => use.action === 'fill_denied' && use.reason === FILL_LIMIT_REASON && use.at >= since);
-      if (!toldAlready) await this.deps.notifyOwner?.(credential, `「${credential.label}」这一小时登录太多次：Bot 又要填密码，被拒绝了。很多网站会因为反复登录锁账号；看看是哪个 Run 一直在登录。`).catch(() => undefined);
+      // The store decides which refusal is the first under the credential's lock, so two at once never both tell.
+      if (outcome === 'limited_first') await this.deps.notifyOwner?.(credential, `「${credential.label}」这一小时登录太多次：Bot 又要填密码，被拒绝了。很多网站会因为反复登录锁账号；看看是哪个 Run 一直在登录。`).catch(() => undefined);
       return { ok: false, needsApproval: false, reason: FILL_LIMIT_REASON, limited: true };
     }
     return { ok: true, value: secret.password };

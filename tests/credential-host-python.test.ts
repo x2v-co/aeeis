@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { valueForms, RedactionTable } from '../src/credential-redaction.js';
 import { DEFAULT_BLOCKED_PATHS, isBlocked } from '../src/credential-vault.js';
 import { RunPassSigner, type RunPassSubject } from '../src/run-pass.js';
+import { RUN_ENDED_ERROR } from '../src/credential-host-api.js';
 
 /**
  * The credential host is Python with the standard library only (credential vault design §5.1), so it is tested here
@@ -300,7 +301,9 @@ class Body: pass
 class Page:
     url = 'https://site.test/leak'
     broken = 0
-    def wait_for_load_state(self, *a, **k): pass
+    arriving = None
+    def wait_for_load_state(self, *a, **k):
+        if self.arriving: self.url, self.arriving = self.arriving, None
     def wait_for_timeout(self, ms): pass
     def title(self):
         if self.broken:
@@ -320,15 +323,20 @@ b.page.broken = 2
 settled = b.view(False)
 b.page.broken = 10
 failed = b.view(False)
-login_browser.PROTOCOL_OUT.write(json.dumps({'reports': [r['action'] for r in reports], 'first': first, 'again': again, 'settled': settled, 'failed': failed}))
+b.page.broken = 0
+b.page.arriving = 'https://site.test/after'
+arrived = b.view(False)
+login_browser.PROTOCOL_OUT.write(json.dumps({'arrived': arrived['url'], 'reports': [r['action'] for r in reports], 'first': first, 'again': again, 'settled': settled, 'failed': failed}))
 `, null);
     expect(out.first.text).toBe('your password is [已隐藏：Test site]');
     expect(out.again.hidden).toBe(1);
-    expect(out.reports).toEqual(['leak_redacted', 'leak_redacted']);
+    expect(out.reports).toEqual(['leak_redacted', 'leak_redacted', 'leak_redacted']);
     expect(out.settled).toMatchObject({ url: 'https://site.test/leak?again', title: 'Leak' });
     expect(out.settled.viewError).toBeUndefined();
     expect(out.failed.url).toBe('https://site.test/leak?again');
     expect(out.failed.viewError).toContain('Execution context was destroyed');
+    // A navigation finishing while the page settles: the address names the page the title and text came from.
+    expect(out.arrived).toBe('https://site.test/after');
   });
 });
 
@@ -340,7 +348,9 @@ describe('host.py keeps its browsers straight (§5.1, §5.3)', () => {
 class Api:
     def call(self, path, token, body):
         if path == 'alive' and token == 'ended':
-            raise host.Refusal(403, '这个 Run 已经结束了')
+            raise host.Refusal(403, host.RUN_ENDED, run_ended=True)
+        if path == 'alive' and token == 'misconfigured':
+            raise host.Refusal(403, 'Untrusted host')
         return {'ok': True, 'credential': {'version': 1}} if path == 'open' else {}
 h = host.Host(b'x' * 32, Api(), {'s': ['127.0.0.1']}, ['python3', '-I', '-u', json.load(sys.stdin)], idle_seconds=0)
 key1, key2 = ('t', 'run-1', 'c1'), ('t', 'run-2', 'c1')
@@ -357,14 +367,48 @@ second.lock.release()
 h.reap()
 out['idleClosed'] = key1 not in h.browsers
 other = h.browser_for(key2, 'p', 'c1')
+h.verified['misconfigured'] = {'tenantId': 't', 'runId': 'run-2', 'host': 's', 'exp': time.time() + 600}
+try:
+    h.admit('misconfigured', '127.0.0.1')
+except host.Refusal:
+    pass
+out['misconfigurationKept'] = h.browsers.get(key2) is other and other.child.poll() is None
 h.verified['ended'] = {'tenantId': 't', 'runId': 'run-2', 'host': 's', 'exp': time.time() + 600}
 try:
     h.admit('ended', '127.0.0.1')
 except host.Refusal as refusal:
     out['refused'] = refusal.status
 out['endedGone'] = key2 not in h.browsers and other.child.poll() is not None
+try:
+    other.send({'op': 'browse'})
+except host.Refusal as refusal:
+    out['deadSend'] = [refusal.status, str(refusal)]
 print(json.dumps(out))`, join(dir, 'stub_browser.py'));
-    expect(result).toEqual({ replacedKept: true, failedEnded: true, busyKept: true, idleClosed: true, refused: 403, endedGone: true });
+    expect(result).toEqual({ replacedKept: true, failedEnded: true, busyKept: true, idleClosed: true, misconfigurationKept: true, refused: 403, endedGone: true, deadSend: [502, '登录浏览器停了'] });
+  });
+
+  it('tells the API’s “Run ended” answer apart from a wrong token or an untrusted hostname', () => {
+    const result = py(`import host, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+answers = {'/credential-host/ended': (403, host.RUN_ENDED), '/credential-host/untrusted': (403, 'Untrusted host'), '/credential-host/token': (401, 'Credential host authentication required')}
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        code, error = answers[self.path]
+        data = json.dumps({'error': error}).encode()
+        self.send_response(code); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+server = ThreadingHTTPServer(('127.0.0.1', 0), H)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+api = host.Api(f'http://127.0.0.1:{server.server_address[1]}', 't')
+out = {}
+for path in ('ended', 'untrusted', 'token'):
+    try:
+        api.call(path, 'p', {})
+    except host.Refusal as refusal:
+        out[path] = [refusal.status, bool(refusal.extra.get('run_ended'))]
+out['message'] = host.RUN_ENDED
+print(json.dumps(out))`, null);
+    expect(result).toEqual({ ended: [403, true], untrusted: [403, false], token: [403, false], message: RUN_ENDED_ERROR });
   });
 });
 
@@ -397,6 +441,45 @@ describe('the forwarder in the Run’s proxy (§5.1)', () => {
     expect(await post(forwardPort, '/browse', step)).toEqual({ status: 200, body: { result: { text: '[已隐藏：GitHub 工作号]' } } });
     expect(received).toEqual([{ path: '/browse', pass, body: JSON.stringify(step) }]);
     expect((await post(forwardPort, '/v1/messages', {})).status).toBe(403);
+  });
+
+  it('keeps login-browser steps from crowding out the Run’s egress, and refuses a pile-up', async () => {
+    const held: Array<() => void> = [];
+    const credentialHost = createServer((request, response) => {
+      request.resume();
+      held.push(() => { response.setHeader('content-type', 'application/json'); response.end('{"result":{}}'); });
+    });
+    const hostPort = await listen(credentialHost);
+    cleanup.push(() => { while (held.length) held.pop()!(); });
+    const dir = mkdtempSync(join(tmpdir(), 'aeeis-forwarder-'));
+    const [proxyPort, forwardPort] = [20000 + Math.floor(Math.random() * 10000), 30000 + Math.floor(Math.random() * 10000)];
+    const child = spawn('python3', ['-I', '-u', join(process.cwd(), 'sandbox/proxy.py')], {
+      env: { PATH: process.env.PATH!, AEEIS_EGRESS_HOSTS: 'egress.invalid', AEEIS_PROXY_PORT: String(proxyPort), AEEIS_CREDENTIAL_HOST_URL: `http://127.0.0.1:${hostPort}`, AEEIS_CREDENTIAL_PORT: String(forwardPort), AEEIS_RELAY_SOCKET: join(dir, 'relay.sock') },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    cleanup.push(() => child.kill());
+    await started(child, '"ready"');
+    await new Promise<void>((resolve, reject) => {
+      const socket = netConnect(join(dir, 'relay.sock'), () => { socket.end(JSON.stringify({ action: 'pass', pass: new RunPassSigner(randomBytes(32)).sign(subject()) })); });
+      socket.on('data', () => undefined); socket.on('end', () => resolve()); socket.on('error', reject);
+    });
+    const step = { session: `cred_${'a'.repeat(32)}`, url: 'https://github.com/login', steps: [] };
+    const steps = Array.from({ length: 8 }, () => post(forwardPort, '/browse', step));
+    while (held.length < 4) await new Promise(resolve => setTimeout(resolve, 20));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    // Four with the credential host, four queued: the ninth is refused at once.
+    expect(await post(forwardPort, '/browse', step)).toEqual({ status: 429, body: { error: '登录浏览器的步骤排太多了，等前面的做完' } });
+    // Egress still answers: its DNS lookup is not stuck behind the waiting steps.
+    const egress = await new Promise<string>((resolve, reject) => {
+      const socket = netConnect(proxyPort, '127.0.0.1', () => socket.write('CONNECT egress.invalid:443 HTTP/1.1\r\n\r\n'));
+      let data = ''; socket.on('data', chunk => { data += chunk; }); socket.on('end', () => resolve(data)); socket.on('error', reject);
+      socket.setTimeout(5000, () => { socket.destroy(); resolve(data); });
+    });
+    expect(egress).toMatch(/^HTTP\/1.1 \d{3}/);
+    while (held.length) held.shift()!();
+    while (held.length < 4) await new Promise(resolve => setTimeout(resolve, 20));
+    while (held.length) held.shift()!();
+    expect((await Promise.all(steps)).map(answer => answer.status)).toEqual(Array(8).fill(200));
   });
 
   it('lets the login browser’s proxy reach a site on its own HTTPS port, and no other port', async () => {

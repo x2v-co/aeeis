@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.js';
+import { currentDbScope } from '../src/adapters/postgres-pool.js';
 import { RUN_PASS_HEADER } from '../src/credential-host-api.js';
 import {
   CredentialVault, FILL_LIMIT_REASON, InMemoryCredentialStore, totpCode, vaultCipher, type Credential, type RunUseContext, type SavedLogin,
@@ -220,6 +221,21 @@ describe('the credential host’s way into the API (§5.1)', () => {
       expect((await call('session', { credentialId: created.id, version: 1, session: saved() })).json()).toEqual({ ok: true });
       expect((await call('session/drop', { credentialId: created.id })).json()).toEqual({ ok: true });
       expect((await call('report', { credentialId: created.id, report: { action: 'secret_pattern_redacted', reason: '返回的页面里有 1 处被隐藏（github）' } })).json()).toEqual({ ok: true });
+    } finally { await server.close(); }
+  });
+
+  it('reads the vault in the pass’s tenant, so row security applies as for a person’s request', async () => {
+    const { server, vault, store, call } = app();
+    try {
+      const created = await vault.create(alice, login({ policy: { approval: 'auto' } }));
+      const scopes: unknown[] = [];
+      const get = store.get.bind(store);
+      store.get = async (tenantId, id) => { scopes.push(currentDbScope()); return get(tenantId, id); };
+      for (const [path, body] of [['open', {}], ['check', {}], ['fill', { field: 'username', origin: 'https://github.com/login' }], ['session/drop', {}], ['report', { report: { action: 'path_denied', reason: 'x' } }]] as const) {
+        expect((await call(path, { credentialId: created.id, ...body })).statusCode).toBe(200);
+      }
+      expect(scopes.length).toBeGreaterThanOrEqual(5);
+      expect(new Set(scopes.map(scope => JSON.stringify(scope)))).toEqual(new Set([JSON.stringify({ kind: 'tenant', tenantId: 'team-a' })]));
     } finally { await server.close(); }
   });
 

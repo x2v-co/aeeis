@@ -50,6 +50,8 @@ BROWSE_SECONDS = 180
 OPEN_SECONDS = 60
 CLOCK_SKEW = 60
 PASS_TTL = 15 * 60
+# The API's answer when the pass names a Run that is finished or not this requester's (src/credential-host-api.ts).
+RUN_ENDED = '这个 Run 已经结束了'
 
 
 def setting(name, default=None):
@@ -117,9 +119,10 @@ class Api:
         except urllib.error.HTTPError as error:
             try:
                 detail = json.loads(error.read(64 * 1024)).get('error', '')
-            except ValueError:
+            except (ValueError, AttributeError):
                 detail = ''
-            raise Refusal(403 if error.code in (401, 403) else 502, detail or f'密码库拒绝了（{error.code}）')
+            raise Refusal(403 if error.code in (401, 403) else 502, detail or f'密码库拒绝了（{error.code}）', api_status=error.code,
+                run_ended=error.code == 403 and detail == RUN_ENDED)
         except (urllib.error.URLError, OSError, ValueError):
             raise Refusal(502, '连不上 AEEIS')
 
@@ -147,8 +150,12 @@ class Browser:
         self.lines.put(None)
 
     def send(self, message):
-        self.child.stdin.write(json.dumps(message, ensure_ascii=False) + '\n')
-        self.child.stdin.flush()
+        try:
+            self.child.stdin.write(json.dumps(message, ensure_ascii=False) + '\n')
+            self.child.stdin.flush()
+        except (OSError, ValueError):
+            # The browser died (or its pipe was closed) since it was last seen alive.
+            raise Refusal(502, '登录浏览器停了')
 
     def receive(self, deadline):
         try:
@@ -214,8 +221,9 @@ class Host:
             try:
                 self.api.call('alive', token, {})
             except Refusal as refusal:
-                # The Run ended (or is not this requester's): its signed-in browsers go now, not at the idle sweep.
-                if refusal.status == 403:
+                # The Run ended (or is not this requester's): its signed-in browsers go now, not at the idle sweep. A
+                # wrong host token or an untrusted API hostname is this host's configuration, not the Run's end.
+                if refusal.extra.get('run_ended'):
                     self.end_run(claims['tenantId'], claims['runId'])
                 raise
             self.alive[token] = self.clock()
@@ -419,7 +427,7 @@ def handler_for(host):
                 else:
                     self.reply(404, {'error': 'not found'})
             except Refusal as refusal:
-                self.reply(refusal.status, {'error': str(refusal), **{k: v for k, v in refusal.extra.items() if k != 'claims'}})
+                self.reply(refusal.status, {'error': str(refusal), **{k: v for k, v in refusal.extra.items() if k not in ('claims', 'api_status', 'run_ended')}})
             except (ValueError, KeyError):
                 self.reply(400, {'error': '请求写得不对'})
     return Handler

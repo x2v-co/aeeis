@@ -5,6 +5,7 @@ its only way to the internet. HTTPS goes through CONNECT to port 443; plain HTTP
 (apt mirrors) is forwarded for port 80. Every decision is logged as one JSON line.
 """
 import asyncio
+import concurrent.futures
 import ipaddress
 import json
 import os
@@ -298,6 +299,11 @@ CREDENTIAL_PATHS = ('/browse', '/close')
 CREDENTIAL_MAX_REQUEST = 64 * 1024
 CREDENTIAL_MAX_RESPONSE = 16 * 1024 * 1024
 CREDENTIAL_SECONDS = 200
+# Login-browser steps wait on the credential host, up to CREDENTIAL_SECONDS each. They get threads of their own, so a
+# Run sending many at once cannot use up the default pool that DNS lookups for its egress and model relay share.
+CREDENTIAL_CALLS = 4
+credential_pool = concurrent.futures.ThreadPoolExecutor(max_workers=CREDENTIAL_CALLS, thread_name_prefix='credential')
+credential_waiting = {'count': 0}
 run_pass = {'value': None}
 
 
@@ -352,7 +358,14 @@ async def credential_forward(reader, writer):
     token = run_pass['value']
     if not token:
         return await credential_reply(writer, 503, {'error': '这个 Run 还没有用凭据的通行证'})
-    status, answer = await asyncio.get_running_loop().run_in_executor(None, credential_call, path, body, token)
+    # The credential host runs one step per login browser at a time anyway: more than a few queued is a Run in a loop.
+    if credential_waiting['count'] >= CREDENTIAL_CALLS * 2:
+        return await credential_reply(writer, 429, {'error': '登录浏览器的步骤排太多了，等前面的做完'})
+    credential_waiting['count'] += 1
+    try:
+        status, answer = await asyncio.get_running_loop().run_in_executor(credential_pool, credential_call, path, body, token)
+    finally:
+        credential_waiting['count'] -= 1
     log('credential', urlsplit(CREDENTIAL_HOST).hostname or '', CREDENTIAL_PORT, f'{path} {status}')
     writer.write(f'HTTP/1.1 {status} Forwarded\r\nContent-Type: application/json\r\nContent-Length: {len(answer)}\r\nConnection: close\r\n\r\n'.encode() + answer)
     try:

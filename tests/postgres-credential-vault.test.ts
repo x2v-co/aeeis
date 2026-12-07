@@ -92,7 +92,8 @@ describe('PostgreSQL credential vault (credential vault design §3, §4)', () =>
     cleanup.push(() => store.close());
     await store.init();
     let clock = Date.parse('2026-12-07T10:00:00Z');
-    const vault = new CredentialVault(store, { ownedBotIds: async () => ['bot-a'], now: () => new Date(clock) });
+    let told = 0;
+    const vault = new CredentialVault(store, { ownedBotIds: async () => ['bot-a'], now: () => new Date(clock), notifyOwner: async () => { told += 1; } });
     const raw = new pg.Pool({ connectionString: db.url }); cleanup.push(() => raw.end());
     const created = await vault.create(alice, { label: 'GitHub', origins: ['https://github.com'], username: 'alice@example.com', password: PASSWORD, policy: { approval: 'auto' } });
     const run = (runId: string) => ({ tenantId: 'team-a', runId, botId: 'bot-a', botOwner: 'alice', requester: 'alice' });
@@ -109,10 +110,11 @@ describe('PostgreSQL credential vault (credential vault design §3, §4)', () =>
     expect(await store.loadSession('team-a', created.id, new Date(clock).toISOString())).toBeUndefined();
     const PASSWORD2 = 'Changed-Pa55word';
 
-    // Ten Runs at once: exactly five password fills get through.
+    // Ten Runs at once: exactly five password fills get through, and the owner hears of the refusals exactly once.
     const results = await Promise.all(Array.from({ length: 10 }, (_, n) => vault.fillForHost(run(`run-${n}`), created.id, 'password', 'https://github.com/login')));
     expect(results.filter(result => result.ok)).toHaveLength(5);
     expect(results.filter(result => !result.ok && result.limited)).toHaveLength(5);
+    expect(told).toBe(1);
     const counted = await raw.query("SELECT state->>'action' AS action, count(*)::int AS n FROM aeeis_credential_uses WHERE state->>'field' = 'password' GROUP BY 1 ORDER BY 1");
     expect(counted.rows).toEqual([{ action: 'fill', n: 5 }, { action: 'fill_denied', n: 5 }]);
     clock += 61 * 60_000;

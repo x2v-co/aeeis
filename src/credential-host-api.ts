@@ -4,15 +4,19 @@
  * Run, its Bot, owner and group are read from the pass, never from the request; and the Run must still be running.
  *
  * The credential host checks the pass too, plus where the request came from (§5.1); the API checks it again so a
- * stolen host token alone opens nothing.
+ * stolen host token alone opens nothing. These routes are not under /api/, so they get no signed-in tenant: each vault
+ * call runs in the pass's tenant, and the database's row security applies as it does for a person's requests.
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { credentialFieldSchema, savedLoginSchema, type CredentialVault, type RunUseContext } from './credential-vault.js';
 import { credentialHostTokenMatches, RunPassProblem, type RunPassClaims } from './run-pass.js';
+import { withTenantScope } from './adapters/postgres-pool.js';
 
 export const CREDENTIAL_HOST_PREFIX = '/credential-host/';
 export const RUN_PASS_HEADER = 'x-aeeis-run-pass';
+/** The credential host ends a Run's login browsers on exactly this answer (credential-host/host.py RUN_ENDED). */
+export const RUN_ENDED_ERROR = '这个 Run 已经结束了';
 
 export interface CredentialHostApiDeps {
   vault: CredentialVault;
@@ -53,8 +57,8 @@ export function registerCredentialHostRoutes(app: FastifyInstance, deps: Credent
     if (!await deps.runActive(claims)) {
       // A pass for a Run that ended (or never was) is a refused use: recorded when it names a credential.
       const id = (request.body as { credentialId?: unknown } | undefined)?.credentialId;
-      if (typeof id === 'string') await deps.vault.reportForHost(run, id, { action: 'use_denied', reason: '这个 Run 已经结束了' }).catch(() => undefined);
-      await reply.code(403).send({ error: '这个 Run 已经结束了' });
+      if (typeof id === 'string') await withTenantScope(run.tenantId, () => deps.vault.reportForHost(run, id, { action: 'use_denied', reason: RUN_ENDED_ERROR })).catch(() => undefined);
+      await reply.code(403).send({ error: RUN_ENDED_ERROR });
       return undefined;
     }
     return run;
@@ -71,31 +75,31 @@ export function registerCredentialHostRoutes(app: FastifyInstance, deps: Credent
   app.post(`${CREDENTIAL_HOST_PREFIX}open`, { bodyLimit: 4 * 1024 }, async (request, reply) => {
     const run = await authenticate(request, reply);
     if (!run) return reply;
-    try { const body = bodies.open.parse(request.body); return await deps.vault.openForHost(run, body.credentialId); }
+    try { const body = bodies.open.parse(request.body); return await withTenantScope(run.tenantId, () => deps.vault.openForHost(run, body.credentialId)); }
     catch (error) { return failure(reply, error); }
   });
   app.post(`${CREDENTIAL_HOST_PREFIX}check`, { bodyLimit: 4 * 1024 }, async (request, reply) => {
     const run = await authenticate(request, reply);
     if (!run) return reply;
-    try { const body = bodies.open.parse(request.body); return await deps.vault.checkForHost(run, body.credentialId); }
+    try { const body = bodies.open.parse(request.body); return await withTenantScope(run.tenantId, () => deps.vault.checkForHost(run, body.credentialId)); }
     catch (error) { return failure(reply, error); }
   });
   app.post(`${CREDENTIAL_HOST_PREFIX}fill`, { bodyLimit: 8 * 1024 }, async (request, reply) => {
     const run = await authenticate(request, reply);
     if (!run) return reply;
-    try { const body = bodies.fill.parse(request.body); return await deps.vault.fillForHost(run, body.credentialId, body.field, body.origin); }
+    try { const body = bodies.fill.parse(request.body); return await withTenantScope(run.tenantId, () => deps.vault.fillForHost(run, body.credentialId, body.field, body.origin)); }
     catch (error) { return failure(reply, error); }
   });
   app.post(`${CREDENTIAL_HOST_PREFIX}session`, { bodyLimit: 1024 * 1024 }, async (request, reply) => {
     const run = await authenticate(request, reply);
     if (!run) return reply;
-    try { const body = bodies.session.parse(request.body); return await deps.vault.saveSessionForHost(run, body.credentialId, body.version, body.session); }
+    try { const body = bodies.session.parse(request.body); return await withTenantScope(run.tenantId, () => deps.vault.saveSessionForHost(run, body.credentialId, body.version, body.session)); }
     catch (error) { return failure(reply, error); }
   });
   app.post(`${CREDENTIAL_HOST_PREFIX}session/drop`, { bodyLimit: 4 * 1024 }, async (request, reply) => {
     const run = await authenticate(request, reply);
     if (!run) return reply;
-    try { const body = bodies.open.parse(request.body); await deps.vault.dropSessionsForHost(run, body.credentialId); return { ok: true }; }
+    try { const body = bodies.open.parse(request.body); await withTenantScope(run.tenantId, () => deps.vault.dropSessionsForHost(run, body.credentialId)); return { ok: true }; }
     catch (error) { return failure(reply, error); }
   });
   app.post(`${CREDENTIAL_HOST_PREFIX}report`, { bodyLimit: 8 * 1024 }, async (request, reply) => {
@@ -103,7 +107,7 @@ export function registerCredentialHostRoutes(app: FastifyInstance, deps: Credent
     if (!run) return reply;
     try {
       const body = bodies.report.parse(request.body);
-      await deps.vault.reportForHost(run, body.credentialId, body.report);
+      await withTenantScope(run.tenantId, () => deps.vault.reportForHost(run, body.credentialId, body.report));
       // §8: a value where it should not have been means a layer leaked. The operators hear of it; never the value.
       const action = (body.report as { action?: unknown }).action;
       if (action === 'leak_redacted') console.warn(JSON.stringify({ protocol: 'aeeis-credential-leak/1', tenantId: run.tenantId, runId: run.runId, credentialId: body.credentialId }));

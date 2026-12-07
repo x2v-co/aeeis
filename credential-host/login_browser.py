@@ -352,10 +352,16 @@ class LoginBrowser:
         """What goes back to the model: address, title, text and a screenshot, all through the redaction table."""
         out = {}
         hits = []
+        try:
+            title, body, unread = *self.settled_text(), None
+        except Exception as error:
+            title, body, unread = '', '', error
+        # The address is read once the page settled, so it names the same page as the title and text.
         out['url'], found = self.table.redact(self.page.url)
         hits.extend(found)
         try:
-            title, body = self.settled_text()
+            if unread:
+                raise unread
             out['title'], found = self.table.redact(title[:300])
             hits.extend(found)
             out['text'], found = self.table.redact(body[:TEXT_LIMIT * 2])
