@@ -121,6 +121,7 @@ class LoginBrowser:
         self.filled = []  # element handles typed into, painted over in screenshots
         self.restored = False
         self.before_login = None  # the cookies as they were when a password was first typed
+        self.blocked = {}  # rule -> refusals this browse; the first is reported at once, the rest in one line at the end
 
     # -- lifecycle ------------------------------------------------------------------------------------------------
 
@@ -168,10 +169,19 @@ class LoginBrowser:
         request = route.request
         rule = vault_checks.is_blocked(self.credential['blockedPaths'], request.url, request.method, self.credential['origins'])
         if rule:
-            self.report('path_denied', f'挡住的页面：{rule}', origin=vault_checks.origin_of(request.url))
+            # A page polling a blocked address must not turn into one record and one round trip per request.
+            self.blocked[rule] = self.blocked.get(rule, 0) + 1
+            if self.blocked[rule] == 1:
+                self.report('path_denied', f'挡住的页面：{rule}', origin=vault_checks.origin_of(request.url))
             route.abort('blockedbyclient')
             return
         route.continue_()
+
+    def report_blocked(self):
+        for rule, count in self.blocked.items():
+            if count > 1:
+                self.report('path_denied', f'挡住的页面：{rule}（这一步里又挡了 {count - 1} 次）')
+        self.blocked = {}
 
     def report(self, action, reason, **extra):
         ask({'need': 'report', 'report': {'action': action, 'reason': reason[:300], **{k: v for k, v in extra.items() if v}}})
@@ -246,6 +256,13 @@ class LoginBrowser:
         url = message.get('url')
         result = {'restoredSession': False}
         password_from = None
+        self.blocked = {}
+        try:
+            return self._browse(message, steps, url, result, password_from, PlaywrightError)
+        finally:
+            self.report_blocked()
+
+    def _browse(self, message, steps, url, result, password_from, PlaywrightError):
         try:
             self.recheck()
             if url:
@@ -301,7 +318,8 @@ class LoginBrowser:
 
     def save_if_logged_in(self, start_url):
         cookies = self.context.cookies()
-        if not vault_checks.looks_logged_in(start_url, self.page.url, self.password_box() is not None, len(cookies)):
+        changed = bool(vault_checks.login_cookies(self.before_login or [], cookies))
+        if not vault_checks.looks_logged_in(start_url, self.page.url, self.password_box() is not None, len(cookies), changed):
             return False
         origin = vault_checks.origin_of(self.page.url)
         if origin not in self.credential['origins']:

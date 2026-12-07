@@ -203,6 +203,7 @@ class Host:
             claims = verify_pass(token, self.public_key, self.clock())
             if len(self.verified) > 2000:
                 self.verified.clear()
+                self.alive.clear()
             self.verified[token] = claims
         elif claims['exp'] <= self.clock():
             raise Refusal(403, '通行证过期了')
@@ -210,7 +211,13 @@ class Host:
             raise Refusal(403, '请求不是从通行证上写的那台沙箱主机来的', claims=claims)
         seen = self.alive.get(token)
         if seen is None or self.clock() - seen > ALIVE_SECONDS:
-            self.api.call('alive', token, {})
+            try:
+                self.api.call('alive', token, {})
+            except Refusal as refusal:
+                # The Run ended (or is not this requester's): its signed-in browsers go now, not at the idle sweep.
+                if refusal.status == 403:
+                    self.end_run(claims['tenantId'], claims['runId'])
+                raise
             self.alive[token] = self.clock()
         return claims
 
@@ -234,21 +241,28 @@ class Host:
                 self.deny(token, credential_id, str(refusal))
             raise
         key = (claims['tenantId'], claims['runId'], credential_id)
-        browser = self.browser_for(key, token, credential_id)
-        with browser.lock:
-            browser.used = time.monotonic()
-            try:
-                answer = self.run(browser, token, credential_id, {'op': 'browse', 'url': body.get('url'), 'steps': body.get('steps') or [], 'screenshot': body.get('screenshot', True)})
-            except BaseException:
-                # Whatever stopped this browse, the browser may be mid-conversation: it cannot be trusted with the next
-                # one, and there is nothing to wait for.
-                self.discard(key, kill=True)
-                raise
-            # A refused re-check means the owner took the permission back, or the credential is frozen or gone:
-            # the login browser closes (section 5.3).
-            if answer.get('revoked'):
-                self.discard(key)
-            return answer
+        for _ in range(3):
+            browser = self.browser_for(key, token, credential_id)
+            with browser.lock:
+                # While this request waited for the lock, the browser may have failed, been closed or been replaced.
+                with self.lock:
+                    current = self.browsers.get(key) is browser and browser.child.poll() is None
+                if not current:
+                    continue
+                browser.used = time.monotonic()
+                try:
+                    answer = self.run(browser, token, credential_id, {'op': 'browse', 'url': body.get('url'), 'steps': body.get('steps') or [], 'screenshot': body.get('screenshot', True)})
+                except BaseException:
+                    # Whatever stopped this browse, the browser may be mid-conversation: it cannot be trusted with the
+                    # next one, and there is nothing to wait for.
+                    self.discard(key, browser, kill=True)
+                    raise
+                # A refused re-check means the owner took the permission back, or the credential is frozen or gone:
+                # the login browser closes (section 5.3).
+                if answer.get('revoked'):
+                    self.discard(key, browser)
+                return answer
+        raise Refusal(503, '登录浏览器一直在换，稍后再试')
 
     def browser_for(self, key, token, credential_id):
         """The Run's open browser for this credential, or a new one. Only the lookup holds the host-wide lock; the API
@@ -333,24 +347,47 @@ class Host:
             print(json.dumps({'protocol': 'aeeis-credential-host/1', 'warning': f'{path} failed', 'status': refusal.status}), flush=True)
             return {}
 
-    def discard(self, key, kill=False):
+    def discard(self, key, browser, kill=False):
+        """Ends this browser, and forgets it only if it is still the one stored for the key: a newer browser another
+        request opened meanwhile is left alone."""
         with self.lock:
-            browser = self.browsers.pop(key, None)
-        if browser:
-            browser.kill() if kill else browser.close()
+            if self.browsers.get(key) is browser:
+                del self.browsers[key]
+        browser.kill() if kill else browser.close()
+
+    def close_idle(self, key, browser, older_than=None):
+        """Closes a browser only while no browse holds it: the close never lands in the middle of a conversation."""
+        if not browser.lock.acquire(blocking=older_than is None):
+            return
+        try:
+            if older_than is not None and time.monotonic() - browser.used <= older_than:
+                return
+            self.discard(key, browser)
+        finally:
+            browser.lock.release()
+
+    def end_run(self, tenant_id, run_id):
+        with self.lock:
+            ending = [(key, browser) for key, browser in self.browsers.items() if key[0] == tenant_id and key[1] == run_id]
+        for key, browser in ending:
+            # A browse of this Run may hold the lock; it is ending anyway, so kill rather than wait.
+            self.discard(key, browser, kill=True)
 
     def close_session(self, token, address, body):
         credential_id = body.get('session')
         claims = self.admit(token, address)
-        self.discard((claims['tenantId'], claims['runId'], credential_id))
+        key = (claims['tenantId'], claims['runId'], credential_id)
+        with self.lock:
+            browser = self.browsers.get(key)
+        if browser:
+            self.close_idle(key, browser)
         return {'closed': True}
 
     def reap(self):
-        now = time.monotonic()
         with self.lock:
-            idle = [key for key, browser in self.browsers.items() if now - browser.used > self.idle_seconds and not browser.lock.locked()]
-        for key in idle:
-            self.discard(key)
+            browsers = list(self.browsers.items())
+        for key, browser in browsers:
+            self.close_idle(key, browser, older_than=self.idle_seconds)
 
 
 def handler_for(host):

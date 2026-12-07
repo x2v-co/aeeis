@@ -94,7 +94,8 @@ made = login_cookies(v["before"], v["after"])
 print(json.dumps([sorted(c["name"] for c in made), earliest_expiry(made, ["https://github.com"], now), earliest_expiry(v["after"], ["https://github.com"], now),
   earliest_expiry([v["after"][0]], ["https://github.com"], now), earliest_expiry([v["after"][1]], ["https://github.com"], now),
   looks_logged_in("https://github.com/login", "https://github.com/", False, 3), looks_logged_in("https://github.com/login", "https://github.com/login?x=1", False, 3),
-  looks_logged_in("https://github.com/login", "https://github.com/", True, 3), looks_logged_in("https://github.com/login", "https://github.com/", False, 0)]))`, {
+  looks_logged_in("https://github.com/login", "https://github.com/", True, 3), looks_logged_in("https://github.com/login", "https://github.com/", False, 0),
+  looks_logged_in("https://app.example.com/", "https://app.example.com/", False, 3, True), looks_logged_in("https://app.example.com/", "https://app.example.com/", False, 3, False)]))`, {
       now,
       before: [{ name: '_octo', domain: '.github.com', path: '/', value: 'a', expires: now + 30_000_000 }, { name: 'user_session', domain: 'github.com', path: '/', value: 'anon', expires: -1 }],
       after: [
@@ -112,6 +113,8 @@ print(json.dumps([sorted(c["name"] for c in made), earliest_expiry(made, ["https
       // Only session cookies: no end. Only short ones: the login really is short.
       null, now + 1800,
       true, false, false, false,
+      // A single-page app that stays on its address: the cookies the login set say it worked.
+      true, false,
     ]);
   });
 });
@@ -283,6 +286,42 @@ describe('host.py (§5.1, §5.3)', () => {
     allowed = true;
     await post(port, '/browse', { session: credential, url: 'https://github.com/', steps: [] }, { 'x-aeeis-run-pass': pass });
     expect(calls.filter(call => call.path === 'open')).toHaveLength(2);
+  });
+});
+
+describe('host.py keeps its browsers straight (§5.1, §5.3)', () => {
+  it('ends only the browser that failed, never closes one mid-browse, and ends a finished Run’s browsers at once', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aeeis-credential-host-'));
+    writeFileSync(join(dir, 'stub_browser.py'), STUB_BROWSER);
+    const result = py(`import host, time
+class Api:
+    def call(self, path, token, body):
+        if path == 'alive' and token == 'ended':
+            raise host.Refusal(403, '这个 Run 已经结束了')
+        return {'ok': True, 'credential': {'version': 1}} if path == 'open' else {}
+h = host.Host(b'x' * 32, Api(), {'s': ['127.0.0.1']}, ['python3', '-I', '-u', json.load(sys.stdin)], idle_seconds=0)
+key1, key2 = ('t', 'run-1', 'c1'), ('t', 'run-2', 'c1')
+first = h.browser_for(key1, 'p', 'c1')
+second = host.Browser(h.command, key1); second.send({'op': 'open', 'credential': {}}); second.receive(time.monotonic() + 10)
+h.browsers[key1] = second
+h.discard(key1, first, kill=True)
+out = {'replacedKept': h.browsers.get(key1) is second and second.child.poll() is None, 'failedEnded': first.child.poll() is not None}
+second.lock.acquire()
+time.sleep(0.05)
+h.reap()
+out['busyKept'] = h.browsers.get(key1) is second
+second.lock.release()
+h.reap()
+out['idleClosed'] = key1 not in h.browsers
+other = h.browser_for(key2, 'p', 'c1')
+h.verified['ended'] = {'tenantId': 't', 'runId': 'run-2', 'host': 's', 'exp': time.time() + 600}
+try:
+    h.admit('ended', '127.0.0.1')
+except host.Refusal as refusal:
+    out['refused'] = refusal.status
+out['endedGone'] = key2 not in h.browsers and other.child.poll() is not None
+print(json.dumps(out))`, join(dir, 'stub_browser.py'));
+    expect(result).toEqual({ replacedKept: true, failedEnded: true, busyKept: true, idleClosed: true, refused: 403, endedGone: true });
   });
 });
 

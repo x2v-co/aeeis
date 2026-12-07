@@ -100,6 +100,15 @@ describe('what the credential host gets from the vault (§5.2–5.4, §8)', () =
     expect(JSON.stringify(uses)).not.toContain(PASSWORD);
   });
 
+  it('says a credential deleted between the check and the fill is gone, not that it logged in too often', async () => {
+    const { vault, store, told } = setup();
+    const created = await vault.create(alice, login({ policy: { approval: 'auto' } }));
+    const recordFill = store.recordFill.bind(store);
+    store.recordFill = async (...args) => { await vault.remove(alice, created.id); return recordFill(...args); };
+    expect(await vault.fillForHost(run(), created.id, 'password', 'https://github.com/login')).toEqual({ ok: false, needsApproval: false, reason: '没有这条凭据' });
+    expect(told).toHaveLength(0);
+  });
+
   it('follows RFC 6238', () => {
     expect(totpCode(SEED, 59_000)).toBe('287082');
     expect(totpCode(SEED, 1_111_111_109_000)).toBe('081804');

@@ -281,10 +281,11 @@ def earliest_expiry(cookies, origins, now):
     return max(times) if times else None
 
 
-def looks_logged_in(start_url, current_url, password_visible, cookie_count):
-    """After a password was typed: the page moved off the login page, no password box is showing, cookies exist."""
+def looks_logged_in(start_url, current_url, password_visible, cookie_count, cookies_changed=False):
+    """After a password was typed: no password box is showing, cookies exist, and either the page moved off the login
+    page or the login set cookies (single-page apps often sign in without leaving the address)."""
     try:
         moved = urlsplit(start_url)[:3] != urlsplit(current_url)[:3]
     except ValueError:
         moved = False
-    return moved and not password_visible and cookie_count > 0
+    return (moved or cookies_changed) and not password_visible and cookie_count > 0

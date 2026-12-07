@@ -364,6 +364,7 @@ export interface CredentialChange {
   dropSessions?: boolean;
 }
 
+export type FillOutcome = 'ok' | 'limited' | 'gone';
 export interface CredentialStore {
   init?(): Promise<void>;
   list(tenantId: string, ownerKind: Credential['ownerKind'], ownerId: string): Promise<Credential[]>;
@@ -395,10 +396,10 @@ export interface CredentialStore {
   dropSessions(tenantId: string, id: string): Promise<void>;
   /**
    * Records a password fill unless `limit` of them already happened since `since`, across all Runs (§5.2). Counted and
-   * written under the credential's lock, so two Runs at once cannot both take the last one. False means refused; a
-   * `fill_denied` is recorded instead.
+   * written under the credential's lock, so two Runs at once cannot both take the last one. `limited` records a
+   * `fill_denied` instead; `gone` records nothing (the credential was deleted meanwhile).
    */
-  recordFill(use: CredentialUse, limit: number, since: string, denied: CredentialUse): Promise<boolean>;
+  recordFill(use: CredentialUse, limit: number, since: string, denied: CredentialUse): Promise<FillOutcome>;
   close?(): Promise<void>;
 }
 
@@ -545,14 +546,14 @@ export class InMemoryCredentialStore implements CredentialStore {
   dropSessions(tenantId: string, id: string): Promise<void> {
     return this.serial(async () => { this.sessionRows.delete(this.key(tenantId, id)); });
   }
-  recordFill(use: CredentialUse, limit: number, since: string, denied: CredentialUse): Promise<boolean> {
+  recordFill(use: CredentialUse, limit: number, since: string, denied: CredentialUse): Promise<FillOutcome> {
     return this.serial(async () => {
       const row = this.rows.get(this.key(use.tenantId, use.credentialId));
-      if (!row) return false;
+      if (!row) return 'gone' as const;
       const recent = this.useRows.filter(item => item.use.tenantId === use.tenantId && item.use.credentialId === use.credentialId && item.use.action === 'fill' && item.use.field === 'password' && item.use.at >= since).length;
       const allowed = recent < limit;
       this.pushUse(allowed ? use : denied, row);
-      return allowed;
+      return allowed ? 'ok' as const : 'limited' as const;
     });
   }
   /** Tests: whether saved logins are at rest for a credential. */
@@ -782,16 +783,16 @@ export class PostgresCredentialStore implements CredentialStore {
   async dropSessions(tenantId: string, id: string): Promise<void> {
     await this.transaction(tenantId, id, async client => { await client.query('DELETE FROM aeeis_credential_sessions WHERE tenant_id=$1 AND credential_id=$2', [tenantId, id]); });
   }
-  async recordFill(use: CredentialUse, limit: number, since: string, denied: CredentialUse): Promise<boolean> {
+  async recordFill(use: CredentialUse, limit: number, since: string, denied: CredentialUse): Promise<FillOutcome> {
     const parsed = credentialUseSchema.parse(use);
-    return this.transaction(parsed.tenantId, parsed.credentialId, async client => {
+    return this.transaction(parsed.tenantId, parsed.credentialId, async (client): Promise<FillOutcome> => {
       const owner = await this.ownerOf(client, parsed.tenantId, parsed.credentialId);
-      if (!owner) return false;
+      if (!owner) return 'gone';
       const count = await client.query<{ n: string }>(`SELECT count(*) AS n FROM aeeis_credential_uses WHERE tenant_id=$1 AND credential_id=$2 AND at >= $3
         AND state->>'action' = 'fill' AND state->>'field' = 'password'`, [parsed.tenantId, parsed.credentialId, since]);
       const allowed = Number(count.rows[0]?.n ?? 0) < limit;
       await insertUse(client, allowed ? parsed : denied, owner);
-      return allowed;
+      return allowed ? 'ok' : 'limited';
     });
   }
   async close(): Promise<void> { await this.pool.end(); }
@@ -1132,9 +1133,10 @@ export class CredentialVault {
     }
     const now = this.deps.now?.() ?? new Date();
     const since = new Date(now.getTime() - 60 * 60_000).toISOString();
-    const allowed = await this.store.recordFill(this.use(run, id, 'fill', 'ok', { origin: pageOrigin, field }), FILLS_PER_HOUR, since,
+    const outcome = await this.store.recordFill(this.use(run, id, 'fill', 'ok', { origin: pageOrigin, field }), FILLS_PER_HOUR, since,
       this.use(run, id, 'fill_denied', 'denied', { origin: pageOrigin, field, reason: FILL_LIMIT_REASON }));
-    if (!allowed) {
+    if (outcome === 'gone') return { ok: false, needsApproval: false, reason: '没有这条凭据' };
+    if (outcome === 'limited') {
       // Once per hour, not once per refusal: a Run stuck in a loop would otherwise send the owner one notice per try.
       const recent = await this.store.uses(run.tenantId, id, 200);
       const toldAlready = recent.slice(1).some(use => use.action === 'fill_denied' && use.reason === FILL_LIMIT_REASON && use.at >= since);
