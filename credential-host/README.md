@@ -25,7 +25,7 @@ API（`stack.env` 或 secrets）：
 | `AEEIS_RUN_PASS_KEY_FILE` | 32 字节 Ed25519 种子（`openssl rand -base64 32`），API 用它签通行证 |
 | `AEEIS_CREDENTIAL_HOST_TOKEN_FILE` | 凭据主机调用 API 用的令牌 |
 
-两样都配上、密码库也开着时，API 启动时打 `aeeis-credential-host-api/1`，带公钥。也可以 `node scripts/run-pass-key.mjs <key file>` 打出公钥。
+两样都配上、密码库也开着时，API 启动时打 `aeeis-credential-host-api/1`，带公钥。凭据主机调用 API 时用的主机名（`AEEIS_API_URL` 里的，比如 `aeeis-sg`）要加进 API 的 `AEEIS_TRUSTED_HOSTS`：`/credential-host/*` 和 Worker 的 `/internal/*` 一样，只接受内部主机名，公网主机名会得到 `403 Untrusted host`。也可以 `node scripts/run-pass-key.mjs <key file>` 打出公钥。
 
 沙箱配置（`sandbox.json`）：`"credentialHostUrl": "http://<凭据主机的 Tailscale 地址>:8743"`、`"credentialHostName": "aeeis-sandbox-2"`，要 `network: "proxied"`。
 
@@ -35,7 +35,7 @@ API（`stack.env` 或 secrets）：
 | --- | --- |
 | `AEEIS_RUN_PASS_PUBLIC_KEY` | 上面的公钥（base64） |
 | `AEEIS_CREDENTIAL_HOST_TOKEN` | 和 API 的同一个令牌 |
-| `AEEIS_API_URL` | API 的地址（经 Tailscale） |
+| `AEEIS_API_URL` | API 的地址（经 Tailscale）；它的主机名要在 API 的 `AEEIS_TRUSTED_HOSTS` 里 |
 | `AEEIS_SANDBOX_HOSTS` | `{"aeeis-sandbox-2": ["100.x.y.z"]}` |
 | `AEEIS_LOGIN_BROWSER_COMMAND` | 起一个登录浏览器的 argv（JSON）。生产上每个一个容器，见下 |
 | `AEEIS_CREDENTIAL_HOST_BIND` | 只绑 Tailscale 地址 |

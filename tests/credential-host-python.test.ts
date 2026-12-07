@@ -85,15 +85,34 @@ print(json.dumps({
     });
   });
 
-  it('keeps a login as long as its cookies say, and knows when a login worked', () => {
-    const result = py(`from vault_checks import earliest_expiry, looks_logged_in
+  it('keeps a login as long as the cookies the login set say, not a short-lived bot-check cookie, and knows when a login worked', () => {
+    const now = 1_800_000_000;
+    const result = py(`from vault_checks import earliest_expiry, login_cookies, looks_logged_in
 v = json.load(sys.stdin)
-print(json.dumps([earliest_expiry(v["cookies"], ["https://github.com"]), earliest_expiry([v["cookies"][0]], ["https://github.com"]),
+now = v["now"]
+made = login_cookies(v["before"], v["after"])
+print(json.dumps([sorted(c["name"] for c in made), earliest_expiry(made, ["https://github.com"], now), earliest_expiry(v["after"], ["https://github.com"], now),
+  earliest_expiry([v["after"][0]], ["https://github.com"], now), earliest_expiry([v["after"][1]], ["https://github.com"], now),
   looks_logged_in("https://github.com/login", "https://github.com/", False, 3), looks_logged_in("https://github.com/login", "https://github.com/login?x=1", False, 3),
   looks_logged_in("https://github.com/login", "https://github.com/", True, 3), looks_logged_in("https://github.com/login", "https://github.com/", False, 0)]))`, {
-      cookies: [{ domain: 'github.com', expires: -1 }, { domain: '.github.com', expires: 2_000_000_000 }, { domain: 'github.com', expires: 1_900_000_000 }, { domain: 'evil.test', expires: 100 }],
+      now,
+      before: [{ name: '_octo', domain: '.github.com', path: '/', value: 'a', expires: now + 30_000_000 }, { name: 'user_session', domain: 'github.com', path: '/', value: 'anon', expires: -1 }],
+      after: [
+        { name: 'user_session', domain: 'github.com', path: '/', value: 'signed-in', expires: -1 },
+        { name: '__cf_bm', domain: '.github.com', path: '/', value: 'b', expires: now + 1800 },
+        { name: 'logged_in', domain: '.github.com', path: '/', value: 'yes', expires: now + 20_000_000 },
+        { name: '_octo', domain: '.github.com', path: '/', value: 'a', expires: now + 30_000_000 },
+        { name: 'tracker', domain: 'evil.test', path: '/', value: 'x', expires: now + 100 },
+      ],
     });
-    expect(result).toEqual([1_900_000_000, null, true, false, false, false]);
+    expect(result).toEqual([
+      ['__cf_bm', 'logged_in', 'tracker', 'user_session'],
+      // The 30-minute bot-check cookie is ignored; the login cookie decides.
+      now + 20_000_000, now + 20_000_000,
+      // Only session cookies: no end. Only short ones: the login really is short.
+      null, now + 1800,
+      true, false, false, false,
+    ]);
   });
 });
 
@@ -136,6 +155,10 @@ for line in sys.stdin:
         say({"ok": True, "restored": bool(m.get("session"))}); opened = m
     elif m["op"] == "close":
         break
+    elif "hang" in m["url"]:
+        import time; time.sleep(60)
+    elif "garbage" in m["url"]:
+        sys.stdout.write("not json\\n"); sys.stdout.flush()
     else:
         check = ask({"need": "check"})
         if not check.get("ok"):
@@ -171,7 +194,7 @@ async function started(child: ChildProcess, pattern: string): Promise<void> {
 }
 
 describe('host.py (§5.1, §5.3)', () => {
-  async function harness(checkOk: () => boolean = () => true) {
+  async function harness(checkOk: () => boolean = () => true, sessionStatus = 200) {
     const calls: Array<{ path: string; body: any; pass: string | undefined; token: string | undefined }> = [];
     const api = createServer(async (request, response) => {
       const body = JSON.parse(await readBody(request) || '{}');
@@ -184,6 +207,7 @@ describe('host.py (§5.1, §5.3)', () => {
         fill: { ok: true, value: 'Sup3r-Secret-Pa55' }, report: { ok: true }, session: { ok: true }, 'session/drop': { ok: true },
       };
       response.setHeader('content-type', 'application/json');
+      if (path === 'session' && sessionStatus !== 200) { response.statusCode = sessionStatus; response.end(JSON.stringify({ error: 'A saved login is at most 512 KB' })); return; }
       response.end(JSON.stringify(answers[path] ?? {}));
     });
     const apiPort = await listen(api);
@@ -195,7 +219,7 @@ describe('host.py (§5.1, §5.3)', () => {
       env: {
         PATH: process.env.PATH!, AEEIS_RUN_PASS_PUBLIC_KEY: signer.publicKeyBase64(), AEEIS_CREDENTIAL_HOST_TOKEN: 'host-token-123', AEEIS_API_URL: `http://127.0.0.1:${apiPort}`,
         AEEIS_SANDBOX_HOSTS: JSON.stringify({ 'sandbox-a': ['127.0.0.1'], 'sandbox-b': ['100.64.0.99'] }), AEEIS_LOGIN_BROWSER_COMMAND: JSON.stringify(['python3', '-I', '-u', join(dir, 'stub_browser.py')]),
-        AEEIS_CREDENTIAL_HOST_BIND: '127.0.0.1', AEEIS_CREDENTIAL_HOST_PORT: String(port),
+        AEEIS_CREDENTIAL_HOST_BIND: '127.0.0.1', AEEIS_CREDENTIAL_HOST_PORT: String(port), AEEIS_LOGIN_BROWSE_SECONDS: '2',
       }, stdio: ['ignore', 'pipe', 'inherit'],
     });
     cleanup.push(() => child.kill());
@@ -231,6 +255,21 @@ describe('host.py (§5.1, §5.3)', () => {
     const asks = await post(port, '/browse', { session: `cred_${'0'.repeat(32)}`, url: 'https://github.com/' }, { 'x-aeeis-run-pass': signer.sign(subject()) });
     expect(asks).toEqual({ status: 409, body: { error: '这个 Bot 第一次用这条凭据，要主人允许', needsApproval: true } });
     expect((await post(port, '/browse', { session: '../etc', url: 'x' }, { 'x-aeeis-run-pass': signer.sign(subject()) })).status).toBe(400);
+  });
+
+  it('keeps a login that worked when saving it is refused, and closes a browser that hangs or talks nonsense', async () => {
+    const { calls, port, signer } = await harness(() => true, 400);
+    const pass = signer.sign(subject());
+    const worked = await post(port, '/browse', { session: credential, url: 'https://github.com/', steps: [] }, { 'x-aeeis-run-pass': pass });
+    expect(worked).toMatchObject({ status: 200, body: { result: { saved: false, typedLength: 17 } } });
+    const started = Date.now();
+    expect(await post(port, '/browse', { session: credential, url: 'https://github.com/hang', steps: [] }, { 'x-aeeis-run-pass': pass })).toEqual({ status: 504, body: { error: '登录浏览器太久没做完' } });
+    expect(Date.now() - started).toBeLessThan(8000);
+    expect(await post(port, '/browse', { session: credential, url: 'https://github.com/garbage', steps: [] }, { 'x-aeeis-run-pass': pass })).toEqual({ status: 502, body: { error: '登录浏览器说了看不懂的话' } });
+    // The hang reused the first browser and closed it, so the next browse opened a second one; the nonsense closed that.
+    expect(calls.filter(call => call.path === 'open')).toHaveLength(2);
+    await post(port, '/browse', { session: credential, url: 'https://github.com/', steps: [] }, { 'x-aeeis-run-pass': pass });
+    expect(calls.filter(call => call.path === 'open')).toHaveLength(3);
   });
 
   it('closes the login browser when a re-check fails, so the next step opens a new one after the checks (§5.3)', async () => {
@@ -276,5 +315,22 @@ describe('the forwarder in the Run’s proxy (§5.1)', () => {
     expect(await post(forwardPort, '/browse', step)).toEqual({ status: 200, body: { result: { text: '[已隐藏：GitHub 工作号]' } } });
     expect(received).toEqual([{ path: '/browse', pass, body: JSON.stringify(step) }]);
     expect((await post(forwardPort, '/v1/messages', {})).status).toBe(403);
+  });
+
+  it('lets the login browser’s proxy reach a site on its own HTTPS port, and no other port', async () => {
+    const port = 20000 + Math.floor(Math.random() * 20000);
+    const child = spawn('python3', ['-I', '-u', join(process.cwd(), 'sandbox/proxy.py')], {
+      env: { PATH: process.env.PATH!, AEEIS_EGRESS_HOSTS: 'git.example.test', AEEIS_EGRESS_HOST_PORTS: 'git.example.test:8443', AEEIS_PROXY_PORT: String(port) }, stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    cleanup.push(() => child.kill());
+    await started(child, '"ready"');
+    const ask = (head: string) => new Promise<string>((resolve, reject) => {
+      const socket = netConnect(port, '127.0.0.1', () => socket.write(head));
+      let data = ''; socket.on('data', chunk => { data += chunk; }); socket.on('end', () => resolve(data)); socket.on('error', reject);
+      socket.setTimeout(5000, () => { socket.destroy(); resolve(data); });
+    });
+    expect(await ask('CONNECT git.example.test:9443 HTTP/1.1\r\n\r\n')).toMatch(/^HTTP\/1.1 403 Only HTTPS on port 443/);
+    // Past the port rule: refused later only because the test name does not resolve to a public address.
+    expect(await ask('CONNECT git.example.test:8443 HTTP/1.1\r\n\r\n')).not.toMatch(/Only HTTPS on port 443/);
   });
 });

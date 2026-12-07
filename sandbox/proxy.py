@@ -19,6 +19,8 @@ import urllib.request
 from urllib.parse import urlsplit
 
 ALLOWED = [host.strip().lower() for host in os.environ.get('AEEIS_EGRESS_HOSTS', '').split(',') if host.strip()]
+# HTTPS on another port, exactly per host (`git.example.com:8443`): the login browser's sites on their own ports.
+EXTRA_PORTS = {(item.rpartition(':')[0].strip().lower(), int(item.rpartition(':')[2])) for item in os.environ.get('AEEIS_EGRESS_HOST_PORTS', '').split(',') if item.rpartition(':')[2].strip().isdigit()}
 PORT = int(os.environ.get('AEEIS_PROXY_PORT', '3128'))
 RELAY_PORT = int(os.environ.get('AEEIS_RELAY_PORT', '3129'))
 RELAY_SOCKET = os.environ.get('AEEIS_RELAY_SOCKET', '/run/aeeis/relay.sock')
@@ -99,7 +101,7 @@ async def handle(reader, writer):
         host, _, port_text = target.rpartition(':')
         host = host.strip('[]')
         port = int(port_text) if port_text.isdigit() else 0
-        if port != 443:
+        if port != 443 and (host.lower().rstrip('.'), port) not in EXTRA_PORTS:
             log('deny', host, port, 'port')
             return await refuse(writer, 403, 'Only HTTPS on port 443 is allowed')
         rest = b''

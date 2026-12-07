@@ -106,7 +106,7 @@ describe('what the credential host gets from the vault (§5.2–5.4, §8)', () =
     expect(totpCode(SEED, 2_000_000_000_000)).toBe('279037');
   });
 
-  it('refuses the sixth password fill in an hour across Runs, tells the owner once per refusal, and counts again later (§5.2)', async () => {
+  it('refuses the sixth password fill in an hour across Runs, tells the owner once in the hour, and counts again later (§5.2)', async () => {
     const { vault, clock, told } = setup();
     const created = await vault.create(alice, login({ policy: { approval: 'auto' } }));
     for (let n = 0; n < 5; n += 1) {
@@ -118,6 +118,9 @@ describe('what the credential host gets from the vault (§5.2–5.4, §8)', () =
     expect(await vault.fillForHost(run({ runId: 'run-9' }), created.id, 'password', 'https://github.com/login')).toEqual({ ok: false, needsApproval: false, reason: FILL_LIMIT_REASON, limited: true });
     expect(told).toHaveLength(1);
     expect(told[0]!.message).toContain('GitHub 工作号');
+    // A Run that keeps trying is refused each time, but the owner hears of it once in the hour.
+    expect(await vault.fillForHost(run({ runId: 'run-9' }), created.id, 'password', 'https://github.com/login')).toMatchObject({ ok: false, limited: true });
+    expect(told).toHaveLength(1);
     expect((await vault.uses(alice, created.id, 1))[0]).toMatchObject({ action: 'fill_denied', field: 'password', reason: FILL_LIMIT_REASON, runId: 'run-9' });
     // An hour after the first one, one slot is free again.
     clock.at += 56 * 60_000;

@@ -1135,7 +1135,10 @@ export class CredentialVault {
     const allowed = await this.store.recordFill(this.use(run, id, 'fill', 'ok', { origin: pageOrigin, field }), FILLS_PER_HOUR, since,
       this.use(run, id, 'fill_denied', 'denied', { origin: pageOrigin, field, reason: FILL_LIMIT_REASON }));
     if (!allowed) {
-      await this.deps.notifyOwner?.(credential, `「${credential.label}」这一小时登录太多次：Bot 又要填密码，被拒绝了。很多网站会因为反复登录锁账号；看看是哪个 Run 一直在登录。`).catch(() => undefined);
+      // Once per hour, not once per refusal: a Run stuck in a loop would otherwise send the owner one notice per try.
+      const recent = await this.store.uses(run.tenantId, id, 200);
+      const toldAlready = recent.slice(1).some(use => use.action === 'fill_denied' && use.reason === FILL_LIMIT_REASON && use.at >= since);
+      if (!toldAlready) await this.deps.notifyOwner?.(credential, `「${credential.label}」这一小时登录太多次：Bot 又要填密码，被拒绝了。很多网站会因为反复登录锁账号；看看是哪个 Run 一直在登录。`).catch(() => undefined);
       return { ok: false, needsApproval: false, reason: FILL_LIMIT_REASON, limited: true };
     }
     return { ok: true, value: secret.password };

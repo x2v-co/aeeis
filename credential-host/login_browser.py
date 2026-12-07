@@ -19,6 +19,7 @@ table would hide are painted over in screenshots.
 import base64
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -94,6 +95,20 @@ PAINT_SCRIPT = """boxes => {
 UNPAINT_SCRIPT = "() => document.querySelectorAll('[data-aeeis-redaction]').forEach(el => el.remove())"
 
 
+def wait_for_port(port, child, seconds=10):
+    """Until the proxy accepts connections: Chromium's first request must not race its start."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if child.poll() is not None:
+            raise RuntimeError('the egress proxy did not start')
+        try:
+            socket.create_connection(('127.0.0.1', port), timeout=0.5).close()
+            return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError('the egress proxy did not start in time')
+
+
 class LoginBrowser:
     def __init__(self):
         self.playwright = None
@@ -105,6 +120,7 @@ class LoginBrowser:
         self.table = vault_checks.RedactionTable()
         self.filled = []  # element handles typed into, painted over in screenshots
         self.restored = False
+        self.before_login = None  # the cookies as they were when a password was first typed
 
     # -- lifecycle ------------------------------------------------------------------------------------------------
 
@@ -113,14 +129,17 @@ class LoginBrowser:
         self.credential = message['credential']
         for item in message.get('redact', []):
             self.table.add(item['label'], item['value'])
-        hosts = sorted({vault_checks.origin_of(origin).split('://', 1)[1].split(':')[0] for origin in self.credential['origins']} | set(self.credential.get('auxiliaryHosts', [])))
+        sites = [vault_checks.urlsplit(origin) for origin in self.credential['origins']]
+        hosts = sorted({site.hostname for site in sites} | set(self.credential.get('auxiliaryHosts', [])))
+        ports = sorted({f'{site.hostname}:{site.port}' for site in sites if site.port and site.port != 443})
         proxy = None
         if os.environ.get('AEEIS_LOGIN_EGRESS') != 'off':
-            # Only the credential's sites and the hosts they need, only public addresses (sandbox/proxy.py).
-            self.proxy = subprocess.Popen([sys.executable, '-I', '-u', PROXY], env={'PATH': os.environ.get('PATH', ''), 'AEEIS_EGRESS_HOSTS': ','.join(hosts), 'AEEIS_PROXY_PORT': str(PROXY_PORT)},
+            # Only the credential's sites (on their own ports) and the hosts they need, only public addresses (sandbox/proxy.py).
+            self.proxy = subprocess.Popen([sys.executable, '-I', '-u', PROXY], env={'PATH': os.environ.get('PATH', ''), 'AEEIS_EGRESS_HOSTS': ','.join(hosts),
+                'AEEIS_EGRESS_HOST_PORTS': ','.join(ports), 'AEEIS_PROXY_PORT': str(PROXY_PORT)},
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             proxy = {'server': f'http://127.0.0.1:{PROXY_PORT}'}
-            time.sleep(0.3)
+            wait_for_port(PROXY_PORT, self.proxy)
         self.playwright = sync_playwright().start()
         self.browser = self.playwright.chromium.launch(headless=True, args=['--no-sandbox', '--disable-dev-shm-usage'], **({'proxy': proxy} if proxy else {}))
         session = message.get('session')
@@ -180,6 +199,8 @@ class LoginBrowser:
         if reason:
             self.report('fill_denied', reason, origin=vault_checks.origin_of(self.page.url), field=field)
             raise Refused('没填：' + reason, reason)
+        if field == 'password' and self.before_login is None:
+            self.before_login = self.context.cookies()
         answer = ask({'need': 'fill', 'field': field, 'origin': self.page.url})
         if 'value' not in answer:
             raise Refused('没填：' + answer.get('reason', '密码库拒绝了'), answer.get('reason'))
@@ -234,7 +255,8 @@ class LoginBrowser:
                     raise Refused(f'这个页面被挡住了（{rule}）')
                 response = self.page.goto(url, wait_until='load')
                 result['status'] = response.status if response else None
-            if self.restored:
+            # A saved login is judged once a page of the credential's own site is showing, not on about:blank.
+            if self.restored and vault_checks.origin_of(self.page.url) in self.credential['origins']:
                 self.restored = False
                 if self.password_box():
                     # The site ended the saved login: drop it and sign in again (section 5.4).
@@ -285,7 +307,9 @@ class LoginBrowser:
         if origin not in self.credential['origins']:
             return False
         state = self.context.storage_state()
-        expiry = vault_checks.earliest_expiry(state.get('cookies', []), self.credential['origins'])
+        made = vault_checks.login_cookies(self.before_login or [], state.get('cookies', []))
+        self.before_login = None
+        expiry = vault_checks.earliest_expiry(made, self.credential['origins'], time.time())
         session = {'origin': origin, 'state': state, 'savedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             **({'expiresAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(expiry))} if expiry else {})}
         return bool(ask({'need': 'save', 'session': session}).get('ok'))

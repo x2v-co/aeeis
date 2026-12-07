@@ -246,19 +246,39 @@ class RedactionTable:
 # Saved logins (design section 5.4)
 
 
-def earliest_expiry(cookies, origins):
-    """The earliest expiry (seconds since the epoch) among cookies for the credential's hosts; None when they are all
-    session cookies. The site decides how long a login lasts, not us."""
+SHORT_COOKIE_SECONDS = 3600
+
+
+def cookie_key(cookie):
+    return (cookie.get('name'), str(cookie.get('domain', '')).lower(), cookie.get('path'))
+
+
+def login_cookies(before, after):
+    """The cookies the login set: new ones, and ones whose value changed since the password was typed."""
+    old = {cookie_key(cookie): cookie.get('value') for cookie in before}
+    return [cookie for cookie in after if old.get(cookie_key(cookie), object()) != cookie.get('value')]
+
+
+def earliest_expiry(cookies, origins, now):
+    """When a saved login stops working (section 5.4: the site decides, not us). `cookies` are the ones the login set.
+
+    The earliest expiry among them on the credential's hosts, ignoring ones that last under an hour (CSRF and bot-check
+    cookies are reissued on every visit and say nothing about the login). If every one of them is that short, the
+    login really is: the latest of them. None when they are all session cookies.
+    """
     hosts = {urlsplit(origin).hostname for origin in origins}
     times = []
     for cookie in cookies:
         domain = str(cookie.get('domain', '')).lstrip('.').lower()
         expires = cookie.get('expires')
-        if not domain or not isinstance(expires, (int, float)) or expires <= 0:
+        if not domain or isinstance(expires, bool) or not isinstance(expires, (int, float)) or expires <= 0:
             continue
         if any(host == domain or host.endswith('.' + domain) for host in hosts):
             times.append(expires)
-    return min(times) if times else None
+    lasting = [value for value in times if value >= now + SHORT_COOKIE_SECONDS]
+    if lasting:
+        return min(lasting)
+    return max(times) if times else None
 
 
 def looks_logged_in(start_url, current_url, password_visible, cookie_count):

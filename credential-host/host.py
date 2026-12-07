@@ -28,6 +28,7 @@ import base64
 import binascii
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -46,6 +47,7 @@ CREDENTIAL_ID = re.compile(r'^cred_[a-f0-9]{32}$')
 MAX_BODY = 64 * 1024
 ALIVE_SECONDS = 5
 BROWSE_SECONDS = 180
+OPEN_SECONDS = 60
 CLOCK_SKEW = 60
 PASS_TTL = 15 * 60
 
@@ -135,16 +137,40 @@ class Browser:
         self.used = time.monotonic()
         self.credential_version = 1
         self.child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        # Lines are read on their own thread, so a deadline can end a wait on a browser that stopped answering.
+        self.lines = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.child.stdout:
+            self.lines.put(line)
+        self.lines.put(None)
 
     def send(self, message):
         self.child.stdin.write(json.dumps(message, ensure_ascii=False) + '\n')
         self.child.stdin.flush()
 
-    def receive(self):
-        line = self.child.stdout.readline()
-        if not line:
+    def receive(self, deadline):
+        try:
+            line = self.lines.get(timeout=max(0.0, deadline - time.monotonic()))
+        except queue.Empty:
+            raise Refusal(504, '登录浏览器太久没做完')
+        if line is None:
             raise Refusal(502, '登录浏览器停了')
-        return json.loads(line)
+        try:
+            message = json.loads(line)
+        except ValueError:
+            raise Refusal(502, '登录浏览器说了看不懂的话')
+        if not isinstance(message, dict):
+            raise Refusal(502, '登录浏览器说了看不懂的话')
+        return message
+
+    def kill(self):
+        self.child.kill()
+        try:
+            self.child.wait(timeout=5)
+        except Exception:
+            pass
 
     def close(self):
         try:
@@ -152,13 +178,19 @@ class Browser:
             self.child.wait(timeout=10)
         except Exception:
             self.child.kill()
+            try:
+                self.child.wait(timeout=5)
+            except Exception:
+                pass
 
 
 class Host:
-    def __init__(self, public_key, api, sandbox_hosts, command, idle_seconds=300, max_browsers=8, clock=time.time):
+    def __init__(self, public_key, api, sandbox_hosts, command, idle_seconds=300, max_browsers=8, clock=time.time, browse_seconds=BROWSE_SECONDS):
         self.public_key, self.api, self.sandbox_hosts, self.command = public_key, api, sandbox_hosts, command
+        self.browse_seconds = browse_seconds
         self.idle_seconds, self.max_browsers, self.clock = idle_seconds, max_browsers, clock
         self.browsers = {}
+        self.opening = {}  # key -> lock held while that browser is being opened
         self.lock = threading.Lock()
         self.verified = {}
         self.alive = {}
@@ -207,8 +239,10 @@ class Host:
             browser.used = time.monotonic()
             try:
                 answer = self.run(browser, token, credential_id, {'op': 'browse', 'url': body.get('url'), 'steps': body.get('steps') or [], 'screenshot': body.get('screenshot', True)})
-            except Refusal:
-                self.discard(key)
+            except BaseException:
+                # Whatever stopped this browse, the browser may be mid-conversation: it cannot be trusted with the next
+                # one, and there is nothing to wait for.
+                self.discard(key, kill=True)
                 raise
             # A refused re-check means the owner took the permission back, or the credential is frozen or gone:
             # the login browser closes (section 5.3).
@@ -217,35 +251,54 @@ class Host:
             return answer
 
     def browser_for(self, key, token, credential_id):
+        """The Run's open browser for this credential, or a new one. Only the lookup holds the host-wide lock; the API
+        call and the start hold a lock of this key alone, so a slow open stalls no other Run."""
         with self.lock:
             browser = self.browsers.get(key)
             if browser and browser.child.poll() is None:
                 return browser
-            if len(self.browsers) >= self.max_browsers:
+            self.browsers.pop(key, None)
+            if key not in self.opening and len(self.browsers) + len(self.opening) >= self.max_browsers:
                 raise Refusal(503, '登录浏览器都在用，稍后再试')
-            opened = self.api.call('open', token, {'credentialId': credential_id})
-            if not opened.get('ok'):
-                raise Refusal(409 if opened.get('needsApproval') else 403, opened.get('reason', '不能用这条凭据'), needsApproval=bool(opened.get('needsApproval')))
-            browser = Browser(self.command, key)
-            # A login is saved under the version it was made with; a password changed meanwhile drops it (API side).
-            browser.credential_version = opened['credential']['version']
+            gate = self.opening.setdefault(key, threading.Lock())
+        with gate:
+            with self.lock:
+                browser = self.browsers.get(key)
+                if browser and browser.child.poll() is None:
+                    return browser
+            try:
+                browser = self.start(token, credential_id, key)
+                with self.lock:
+                    self.browsers[key] = browser
+                return browser
+            finally:
+                with self.lock:
+                    if self.opening.get(key) is gate:
+                        del self.opening[key]
+
+    def start(self, token, credential_id, key):
+        opened = self.api.call('open', token, {'credentialId': credential_id})
+        if not opened.get('ok'):
+            raise Refusal(409 if opened.get('needsApproval') else 403, opened.get('reason', '不能用这条凭据'), needsApproval=bool(opened.get('needsApproval')))
+        browser = Browser(self.command, key)
+        # A login is saved under the version it was made with; a password changed meanwhile drops it (API side).
+        browser.credential_version = opened['credential']['version']
+        try:
             browser.send({'op': 'open', 'credential': opened['credential'], 'session': opened.get('session'), 'redact': opened.get('redact', [])})
-            started = browser.receive()
-            if not started.get('ok'):
-                browser.close()
+            if not browser.receive(time.monotonic() + OPEN_SECONDS).get('ok'):
                 raise Refusal(502, '登录浏览器没打开')
-            self.browsers[key] = browser
-            return browser
+        except BaseException:
+            browser.kill()
+            raise
+        return browser
 
     def run(self, browser, token, credential_id, message):
         """Sends one browse and answers what the browser asks until it is done."""
         browser.send(message)
-        deadline = time.monotonic() + BROWSE_SECONDS
+        deadline = time.monotonic() + self.browse_seconds
         revoked = False
         while True:
-            if time.monotonic() > deadline:
-                raise Refusal(504, '登录浏览器太久没做完')
-            line = browser.receive()
+            line = browser.receive(deadline)
             need = line.get('need')
             if need is None:
                 if 'result' in line:
@@ -260,23 +313,31 @@ class Host:
                 filled = self.api.call('fill', token, {'credentialId': credential_id, 'field': line.get('field'), 'origin': str(line.get('origin', ''))[:2000]})
                 browser.send({'value': filled['value']} if filled.get('ok') else {'reason': filled.get('reason', '密码库拒绝了')})
                 del filled
+            # A record, a saved login or dropping one that fails is not a reason to fail the step: the login worked.
             elif need == 'report':
-                self.api.call('report', token, {'credentialId': credential_id, 'report': line.get('report')})
+                self.quietly('report', token, {'credentialId': credential_id, 'report': line.get('report')})
                 browser.send({})
             elif need == 'save':
-                saved = self.api.call('session', token, {'credentialId': credential_id, 'version': browser.credential_version, 'session': line.get('session')})
+                saved = self.quietly('session', token, {'credentialId': credential_id, 'version': browser.credential_version, 'session': line.get('session')})
                 browser.send({'ok': bool(saved.get('ok'))})
             elif need == 'drop':
-                self.api.call('session/drop', token, {'credentialId': credential_id})
+                self.quietly('session/drop', token, {'credentialId': credential_id})
                 browser.send({})
             else:
                 browser.send({'error': 'unknown need'})
 
-    def discard(self, key):
+    def quietly(self, path, token, body):
+        try:
+            return self.api.call(path, token, body)
+        except Refusal as refusal:
+            print(json.dumps({'protocol': 'aeeis-credential-host/1', 'warning': f'{path} failed', 'status': refusal.status}), flush=True)
+            return {}
+
+    def discard(self, key, kill=False):
         with self.lock:
             browser = self.browsers.pop(key, None)
         if browser:
-            browser.close()
+            browser.kill() if kill else browser.close()
 
     def close_session(self, token, address, body):
         credential_id = body.get('session')
@@ -338,7 +399,8 @@ def main():
     sandbox_hosts = json.loads(setting('AEEIS_SANDBOX_HOSTS', '{}'))
     default_command = [sys.executable, '-I', '-u', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'login_browser.py')]
     command = json.loads(setting('AEEIS_LOGIN_BROWSER_COMMAND', 'null')) or default_command
-    host = Host(public_key, Api(api_url, token), sandbox_hosts, command, int(setting('AEEIS_LOGIN_BROWSER_IDLE_SECONDS', '300')), int(setting('AEEIS_LOGIN_BROWSERS_MAX', '8')))
+    host = Host(public_key, Api(api_url, token), sandbox_hosts, command, int(setting('AEEIS_LOGIN_BROWSER_IDLE_SECONDS', '300')), int(setting('AEEIS_LOGIN_BROWSERS_MAX', '8')),
+        browse_seconds=int(setting('AEEIS_LOGIN_BROWSE_SECONDS', str(BROWSE_SECONDS))))
 
     def reaper():
         while True:
