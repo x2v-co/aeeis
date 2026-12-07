@@ -89,6 +89,7 @@ import { prepareDatabaseSecurity } from './database-security.js';
 import { JsonDeviceSessionRepository, PostgresDeviceSessionRepository, type DeviceSessionRepository } from './device-sessions.js';
 import { JsonUiEventCountStore, PostgresUiEventCountStore, type UiEventCountStore } from './ui-event-counts.js';
 import { takeVaultEnvironment, vaultFromEnv } from './credential-vault.js';
+import { parseRunPassSeed, RunPassSigner, takeCredentialHostEnvironment, type RunPassClaims } from './run-pass.js';
 import { JsonPersonalMemoryStore, PersonalMemories, PostgresPersonalMemoryStore, type PersonalMemoryStore } from './personal-memories.js';
 import { ChannelMemories } from './channel-memory.js';
 import { JsonMemoryProposalQueue, PostgresMemoryProposalQueue, type MemoryProposalQueue } from './memory-proposals.js';
@@ -106,6 +107,8 @@ import { JsonMemberRemovalStore, MemberRemovals, forgetInBrain, PostgresMemberRe
 loadFileEnvironment();
 // The vault's master key leaves process.env before anything can spawn a child that would inherit it.
 const vaultEnvironment = takeVaultEnvironment(process.env);
+// So do the Run pass key and the credential host's token (stage 6a-2).
+const credentialHostEnvironment = takeCredentialHostEnvironment(process.env);
 validateRuntimeConfig();
 // Before any store opens: once a key is configured nothing is written in plaintext.
 const databaseSecurity = await prepareDatabaseSecurity();
@@ -375,6 +378,20 @@ const credentialSetup = await vaultFromEnv(vaultEnvironment, {
   ownedBotIds: async scope => (await ownedBots.list(scope)).filter(bot => !bot.retiredAt && bot.owner === scope.owner && bot.tenantId === scope.tenantId).map(bot => bot.id),
 });
 if (credentialSetup.vault) console.log(JSON.stringify({ protocol: 'aeeis-credential-vault/1', enabled: true }));
+// Stage 6a-2: the credential host's way in. It needs the vault, the pass key and the host's token; the public key is
+// logged so the credential host can be configured with it (it is not a secret).
+const runPassSigner = credentialHostEnvironment.passKey ? new RunPassSigner(parseRunPassSeed(credentialHostEnvironment.passKey)) : undefined;
+const FINISHED_RUN = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
+const credentialHost = credentialSetup.vault && runPassSigner && credentialHostEnvironment.hostToken ? {
+  token: credentialHostEnvironment.hostToken,
+  verifyPass: (token: string) => runPassSigner.verify(token),
+  runActive: async (claims: RunPassClaims) => {
+    // Read as the person the Run works for: a pass naming someone else's Run finds nothing.
+    const run = await withTenantScope(claims.tenantId, () => repository.get(claims.runId, { owner: claims.requester, tenantId: claims.tenantId })).catch(() => undefined);
+    return Boolean(run && !FINISHED_RUN.has(run.status));
+  },
+} : undefined;
+if (credentialHost) console.log(JSON.stringify({ protocol: 'aeeis-credential-host-api/1', enabled: true, runPassPublicKey: runPassSigner!.publicKeyBase64() }));
 // People already on the list are active members, and a listed operator is an administrator.
 await withSystemScope(() => tenantMembers.syncListed());
 const domain = new AeeisService(domainStore, projectionTargets, roomMemberships, new MemberDirectory(tenantMembers, principalDirectory), ownedBots);
@@ -765,6 +782,7 @@ try {
     memories: personalMemories,
     memoryProposals: memoryProposalQueue,
     credentials: credentialSetup.vault ? { vault: credentialSetup.vault } : { disabledReason: credentialSetup.disabledReason },
+    ...(credentialHost ? { credentialHost } : {}),
     memberRemovals,
     ...(localToolkit ? { releaseMachines: (scope: { owner: string; tenantId: string }) => localToolkit!.releasePrincipal(scope.owner, scope.tenantId) } : {}),
     ...(mailer ? { mailer } : {}),

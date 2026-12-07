@@ -14,6 +14,8 @@ import socket
 import ssl
 import sys
 import time
+import urllib.error
+import urllib.request
 from urllib.parse import urlsplit
 
 ALLOWED = [host.strip().lower() for host in os.environ.get('AEEIS_EGRESS_HOSTS', '').split(',') if host.strip()]
@@ -285,8 +287,87 @@ async def relay(reader, writer):
                 pass
 
 
+# Credential forwarder (credential vault design section 5.1). The Run's browser tool sends login-browser steps here;
+# they go on to the credential host with this Run's pass, which the API delivered over the control socket. No value
+# passes this way: the credential host types it, and what comes back has been through its redaction table.
+CREDENTIAL_HOST = os.environ.get('AEEIS_CREDENTIAL_HOST_URL', '').rstrip('/')
+CREDENTIAL_PORT = int(os.environ.get('AEEIS_CREDENTIAL_PORT', '3130'))
+CREDENTIAL_PATHS = ('/browse', '/close')
+CREDENTIAL_MAX_REQUEST = 64 * 1024
+CREDENTIAL_MAX_RESPONSE = 16 * 1024 * 1024
+CREDENTIAL_SECONDS = 200
+run_pass = {'value': None}
+
+
+async def credential_reply(writer, code, body):
+    data = json.dumps(body, ensure_ascii=False).encode()
+    writer.write(f'HTTP/1.1 {code} {"OK" if code == 200 else "Refused"}\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n'.encode() + data)
+    try:
+        await writer.drain()
+    finally:
+        writer.close()
+
+
+def credential_call(path, body, token):
+    request = urllib.request.Request(CREDENTIAL_HOST + path, data=body, method='POST', headers={'Content-Type': 'application/json', 'X-Aeeis-Run-Pass': token})
+    try:
+        with urllib.request.urlopen(request, timeout=CREDENTIAL_SECONDS) as response:
+            return response.status, response.read(CREDENTIAL_MAX_RESPONSE)
+    except urllib.error.HTTPError as error:
+        return error.code, error.read(64 * 1024)
+    except (urllib.error.URLError, OSError):
+        return 502, json.dumps({'error': '连不上凭据主机'}).encode()
+
+
+async def credential_forward(reader, writer):
+    try:
+        head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 30)
+    except Exception:
+        writer.close()
+        return
+    lines = head.decode('latin-1').split('\r\n')
+    try:
+        method, target, _ = lines[0].split(' ', 2)
+    except ValueError:
+        return await credential_reply(writer, 400, {'error': 'Bad request'})
+    headers = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(':')
+        if name:
+            headers[name.strip().lower()] = value.strip()
+    path = target.split('?')[0]
+    if method != 'POST' or path not in CREDENTIAL_PATHS:
+        log('deny', 'credential', CREDENTIAL_PORT, f'path {path[:80]}')
+        return await credential_reply(writer, 403, {'error': 'Only login-browser steps are forwarded'})
+    length = headers.get('content-length', '')
+    if not length.isdigit() or not 0 < int(length) <= CREDENTIAL_MAX_REQUEST:
+        return await credential_reply(writer, 400, {'error': 'Content-Length is required'})
+    try:
+        body = await asyncio.wait_for(reader.readexactly(int(length)), 30)
+    except Exception:
+        writer.close()
+        return
+    token = run_pass['value']
+    if not token:
+        return await credential_reply(writer, 503, {'error': '这个 Run 还没有用凭据的通行证'})
+    status, answer = await asyncio.get_running_loop().run_in_executor(None, credential_call, path, body, token)
+    log('credential', urlsplit(CREDENTIAL_HOST).hostname or '', CREDENTIAL_PORT, f'{path} {status}')
+    writer.write(f'HTTP/1.1 {status} Forwarded\r\nContent-Type: application/json\r\nContent-Length: {len(answer)}\r\nConnection: close\r\n\r\n'.encode() + answer)
+    try:
+        await writer.drain()
+    finally:
+        writer.close()
+
+
 def relay_command(message):
     action = message.get('action')
+    if action == 'pass':
+        # The API's newest pass for this Run (it renews them while the Run runs). Not a secret: see section 5.1.
+        token = message.get('pass')
+        if not isinstance(token, str) or not token.startswith('aeeis-pass.1.') or len(token) > 4096:
+            return {'error': 'bad pass'}
+        run_pass['value'] = token
+        return {'stored': True}
     if action == 'open':
         upstream = urlsplit(message['upstream'])
         if upstream.scheme != 'https' and not ALLOW_HTTP:
@@ -337,7 +418,11 @@ async def main():
     previews = [await asyncio.start_server(forward_to(target, port), '0.0.0.0', port) for port in ports]
     relays = []
     if os.environ.get('AEEIS_RELAY') == '1':
-        relays = [await asyncio.start_server(relay, '0.0.0.0', RELAY_PORT, limit=MAX_HEADER), await asyncio.start_unix_server(relay_control, RELAY_SOCKET)]
+        relays.append(await asyncio.start_server(relay, '0.0.0.0', RELAY_PORT, limit=MAX_HEADER))
+    if CREDENTIAL_HOST:
+        relays.append(await asyncio.start_server(credential_forward, '0.0.0.0', CREDENTIAL_PORT, limit=MAX_HEADER))
+    if relays:
+        relays.append(await asyncio.start_unix_server(relay_control, RELAY_SOCKET))
     log('ready', ','.join(ALLOWED) or '(none)', PORT)
     async with server:
         await asyncio.gather(server.serve_forever(), *[item.serve_forever() for item in [*previews, *relays]])

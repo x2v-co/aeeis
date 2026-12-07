@@ -96,6 +96,7 @@ import type { Mailer } from '../mail/smtp-mailer.js';
 import { sendInviteMail } from '../mail/invite-mail.js';
 import { MemoryProblem, PersonalMemories, memorySecretKind, rememberedText } from '../personal-memories.js';
 import { CredentialProblem, type CredentialVault } from '../credential-vault.js';
+import { CREDENTIAL_HOST_PREFIX, registerCredentialHostRoutes, type CredentialHostApiDeps } from '../credential-host-api.js';
 import { CHANNEL_PENDING_LIMIT, MEMORY_PROPOSAL_MAX_TOKENS, MEMORY_PROPOSAL_SYSTEM, MemoryProposer, type ChannelProposalPort, type MemoryProposalQueue } from '../memory-proposals.js';
 import { starterBot } from '../starter-bots.js';
 import { InMemoryTenantMemberStore, MemberProblem, TenantMembers, canNameMembers, displayNameSchema, isTenantAdmin } from '../tenant-members.js';
@@ -123,6 +124,8 @@ interface Options { /** Sends invite mails (SMTP). Without it the inviting page 
   memoryProposals?: MemoryProposalQueue;
   /** The credential vault (stage 6a), or why it is off: no PostgreSQL, or no AEEIS_VAULT_KEY_FILE. */
   credentials?: { vault: CredentialVault } | { disabledReason: string };
+  /** Stage 6a-2: the routes the credential host calls, on when the vault is on and a host token and pass key are set. */
+  credentialHost?: Omit<CredentialHostApiDeps, 'vault'>;
   /** Releases every Bot computer one person holds, when they are suspended (stage 4b). Returns how many. */
   releaseMachines?: (scope: Ownership) => Promise<number>;
   /** Removing members (stage 4c): the grace period, the background deletion and the groups handed over. Without it
@@ -639,7 +642,7 @@ export function buildApp(options: Options) {
     const savedSiteRoute = request.method === 'GET' && route === '/saved-site/:runId/:ticket/*';
     const runLinkNavigation = request.method === 'GET' && (route === '/share/:token' || route === '/runs/:id' || route === '/threads/:id' || route === '/privacy' || (googleSignIn !== undefined && route === GOOGLE_CALLBACK_PATH))
       && request.headers['sec-fetch-mode'] === 'navigate' && request.headers['sec-fetch-dest'] !== 'iframe';
-    if (!isTrustedHost(host, route.startsWith('/internal/'))) return reply.code(403).send({ error: 'Untrusted host' });
+    if (!isTrustedHost(host, route.startsWith('/internal/') || route.startsWith(CREDENTIAL_HOST_PREFIX))) return reply.code(403).send({ error: 'Untrusted host' });
     // A saved site runs as an opaque origin, so its own module scripts and styles arrive with Origin: null.
     if (request.headers.origin && !savedSiteRoute) {
       const origin = request.headers.origin.trim();
@@ -1461,6 +1464,7 @@ export function buildApp(options: Options) {
     try { await vault().revokeGrant(conversationScope(request), request.params.id, request.params.grantId); return reply.code(204).send(); }
     catch (error) { return credentialFailure(reply, error); }
   });
+  if (options.credentialHost && options.credentials && 'vault' in options.credentials) registerCredentialHostRoutes(app, { ...options.credentialHost, vault: options.credentials.vault });
   app.get('/api/members', async request => {
     const principal = principalOf(request);
     const admin = isTenantAdmin(principal);

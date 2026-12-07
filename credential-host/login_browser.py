@@ -1,0 +1,350 @@
+"""One login browser (credential vault design sections 5.1-5.4): one credential, one Run, its own container.
+
+It speaks JSON lines with host.py on stdin and stdout. host.py sends `open`, then `browse` as often as the Run asks,
+then `close`. While a `browse` runs, this side asks host.py for what only the API may decide, one line each, and waits
+for the answer line:
+
+  {"need": "check"}                                     checks 1 and 2 again, before every step
+  {"need": "fill", "field": "password", "origin": ...}  a value, after checks 3 and 4 passed on this page
+  {"need": "report", "report": {...}}                   a refusal or something hidden
+  {"need": "save", "session": {...}}                    a login worked: keep it
+  {"need": "drop"}                                      a saved login no longer works
+
+and ends with {"result": {...}} or {"error": "...", "reason": "..."}.
+
+What it never offers: evaluating script for the model, reading an input's value, a CDP port (Playwright talks to
+Chromium over a pipe). Text and screenshots pass the redaction table before they leave; filled inputs and anything the
+table would hide are painted over in screenshots.
+"""
+import base64
+import json
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import vault_checks  # noqa: E402
+
+PROXY = os.environ.get('AEEIS_LOGIN_PROXY_SCRIPT', '/opt/aeeis/proxy.py')
+PROXY_PORT = int(os.environ.get('AEEIS_LOGIN_PROXY_PORT', '3128'))
+STEP_TIMEOUT_MS = 30000
+TEXT_LIMIT = 4000
+MAX_STEPS = 30
+PROTOCOL_OUT = sys.stdout
+# Nothing else may write to the protocol stream: Playwright and Chromium chatter goes to stderr.
+sys.stdout = sys.stderr
+
+
+class Refused(Exception):
+    def __init__(self, message, reason=None):
+        super().__init__(message)
+        self.reason = reason or message
+
+
+def send(message):
+    PROTOCOL_OUT.write(json.dumps(message, ensure_ascii=False) + '\n')
+    PROTOCOL_OUT.flush()
+
+
+def ask(message):
+    send(message)
+    line = sys.stdin.readline()
+    if not line:
+        raise SystemExit(0)
+    return json.loads(line)
+
+
+ATTRS_SCRIPT = """el => ({
+  tag: el.tagName, type: el.getAttribute('type') || '', autocomplete: el.getAttribute('autocomplete') || '',
+  inputmode: el.getAttribute('inputmode') || '', maxlength: el.getAttribute('maxlength') || '',
+  editable: !el.disabled && !el.readOnly
+})"""
+
+# Leaf-ish elements with their own text and where they are, for painting over what the redaction table would hide.
+TEXT_BOXES_SCRIPT = """() => {
+  const out = [];
+  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode() && out.length < 5000) {
+    const node = walker.currentNode;
+    if (!node.textContent || node.textContent.trim().length < 8 || !node.parentElement) continue;
+    const range = document.createRange(); range.selectNodeContents(node);
+    for (const r of range.getClientRects()) if (r.width && r.height) out.push({ text: node.textContent, x: r.x + scrollX, y: r.y + scrollY, w: r.width, h: r.height });
+  }
+  for (const el of document.querySelectorAll('input, textarea')) {
+    const value = el.value || '';
+    if (value.length < 8) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width && r.height) out.push({ text: value, x: r.x + scrollX, y: r.y + scrollY, w: r.width, h: r.height });
+  }
+  return out;
+}"""
+
+PAINT_SCRIPT = """boxes => {
+  const layer = document.createElement('div');
+  layer.setAttribute('data-aeeis-redaction', '');
+  layer.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none';
+  for (const b of boxes) {
+    const d = document.createElement('div');
+    d.style.cssText = `position:absolute;left:${b.x - 2}px;top:${b.y - 2}px;width:${b.w + 4}px;height:${b.h + 4}px;background:#000`;
+    layer.appendChild(d);
+  }
+  (document.body || document.documentElement).appendChild(layer);
+}"""
+UNPAINT_SCRIPT = "() => document.querySelectorAll('[data-aeeis-redaction]').forEach(el => el.remove())"
+
+
+class LoginBrowser:
+    def __init__(self):
+        self.playwright = None
+        self.browser = None
+        self.context = None
+        self.page = None
+        self.proxy = None
+        self.credential = None
+        self.table = vault_checks.RedactionTable()
+        self.filled = []  # element handles typed into, painted over in screenshots
+        self.restored = False
+
+    # -- lifecycle ------------------------------------------------------------------------------------------------
+
+    def open(self, message):
+        from playwright.sync_api import sync_playwright
+        self.credential = message['credential']
+        for item in message.get('redact', []):
+            self.table.add(item['label'], item['value'])
+        hosts = sorted({vault_checks.origin_of(origin).split('://', 1)[1].split(':')[0] for origin in self.credential['origins']} | set(self.credential.get('auxiliaryHosts', [])))
+        proxy = None
+        if os.environ.get('AEEIS_LOGIN_EGRESS') != 'off':
+            # Only the credential's sites and the hosts they need, only public addresses (sandbox/proxy.py).
+            self.proxy = subprocess.Popen([sys.executable, '-I', '-u', PROXY], env={'PATH': os.environ.get('PATH', ''), 'AEEIS_EGRESS_HOSTS': ','.join(hosts), 'AEEIS_PROXY_PORT': str(PROXY_PORT)},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            proxy = {'server': f'http://127.0.0.1:{PROXY_PORT}'}
+            time.sleep(0.3)
+        self.playwright = sync_playwright().start()
+        self.browser = self.playwright.chromium.launch(headless=True, args=['--no-sandbox', '--disable-dev-shm-usage'], **({'proxy': proxy} if proxy else {}))
+        session = message.get('session')
+        self.context = self.browser.new_context(
+            viewport={'width': 1280, 'height': 800}, service_workers='block', accept_downloads=False,
+            **({'storage_state': session['state']} if session else {}))
+        self.restored = bool(session)
+        self.context.route('**/*', self._route)
+        self.page = self.context.new_page()
+        self.page.set_default_timeout(STEP_TIMEOUT_MS)
+        return {'ok': True, 'restored': self.restored}
+
+    def close(self):
+        for close in (lambda: self.context and self.context.close(), lambda: self.browser and self.browser.close(), lambda: self.playwright and self.playwright.stop()):
+            try:
+                close()
+            except Exception:
+                pass
+        if self.proxy:
+            self.proxy.kill()
+
+    # -- guards ---------------------------------------------------------------------------------------------------
+
+    def _route(self, route):
+        """blockedPaths (section 5.4) on every request the page makes, not only the address the model asked for."""
+        request = route.request
+        rule = vault_checks.is_blocked(self.credential['blockedPaths'], request.url, request.method, self.credential['origins'])
+        if rule:
+            self.report('path_denied', f'挡住的页面：{rule}', origin=vault_checks.origin_of(request.url))
+            route.abort('blockedbyclient')
+            return
+        route.continue_()
+
+    def report(self, action, reason, **extra):
+        ask({'need': 'report', 'report': {'action': action, 'reason': reason[:300], **{k: v for k, v in extra.items() if v}}})
+
+    def recheck(self):
+        answer = ask({'need': 'check'})
+        if not answer.get('ok'):
+            raise Refused('不能再用这条凭据了：' + answer.get('reason', ''), answer.get('reason'))
+
+    def _find(self, selector):
+        for frame in [self.page.main_frame, *[f for f in self.page.frames if f != self.page.main_frame]]:
+            handle = frame.query_selector(selector)
+            if handle:
+                return handle, frame
+        return None, None
+
+    def fill(self, field, selector):
+        """Checks 3 and 4, then the value from the API, typed straight into the input."""
+        handle, frame = self._find(selector)
+        if handle is None:
+            raise Refused(f'找不到输入框：{selector[:200]}')
+        attrs = handle.evaluate(ATTRS_SCRIPT)
+        attrs['visible'] = handle.is_visible()
+        reason = vault_checks.check_origins(self.page.url, frame.url, self.credential['origins']) or vault_checks.check_field(field, attrs)
+        if reason:
+            self.report('fill_denied', reason, origin=vault_checks.origin_of(self.page.url), field=field)
+            raise Refused('没填：' + reason, reason)
+        answer = ask({'need': 'fill', 'field': field, 'origin': self.page.url})
+        if 'value' not in answer:
+            raise Refused('没填：' + answer.get('reason', '密码库拒绝了'), answer.get('reason'))
+        handle.fill(answer['value'])
+        del answer
+        self.filled.append(handle)
+        return field
+
+    def password_box(self):
+        for handle in self.page.query_selector_all('input[type=password]'):
+            if handle.is_visible():
+                return handle
+        return None
+
+    def sign_in(self):
+        """Finds the boxes by autocomplete and type (section 5.2). Two-page logins: username, Enter, then password."""
+        user_selectors = ['input[autocomplete~=username]', 'input[type=email]', 'input[name*=user i]', 'input[name*=login i]', 'input[name*=email i]', 'input[id*=user i]', 'input[id*=login i]', 'input[id*=email i]']
+        password = self.password_box()
+        user = next((s for s in user_selectors if (h := self.page.query_selector(s)) and h.is_visible()), None)
+        if not password and not user:
+            raise Refused('找不到登录框；改用 fill_credential 指定输入框')
+        if user:
+            self.fill('username', user)
+            if not password:
+                self.page.press(user, 'Enter')
+                self.page.wait_for_selector('input[type=password]', state='visible', timeout=10000)
+        self.fill('password', 'input[type=password]:visible')
+        self.page.press('input[type=password]:visible', 'Enter')
+        self.page.wait_for_load_state('load')
+        if self.credential.get('hasTotp'):
+            code = self.page.query_selector('input[autocomplete~=one-time-code], input[inputmode=numeric]')
+            if code and code.is_visible():
+                self.recheck()
+                self.fill('totp', 'input[autocomplete~=one-time-code], input[inputmode=numeric]')
+                self.page.press('input[autocomplete~=one-time-code], input[inputmode=numeric]', 'Enter')
+                self.page.wait_for_load_state('load')
+
+    # -- one browse -----------------------------------------------------------------------------------------------
+
+    def browse(self, message):
+        from playwright.sync_api import Error as PlaywrightError
+        steps = message.get('steps', [])[:MAX_STEPS]
+        url = message.get('url')
+        result = {'restoredSession': False}
+        password_from = None
+        try:
+            self.recheck()
+            if url:
+                rule = vault_checks.is_blocked(self.credential['blockedPaths'], url, 'GET', self.credential['origins'])
+                if rule:
+                    self.report('path_denied', f'挡住的页面：{rule}', origin=vault_checks.origin_of(url))
+                    raise Refused(f'这个页面被挡住了（{rule}）')
+                response = self.page.goto(url, wait_until='load')
+                result['status'] = response.status if response else None
+            if self.restored:
+                self.restored = False
+                if self.password_box():
+                    # The site ended the saved login: drop it and sign in again (section 5.4).
+                    ask({'need': 'drop'})
+                    result['sessionExpired'] = True
+                    if not any(step.get('action') in ('fill_credential', 'sign_in') for step in steps):
+                        steps = [{'action': 'sign_in'}, *steps]
+                else:
+                    result['restoredSession'] = True
+            for step in steps:
+                self.recheck()
+                action = step.get('action')
+                if action == 'click':
+                    self.page.click(step['selector'])
+                elif action == 'type':
+                    self.page.fill(step['selector'], step['text'])
+                elif action == 'press':
+                    self.page.keyboard.press(step['key'])
+                elif action == 'wait':
+                    self.page.wait_for_selector(step['selector']) if step.get('selector') else self.page.wait_for_timeout(min(int(step.get('ms', 500)), 10000))
+                elif action == 'fill_credential':
+                    if step.get('field') == 'password' and password_from is None:
+                        password_from = self.page.url
+                    self.fill(step.get('field'), step['selector'])
+                elif action == 'sign_in':
+                    password_from = password_from or self.page.url
+                    self.sign_in()
+                else:
+                    raise Refused(f'登录浏览器不认识这一步：{str(action)[:40]}')
+            try:
+                self.page.wait_for_load_state('load', timeout=10000)
+            except PlaywrightError:
+                pass
+            if password_from:
+                result['loggedIn'] = self.save_if_logged_in(password_from)
+        except Refused as refused:
+            return {'error': str(refused)[:500], 'reason': refused.reason[:300], **self.view(False)}
+        except PlaywrightError as error:
+            return {'error': '浏览器这一步没做成：' + self.table.redact(str(error).split('\n')[0][:300])[0], **self.view(False)}
+        result.update(self.view(message.get('screenshot', True)))
+        return {'result': result}
+
+    def save_if_logged_in(self, start_url):
+        cookies = self.context.cookies()
+        if not vault_checks.looks_logged_in(start_url, self.page.url, self.password_box() is not None, len(cookies)):
+            return False
+        origin = vault_checks.origin_of(self.page.url)
+        if origin not in self.credential['origins']:
+            return False
+        state = self.context.storage_state()
+        expiry = vault_checks.earliest_expiry(state.get('cookies', []), self.credential['origins'])
+        session = {'origin': origin, 'state': state, 'savedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            **({'expiresAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(expiry))} if expiry else {})}
+        return bool(ask({'need': 'save', 'session': session}).get('ok'))
+
+    def view(self, screenshot):
+        """What goes back to the model: address, title, text and a screenshot, all through the redaction table."""
+        out = {}
+        hits = []
+        try:
+            for key, value in (('url', self.page.url), ('title', self.page.title()[:300])):
+                out[key], found = self.table.redact(value)
+                hits.extend(found)
+            body = self.page.inner_text('body') if self.page.query_selector('body') else ''
+            out['text'], found = self.table.redact(body[:TEXT_LIMIT * 2])
+            out['text'] = out['text'][:TEXT_LIMIT]
+            hits.extend(found)
+            if screenshot:
+                boxes = [box for box in self.page.evaluate(TEXT_BOXES_SCRIPT) if self.table.matches(box['text'])]
+                for handle in self.filled:
+                    try:
+                        rect = handle.bounding_box()
+                    except Exception:
+                        rect = None
+                    if rect:
+                        scroll = self.page.evaluate('() => [scrollX, scrollY]')
+                        boxes.append({'x': rect['x'] + scroll[0], 'y': rect['y'] + scroll[1], 'w': rect['width'], 'h': rect['height']})
+                self.page.evaluate(PAINT_SCRIPT, [{k: b[k] for k in ('x', 'y', 'w', 'h')} for b in boxes])
+                try:
+                    out['screenshot'] = base64.b64encode(self.page.screenshot(type='png')).decode()
+                finally:
+                    self.page.evaluate(UNPAINT_SCRIPT)
+        except Exception as error:
+            out['viewError'] = self.table.redact(str(error).split('\n')[0][:200])[0]
+        for kind, action in (('value', 'leak_redacted'), ('format', 'secret_pattern_redacted')):
+            found = [hit for hit in hits if hit['kind'] == kind]
+            if found:
+                names = ','.join(sorted({hit.get('name', hit['label']) for hit in found}))
+                self.report(action, f'返回的页面里有 {len(found)} 处被隐藏（{names}）'[:300], origin=vault_checks.origin_of(self.page.url))
+        out['hidden'] = len(hits)
+        return out
+
+
+def main():
+    browser = LoginBrowser()
+    try:
+        for line in sys.stdin:
+            message = json.loads(line)
+            op = message.get('op')
+            if op == 'open':
+                send(browser.open(message))
+            elif op == 'browse':
+                send(browser.browse(message))
+            elif op == 'close':
+                break
+            else:
+                send({'error': 'unknown op'})
+    finally:
+        browser.close()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,354 @@
+"""The credential host (credential vault design section 5.1): a separate machine that runs the login browsers, so no
+value is ever on a sandbox host. Standard library only.
+
+One request: `POST /browse` from a sandbox host's forwarder, with the Run's pass in `X-Aeeis-Run-Pass` and
+`{"session": "cred_...", "url": ..., "steps": [...]}`. Before anything happens:
+
+  1. the pass is signed by the API (Ed25519, public key only here) and not expired;
+  2. the request comes from the sandbox host the pass names (its Tailscale addresses, AEEIS_SANDBOX_HOSTS);
+  3. the API says the Run is still running (cached a few seconds).
+
+Then the login browser for this Run and credential is opened if it is not yet (the API runs checks 1 and 2 and hands
+over a saved login), and the steps go to it. Everything the browser asks for during the steps (a re-check before each
+step, a value after checks 3 and 4, a report, a login to save) is answered by calling the API with the same pass.
+
+`POST /close` with `{"session": ...}` closes that login browser. Browsers idle for AEEIS_LOGIN_BROWSER_IDLE_SECONDS
+close on their own.
+
+Settings (environment; `NAME_FILE` reads NAME from a file):
+  AEEIS_RUN_PASS_PUBLIC_KEY      base64 of the API's 32-byte Ed25519 public key (scripts/run-pass-key.mjs)
+  AEEIS_CREDENTIAL_HOST_TOKEN    the token the API expects from this host
+  AEEIS_API_URL                  where the API is, e.g. http://aeeis-sg:8080
+  AEEIS_SANDBOX_HOSTS            JSON: {"aeeis-sandbox-2": ["100.64.0.12"]}, each sandbox host's addresses
+  AEEIS_LOGIN_BROWSER_COMMAND    JSON argv that starts one login browser (default: login_browser.py here; production
+                                 runs each in its own container, see credential-host/README.md)
+  AEEIS_CREDENTIAL_HOST_BIND / _PORT   default 0.0.0.0:8743 (bind to the Tailscale address in production)
+"""
+import base64
+import binascii
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ed25519  # noqa: E402
+
+PASS_PREFIX = 'aeeis-pass.1'
+PASS_HEADER = 'X-Aeeis-Run-Pass'
+CREDENTIAL_ID = re.compile(r'^cred_[a-f0-9]{32}$')
+MAX_BODY = 64 * 1024
+ALIVE_SECONDS = 5
+BROWSE_SECONDS = 180
+CLOCK_SKEW = 60
+PASS_TTL = 15 * 60
+
+
+def setting(name, default=None):
+    path = os.environ.get(name + '_FILE')
+    if path:
+        with open(path, encoding='utf-8') as stream:
+            return stream.read().strip()
+    return os.environ.get(name, default)
+
+
+class Refusal(Exception):
+    def __init__(self, status, message, **extra):
+        super().__init__(message)
+        self.status, self.extra = status, extra
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Passes
+
+
+def b64url(text):
+    return base64.urlsafe_b64decode(text + '=' * (-len(text) % 4))
+
+
+def verify_pass(token, public_key, now=None):
+    """The claims of a pass the API signed, or Refusal. Mirrors verifyRunPass in src/run-pass.ts."""
+    now = time.time() if now is None else now
+    if not isinstance(token, str) or len(token) > 4096 or not token.startswith(PASS_PREFIX + '.'):
+        raise Refusal(403, '通行证格式不对')
+    rest = token[len(PASS_PREFIX) + 1:]
+    parts = rest.split('.')
+    if len(parts) != 2 or not re.fullmatch(r'[A-Za-z0-9_-]+', parts[0]) or not re.fullmatch(r'[A-Za-z0-9_-]{86}', parts[1]):
+        raise Refusal(403, '通行证格式不对')
+    try:
+        signature = b64url(parts[1])
+        claims = json.loads(b64url(parts[0]).decode('utf-8'))
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        raise Refusal(403, '通行证格式不对')
+    if not ed25519.verify(public_key, f'{PASS_PREFIX}.{parts[0]}'.encode(), signature):
+        raise Refusal(403, '通行证签名不对')
+    required = ('runId', 'tenantId', 'botId', 'botOwner', 'requester', 'host', 'iat', 'exp')
+    if not isinstance(claims, dict) or any(key not in claims for key in required):
+        raise Refusal(403, '通行证内容不对')
+    if not isinstance(claims['exp'], int) or not isinstance(claims['iat'], int) or claims['exp'] <= now:
+        raise Refusal(403, '通行证过期了')
+    if claims['iat'] > now + CLOCK_SKEW or claims['exp'] <= claims['iat'] or claims['exp'] - claims['iat'] > PASS_TTL:
+        raise Refusal(403, '通行证时间不对')
+    return claims
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The API
+
+
+class Api:
+    def __init__(self, url, token):
+        self.url, self.token = url.rstrip('/'), token
+
+    def call(self, path, run_pass, body):
+        request = urllib.request.Request(self.url + '/credential-host/' + path, data=json.dumps(body).encode(), method='POST',
+            headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.token, PASS_HEADER: run_pass})
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                return json.loads(response.read(2 * 1024 * 1024))
+        except urllib.error.HTTPError as error:
+            try:
+                detail = json.loads(error.read(64 * 1024)).get('error', '')
+            except ValueError:
+                detail = ''
+            raise Refusal(403 if error.code in (401, 403) else 502, detail or f'密码库拒绝了（{error.code}）')
+        except (urllib.error.URLError, OSError, ValueError):
+            raise Refusal(502, '连不上 AEEIS')
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Login browsers
+
+
+class Browser:
+    """One login browser process: one Run, one credential. One browse at a time."""
+
+    def __init__(self, command, key):
+        self.key = key
+        self.lock = threading.Lock()
+        self.used = time.monotonic()
+        self.credential_version = 1
+        self.child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+    def send(self, message):
+        self.child.stdin.write(json.dumps(message, ensure_ascii=False) + '\n')
+        self.child.stdin.flush()
+
+    def receive(self):
+        line = self.child.stdout.readline()
+        if not line:
+            raise Refusal(502, '登录浏览器停了')
+        return json.loads(line)
+
+    def close(self):
+        try:
+            self.send({'op': 'close'})
+            self.child.wait(timeout=10)
+        except Exception:
+            self.child.kill()
+
+
+class Host:
+    def __init__(self, public_key, api, sandbox_hosts, command, idle_seconds=300, max_browsers=8, clock=time.time):
+        self.public_key, self.api, self.sandbox_hosts, self.command = public_key, api, sandbox_hosts, command
+        self.idle_seconds, self.max_browsers, self.clock = idle_seconds, max_browsers, clock
+        self.browsers = {}
+        self.lock = threading.Lock()
+        self.verified = {}
+        self.alive = {}
+
+    # -- the three checks before anything (section 5.1) ---------------------------------------------------------
+
+    def admit(self, token, address):
+        claims = self.verified.get(token)
+        if claims is None:
+            claims = verify_pass(token, self.public_key, self.clock())
+            if len(self.verified) > 2000:
+                self.verified.clear()
+            self.verified[token] = claims
+        elif claims['exp'] <= self.clock():
+            raise Refusal(403, '通行证过期了')
+        if address not in self.sandbox_hosts.get(claims['host'], ()):
+            raise Refusal(403, '请求不是从通行证上写的那台沙箱主机来的', claims=claims)
+        seen = self.alive.get(token)
+        if seen is None or self.clock() - seen > ALIVE_SECONDS:
+            self.api.call('alive', token, {})
+            self.alive[token] = self.clock()
+        return claims
+
+    def deny(self, token, credential_id, reason):
+        """A refusal after the pass checked out is recorded as use_denied (section 5.1)."""
+        try:
+            self.api.call('report', token, {'credentialId': credential_id, 'report': {'action': 'use_denied', 'reason': reason[:300]}})
+        except Refusal:
+            pass
+
+    # -- browsing -------------------------------------------------------------------------------------------------
+
+    def browse(self, token, address, body):
+        credential_id = body.get('session')
+        if not isinstance(credential_id, str) or not CREDENTIAL_ID.match(credential_id):
+            raise Refusal(400, 'session 要写凭据代号（cred_…）')
+        try:
+            claims = self.admit(token, address)
+        except Refusal as refusal:
+            if 'claims' in refusal.extra:
+                self.deny(token, credential_id, str(refusal))
+            raise
+        key = (claims['tenantId'], claims['runId'], credential_id)
+        browser = self.browser_for(key, token, credential_id)
+        with browser.lock:
+            browser.used = time.monotonic()
+            try:
+                answer = self.run(browser, token, credential_id, {'op': 'browse', 'url': body.get('url'), 'steps': body.get('steps') or [], 'screenshot': body.get('screenshot', True)})
+            except Refusal:
+                self.discard(key)
+                raise
+            # A refused re-check means the owner took the permission back, or the credential is frozen or gone:
+            # the login browser closes (section 5.3).
+            if answer.get('revoked'):
+                self.discard(key)
+            return answer
+
+    def browser_for(self, key, token, credential_id):
+        with self.lock:
+            browser = self.browsers.get(key)
+            if browser and browser.child.poll() is None:
+                return browser
+            if len(self.browsers) >= self.max_browsers:
+                raise Refusal(503, '登录浏览器都在用，稍后再试')
+            opened = self.api.call('open', token, {'credentialId': credential_id})
+            if not opened.get('ok'):
+                raise Refusal(409 if opened.get('needsApproval') else 403, opened.get('reason', '不能用这条凭据'), needsApproval=bool(opened.get('needsApproval')))
+            browser = Browser(self.command, key)
+            # A login is saved under the version it was made with; a password changed meanwhile drops it (API side).
+            browser.credential_version = opened['credential']['version']
+            browser.send({'op': 'open', 'credential': opened['credential'], 'session': opened.get('session'), 'redact': opened.get('redact', [])})
+            started = browser.receive()
+            if not started.get('ok'):
+                browser.close()
+                raise Refusal(502, '登录浏览器没打开')
+            self.browsers[key] = browser
+            return browser
+
+    def run(self, browser, token, credential_id, message):
+        """Sends one browse and answers what the browser asks until it is done."""
+        browser.send(message)
+        deadline = time.monotonic() + BROWSE_SECONDS
+        revoked = False
+        while True:
+            if time.monotonic() > deadline:
+                raise Refusal(504, '登录浏览器太久没做完')
+            line = browser.receive()
+            need = line.get('need')
+            if need is None:
+                if 'result' in line:
+                    return {'result': line['result']}
+                return {'error': line.get('error', '登录浏览器没做成'), **({'reason': line['reason']} if line.get('reason') else {}),
+                    **{k: line[k] for k in ('url', 'title', 'text', 'screenshot', 'hidden') if k in line}, **({'revoked': True} if revoked else {})}
+            if need == 'check':
+                decision = self.api.call('check', token, {'credentialId': credential_id})
+                revoked = revoked or not decision.get('ok')
+                browser.send({'ok': bool(decision.get('ok')), **({'reason': decision.get('reason', '')} if not decision.get('ok') else {})})
+            elif need == 'fill':
+                filled = self.api.call('fill', token, {'credentialId': credential_id, 'field': line.get('field'), 'origin': str(line.get('origin', ''))[:2000]})
+                browser.send({'value': filled['value']} if filled.get('ok') else {'reason': filled.get('reason', '密码库拒绝了')})
+                del filled
+            elif need == 'report':
+                self.api.call('report', token, {'credentialId': credential_id, 'report': line.get('report')})
+                browser.send({})
+            elif need == 'save':
+                saved = self.api.call('session', token, {'credentialId': credential_id, 'version': browser.credential_version, 'session': line.get('session')})
+                browser.send({'ok': bool(saved.get('ok'))})
+            elif need == 'drop':
+                self.api.call('session/drop', token, {'credentialId': credential_id})
+                browser.send({})
+            else:
+                browser.send({'error': 'unknown need'})
+
+    def discard(self, key):
+        with self.lock:
+            browser = self.browsers.pop(key, None)
+        if browser:
+            browser.close()
+
+    def close_session(self, token, address, body):
+        credential_id = body.get('session')
+        claims = self.admit(token, address)
+        self.discard((claims['tenantId'], claims['runId'], credential_id))
+        return {'closed': True}
+
+    def reap(self):
+        now = time.monotonic()
+        with self.lock:
+            idle = [key for key, browser in self.browsers.items() if now - browser.used > self.idle_seconds and not browser.lock.locked()]
+        for key in idle:
+            self.discard(key)
+
+
+def handler_for(host):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status, body):
+            data = json.dumps(body, ensure_ascii=False).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            try:
+                length = int(self.headers.get('Content-Length') or 0)
+                if length <= 0 or length > MAX_BODY:
+                    raise Refusal(400, '请求太大或者是空的')
+                body = json.loads(self.rfile.read(length))
+                if not isinstance(body, dict):
+                    raise Refusal(400, '请求要是一个 JSON 对象')
+                token = self.headers.get(PASS_HEADER, '')
+                if self.path == '/browse':
+                    self.reply(200, host.browse(token, self.client_address[0], body))
+                elif self.path == '/close':
+                    self.reply(200, host.close_session(token, self.client_address[0], body))
+                else:
+                    self.reply(404, {'error': 'not found'})
+            except Refusal as refusal:
+                self.reply(refusal.status, {'error': str(refusal), **{k: v for k, v in refusal.extra.items() if k != 'claims'}})
+            except (ValueError, KeyError):
+                self.reply(400, {'error': '请求写得不对'})
+    return Handler
+
+
+def main():
+    public_key = base64.b64decode(setting('AEEIS_RUN_PASS_PUBLIC_KEY', ''))
+    if len(public_key) != 32:
+        sys.exit('AEEIS_RUN_PASS_PUBLIC_KEY must be the 32-byte public key in base64 (node scripts/run-pass-key.mjs)')
+    token = setting('AEEIS_CREDENTIAL_HOST_TOKEN')
+    api_url = setting('AEEIS_API_URL')
+    if not token or not api_url:
+        sys.exit('AEEIS_CREDENTIAL_HOST_TOKEN and AEEIS_API_URL are required')
+    sandbox_hosts = json.loads(setting('AEEIS_SANDBOX_HOSTS', '{}'))
+    default_command = [sys.executable, '-I', '-u', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'login_browser.py')]
+    command = json.loads(setting('AEEIS_LOGIN_BROWSER_COMMAND', 'null')) or default_command
+    host = Host(public_key, Api(api_url, token), sandbox_hosts, command, int(setting('AEEIS_LOGIN_BROWSER_IDLE_SECONDS', '300')), int(setting('AEEIS_LOGIN_BROWSERS_MAX', '8')))
+
+    def reaper():
+        while True:
+            time.sleep(15)
+            host.reap()
+    threading.Thread(target=reaper, daemon=True).start()
+    server = ThreadingHTTPServer((setting('AEEIS_CREDENTIAL_HOST_BIND', '0.0.0.0'), int(setting('AEEIS_CREDENTIAL_HOST_PORT', '8743'))), handler_for(host))
+    print(json.dumps({'protocol': 'aeeis-credential-host/1', 'ready': True, 'port': server.server_address[1], 'sandboxHosts': sorted(sandbox_hosts)}), flush=True)
+    server.serve_forever()
+
+
+if __name__ == '__main__':
+    main()
