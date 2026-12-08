@@ -3733,8 +3733,10 @@ export class AgentEngine {
     const scope = { owner: run.owner, tenantId: run.tenantId ?? 'local' };
     try { await this.credentials.grant(scope, id, runContext, kind); return kind; }
     catch (error) {
-      // 「允许」 on a credential asked about on every Run is taken as this Run only.
-      if (kind !== 'lasting') throw error instanceof Error && 'status' in error ? new Conflict(error.message) : error;
+      // 「允许」 on a credential asked about on every Run is taken as this Run only: the vault refuses a lasting grant
+      // with 409. Anything else (the database, say) is the owner's to retry, never a quiet downgrade.
+      const refused = error instanceof Error && (error as { status?: unknown }).status === 409;
+      if (kind !== 'lasting' || !refused) throw error instanceof Error && 'status' in error ? new Conflict(error.message) : error;
       try { await this.credentials.grant(scope, id, runContext, 'run'); return 'run'; }
       catch (again) { throw again instanceof Error && 'status' in again ? new Conflict(again.message) : again; }
     }

@@ -12,7 +12,7 @@ import { randomBytes } from 'node:crypto';
 
 const CRED = `cred_${'a'.repeat(32)}`;
 
-function fakeVault(options: { refuse?: string; failCheck?: boolean; lastingFails?: boolean } = {}) {
+function fakeVault(options: { refuse?: string; failCheck?: boolean; lastingFails?: boolean; grantDown?: boolean } = {}) {
   const grants: Array<{ id: string; kind: 'lasting' | 'run'; runId: string }> = [];
   const port: RunCredentialPort = {
     listForRun: vi.fn(async () => [{ id: CRED, label: 'GitHub 工作号', origins: ['https://github.com'], usernameHint: 'l***', hasTotp: true }]),
@@ -23,6 +23,7 @@ function fakeVault(options: { refuse?: string; failCheck?: boolean; lastingFails
       return grant ? { ok: true, via: grant.kind } : { ok: false, needsApproval: true, reason: '这个 Bot 第一次用这条凭据，要主人允许' };
     }),
     grant: vi.fn(async (_scope, id: string, run: RunUseContext, kind: 'lasting' | 'run') => {
+      if (options.grantDown) throw new Error('connection reset');
       if (kind === 'lasting' && options.lastingFails) throw Object.assign(new Error('这条凭据每个 Run 都要主人允许'), { status: 409 });
       grants.push({ id, kind, runId: run.runId });
       return { id: `grant_${grants.length}` } as any;
@@ -198,6 +199,17 @@ describe('saved logins in the engine', () => {
     // What was granted is recorded, so the page can say it was this Run only.
     expect((await h.repository.get(run.id)).actionApproval).toMatchObject({ status: 'approved', decision: 'once' });
     expect(await h.settle(run.id)).toBe('succeeded');
+  });
+
+  it('does not quietly downgrade 允许 when the vault fails, and leaves the card up', async () => {
+    const vault = fakeVault({ grantDown: true });
+    const h = harness(vault.port);
+    const run = await h.create();
+    await h.settle(run.id);
+    const waiting = await h.repository.get(run.id);
+    await expect(h.engine.command(run.id, 'approve-action', { idempotencyKey: waiting.actionApproval!.idempotencyKey, decision: 'always' })).rejects.toThrow('connection reset');
+    expect(vault.port.grant).toHaveBeenCalledTimes(1);
+    expect((await h.repository.get(run.id)).actionApproval).toMatchObject({ status: 'pending' });
   });
 
   it('tells the model when the owner says no, and runs nothing', async () => {
