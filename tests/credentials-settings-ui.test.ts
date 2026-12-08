@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { response, date, harness, start, doc, el, dom } from './support/conversations-ui.js';
+import { response, date, harness, start, doc, el, dom, ownedBot } from './support/conversations-ui.js';
 
 /**
  * Stage 6a-3b (credential vault §10): Settings → 密码与登录 lists my saved logins without ever showing a password, and
@@ -34,6 +34,7 @@ function open(options: { page?: unknown; confirm?: () => boolean; answer?: (call
       { action: 'fill', actor: 'bot:bot_00000001', botId: 'bot_00000001', field: 'password', origin: 'https://github.com', outcome: 'ok', at: date },
       { action: 'path_denied', actor: 'bot:bot_00000001', botId: 'bot_00000001', origin: 'https://github.com', outcome: 'denied', reason: '设置页不让进', at: date },
       { action: 'update', actor: 'owner', outcome: 'ok', reason: '清掉了登录态', at: date },
+      { action: 'grant', actor: 'owner', runId: 'run-1', botId: 'bot_00000001', outcome: 'ok', at: date },
     ] });
     if (call.method === 'DELETE') return { ok: true, status: 204, text: async () => '' };
     if (call.method === 'PUT') return response(login(call.body.label ? { label: call.body.label } : {}));
@@ -96,7 +97,7 @@ describe('Settings → 密码与登录', () => {
     form.querySelector<HTMLSelectElement>('select[name="approval"]')!.value = 'each_run';
     send(form);
     await vi.waitFor(() => expect(status()).toContain('存下了'));
-    expect(calls.find(call => call.method === 'POST')!.body).toEqual({ label: 'Linear', origins: ['https://linear.app'], username: 'bot@example.com', password: SECRET, policy: { bots: [], approval: 'each_run' } });
+    expect(calls.find(call => call.method === 'POST')!.body).toEqual({ label: 'Linear', origins: ['https://linear.app'], username: 'bot@example.com', password: SECRET, policy: { approval: 'each_run' } });
     expect(panel().textContent).toContain('Linear');
     expect(panel().textContent).not.toContain(SECRET);
   });
@@ -138,7 +139,52 @@ describe('Settings → 密码与登录', () => {
     form.querySelector<HTMLSelectElement>('select[name="approval"]')!.value = 'auto';
     send(form);
     await vi.waitFor(() => expect(status()).toBe('改好了。'));
-    expect(calls.find(call => call.method === 'PUT')).toEqual({ method: 'PUT', url: `/api/credentials/${ID}`, body: { label: 'GitHub 个人号', origins: ['https://github.com', 'https://gist.github.com'], policy: { bots: [], approval: 'auto' } } });
+    expect(calls.find(call => call.method === 'PUT')).toEqual({ method: 'PUT', url: `/api/credentials/${ID}`, body: { label: 'GitHub 个人号', origins: ['https://github.com', 'https://gist.github.com'], policy: { approval: 'auto' } } });
+  });
+
+  it('keeps a login\'s Bots unless one is ticked or unticked, and offers Bots that arrive later', async () => {
+    const { calls } = open({ page: { enabled: true, credentials: [login({ policy: { bots: [ownedBot.id], rooms: [], approval: 'first_use', blockedPaths: [] } })] } });
+    await listed();
+    // The add form was drawn with the list; the Bot checkbox joins it once the Bots are read.
+    await vi.waitFor(() => expect(panel().querySelector(`.credential-add input[type="checkbox"][value="${ownedBot.id}"]`)).not.toBeNull());
+    button('改').click();
+    let form = row().querySelector<HTMLFormElement>('form')!;
+    const check = () => form.querySelector<HTMLInputElement>(`input[type="checkbox"][value="${ownedBot.id}"]`)!;
+    expect(check().checked).toBe(true);
+    set(form, 'label', '只改名字');
+    send(form);
+    await vi.waitFor(() => expect(calls.filter(call => call.method === 'PUT')).toHaveLength(1));
+    expect(calls.find(call => call.method === 'PUT')!.body.policy).toEqual({ approval: 'first_use' });
+    await vi.waitFor(() => expect(status()).toBe('改好了。'));
+    button('改').click();
+    form = row().querySelector<HTMLFormElement>('form')!;
+    check().checked = false;
+    check().dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    send(form);
+    await vi.waitFor(() => expect(calls.filter(call => call.method === 'PUT')).toHaveLength(2));
+    expect(calls.filter(call => call.method === 'PUT')[1]!.body.policy).toEqual({ bots: [], approval: 'first_use' });
+  });
+
+  it('keeps what is typed in the add form while a row is opened', async () => {
+    open();
+    await listed();
+    const form = panel().querySelector<HTMLFormElement>('.credential-add form')!;
+    set(form, 'label', '还没存');
+    button('最近使用').click();
+    expect(panel().querySelector<HTMLFormElement>('.credential-add form')).toBe(form);
+    expect(form.querySelector<HTMLInputElement>('input[name="label"]')!.value).toBe('还没存');
+  });
+
+  it('says an action went through when the list cannot be read again', async () => {
+    let deleted = false;
+    open({ answer: call => {
+      if (call.method === 'DELETE') { deleted = true; return undefined; }
+      return deleted && call.method === 'GET' && call.url === '/api/credentials' ? response({ error: '服务忙' }, 503) : undefined;
+    } });
+    await listed();
+    button('删除').click();
+    await vi.waitFor(() => expect(panel().textContent).toContain('读不到密码与登录'));
+    expect(panel().textContent).toContain('删了「GitHub 工作号」');
   });
 
   it('changes the password alone, or drops the 2FA key', async () => {
@@ -177,9 +223,12 @@ describe('Settings → 密码与登录', () => {
     const { calls } = open();
     await listed();
     button('最近使用').click();
-    await vi.waitFor(() => expect(row().querySelectorAll('.credential-uses li')).toHaveLength(3));
+    await vi.waitFor(() => expect(row().querySelectorAll('.credential-uses li')).toHaveLength(4));
     expect(calls.some(call => call.url === `/api/credentials/${ID}/uses?limit=30`)).toBe(true);
-    const [filled, denied, cleared] = [...row().querySelectorAll('.credential-uses li')];
+    const [filled, denied, cleared, granted] = [...row().querySelectorAll('.credential-uses li')];
+    // The owner gave the permission; the Bot only received it.
+    expect(granted!.textContent).toMatch(/你允许 阿研 用$/);
+    expect(filled!.textContent).toContain('阿研填了密码');
     expect(cleared!.textContent).toMatch(/你清掉了登录态$/);
     expect(filled!.textContent).toContain('填了密码（github.com）');
     expect(filled!.classList.contains('credential-use-denied')).toBe(false);

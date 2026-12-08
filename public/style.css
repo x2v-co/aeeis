@@ -1883,6 +1883,7 @@ body.gb #chat-queue > details > summary { color: var(--muted); font: 500 11px va
 .credential-row > .member-actions { grid-column: 1; }
 .credential-add > summary { cursor: pointer; font-weight: 600; margin: 8px 0; }
 .credential-form { max-width: 520px; }
+.credential-bots[hidden] { display: none; }
 .credential-field { display: grid; gap: 4px; font-weight: 400; }
 .credential-field > span { font-weight: 600; }
 .credential-field input, .credential-field select { width: 100%; box-sizing: border-box; }
