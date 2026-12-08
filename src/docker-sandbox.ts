@@ -561,11 +561,15 @@ export class DockerSandbox {
     }
     this.unstopped.delete(name);
   }
-  async execute(runId: string, tool: string, input: unknown, files: WorkspaceFile[], timeoutMs: number, workspace?: string, principal?: string) {
+  /** This host's name for the credential host, when it forwards to one (credential vault §5.1). */
+  get credentialHost(): string | undefined { return this.config.credentialHostUrl ? this.config.credentialHostName : undefined; }
+  async execute(runId: string, tool: string, input: unknown, files: WorkspaceFile[], timeoutMs: number, workspace?: string, principal?: string, pass?: string) {
     if (this.closing) throw new SandboxError('Sandbox service is closing');
     const state = await this.prepareWithWait(runId, files, workspace, principal);
     if (this.closing) throw new SandboxError('Sandbox service is closing');
     if (this.held.has(runId)) throw new SandboxError('This Run was stopped before the tool started; nothing ran');
+    // The Run's proxy forwards login-browser steps with the newest pass; nothing has run if handing it over fails.
+    if (pass) await this.relay(state, { action: 'pass', pass }).catch(error => { throw new SandboxError(`Could not hand this Run its pass: ${error instanceof Error ? error.message : 'relay failed'}`, 'failed'); });
     this.active.add(state.name);
     try {
       const action = tool === 'process' ? (input as { action?: string }).action : undefined;

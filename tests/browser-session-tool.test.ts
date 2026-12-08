@@ -1,0 +1,81 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DockerSandbox } from '../src/docker-sandbox.js';
+import { LocalToolGateway } from '../src/local-tools.js';
+
+// Stage 6a-3 (credential vault §5.1, §5.2): a browser call naming a saved login carries a fresh Run pass to the sandbox
+// host, and never the credential's values.
+const runId = 'run_00000000-0000-4000-8000-000000000001';
+const session = `cred_${'b'.repeat(32)}`;
+let root: string, gateway: LocalToolGateway;
+
+async function load(sandbox: Record<string, unknown>) {
+  const filename = join(root, 'tools.json');
+  await writeFile(filename, JSON.stringify({ schemaVersion: 'local-tools/1', workspaceRoot: join(root, 'work'), stateDirectory: join(root, 'state'), tools: ['browser'], defaultAllowedTools: [], webHosts: ['example.com'], sandbox }));
+  gateway = await LocalToolGateway.load(filename);
+  return gateway;
+}
+const call = (input: unknown, n = 1) => gateway.invoke({ toolId: 'browser', toolVersion: '3', taskId: 'login', input, purpose: 'Sign in', capabilityGrant: `run:${runId}:browser`, idempotencyKey: `${runId}:login:${n}`, timeoutMs: 30_000 } as any);
+
+beforeEach(async () => { root = await mkdtemp(join(tmpdir(), 'aeeis-browser-session-')); });
+afterEach(async () => { vi.restoreAllMocks(); await gateway?.close(); await rm(root, { recursive: true, force: true }); });
+
+describe('browser with a saved login', () => {
+  const proxied = { network: 'proxied', egressHosts: ['example.com'], credentialHostUrl: 'http://100.64.0.20:8743', credentialHostName: 'aeeis-sandbox-2' };
+
+  it('hands the sandbox a pass for this host and does not hold the page to the Run allowlist', async () => {
+    await load(proxied);
+    const issued: Array<[string, string]> = [];
+    gateway.issueRunPass = async (id, host) => { issued.push([id, host]); return `aeeis-pass.1.claims.sig${issued.length}`; };
+    const execute = vi.spyOn(DockerSandbox.prototype, 'execute').mockResolvedValue({ status: 'completed', output: { title: 'GitHub' }, files: null } as any);
+    const result = await call({ session, url: 'https://github.com/login', steps: [{ action: 'sign_in' }] });
+    expect(result.status).toBe('completed');
+    expect(issued).toEqual([[runId, 'aeeis-sandbox-2']]);
+    expect(execute.mock.calls[0]![2]).toMatchObject({ session, steps: [{ action: 'sign_in' }] });
+    expect(execute.mock.calls[0]!.at(-1)).toBe('aeeis-pass.1.claims.sig1');
+    // A new pass for every call, so a long Run never holds an expired one.
+    await call({ session, steps: [{ action: 'fill_credential', field: 'password', selector: '#password' }] }, 2);
+    expect(execute.mock.calls[1]!.at(-1)).toBe('aeeis-pass.1.claims.sig2');
+  });
+
+  it('still holds a plain browser call to the allowlist and sends no pass', async () => {
+    await load(proxied);
+    gateway.issueRunPass = vi.fn();
+    const execute = vi.spyOn(DockerSandbox.prototype, 'execute').mockResolvedValue({ status: 'completed', output: {}, files: null } as any);
+    expect((await call({ url: 'https://github.com/login' })).status).toBe('failed');
+    expect(execute).not.toHaveBeenCalled();
+    await call({ url: 'https://example.com/' }, 2);
+    expect(execute.mock.calls[0]!.at(-1)).toBeUndefined();
+    expect(gateway.issueRunPass).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a session without a url', { session }, 'completed'],
+    ['no url and no session', {}, 'failed'],
+    ['sign_in without a session', { url: 'https://example.com/', steps: [{ action: 'sign_in' }] }, 'failed'],
+    ['fill_credential without a session', { url: 'https://example.com/', steps: [{ action: 'fill_credential', field: 'password', selector: '#p' }] }, 'failed'],
+    ['a session that is not a credential id', { session: '../../etc', url: 'https://example.com/' }, 'failed'],
+    ['an unknown credential field', { session, steps: [{ action: 'fill_credential', field: 'pin', selector: '#p' }] }, 'failed'],
+  ])('checks the input: %s', async (_label, input, status) => {
+    await load(proxied);
+    gateway.issueRunPass = async () => 'aeeis-pass.1.claims.sig';
+    vi.spyOn(DockerSandbox.prototype, 'execute').mockResolvedValue({ status: 'completed', output: {}, files: null } as any);
+    expect((await call(input)).status).toBe(status);
+  });
+
+  it('refuses a saved login on a host with no credential host, or when no pass can be signed', async () => {
+    await load({ network: 'proxied', egressHosts: ['example.com'] });
+    gateway.issueRunPass = async () => 'aeeis-pass.1.claims.sig';
+    const execute = vi.spyOn(DockerSandbox.prototype, 'execute');
+    const none = await call({ session, url: 'https://github.com/login' });
+    expect(none).toMatchObject({ status: 'failed', output: { error: expect.stringContaining('no credential host') } });
+    await gateway.close();
+    await load(proxied);
+    gateway.issueRunPass = async () => { throw new Error('This Run has finished'); };
+    const finished = await call({ session, url: 'https://github.com/login' });
+    expect(finished).toMatchObject({ status: 'failed', output: { error: 'This Run has finished' } });
+    expect(execute).not.toHaveBeenCalled();
+  });
+});

@@ -90,6 +90,7 @@ import { JsonDeviceSessionRepository, PostgresDeviceSessionRepository, type Devi
 import { JsonUiEventCountStore, PostgresUiEventCountStore, type UiEventCountStore } from './ui-event-counts.js';
 import { takeVaultEnvironment, vaultFromEnv } from './credential-vault.js';
 import { parseRunPassSeed, RunPassSigner, takeCredentialHostEnvironment, type RunPassClaims } from './run-pass.js';
+import { runPassIssuer } from './runtime/run-credentials.js';
 import { JsonPersonalMemoryStore, PersonalMemories, PostgresPersonalMemoryStore, type PersonalMemoryStore } from './personal-memories.js';
 import { ChannelMemories } from './channel-memory.js';
 import { JsonMemoryProposalQueue, PostgresMemoryProposalQueue, type MemoryProposalQueue } from './memory-proposals.js';
@@ -499,6 +500,8 @@ try {
   localToolkit = process.env.AEEIS_LOCAL_TOOLS_CONFIG ? await LocalToolGateway.load(process.env.AEEIS_LOCAL_TOOLS_CONFIG) : undefined;
   // Each Run's machine goes to its user's sandbox host and counts as that user's.
   if (localToolkit) localToolkit.principalOf = async runId => { const run = await repository.get(runId); return { owner: run.owner, tenantId: run.tenantId }; };
+  // Stage 6a-3 (credential vault §5.1): a pass for a Run that may use saved logins, naming the sandbox host it is on.
+  if (localToolkit && credentialHost && runPassSigner) localToolkit.issueRunPass = runPassIssuer(runId => repository.get(runId), subject => runPassSigner.sign(subject));
   if (process.env.AEEIS_RESOURCE_REGISTRY_FILE) resourceRegistry = await FileResourceRegistry.load(process.env.AEEIS_RESOURCE_REGISTRY_FILE);
   const toolkit = localToolkit && remoteToolkit ? new CombinedToolGateway([localToolkit, remoteToolkit]) : localToolkit ?? remoteToolkit;
   const skillAuditStore = process.env.DATABASE_URL && process.env.AEEIS_OWNHOW_ENABLED === '1'
@@ -665,7 +668,7 @@ try {
   }
   if (modelServices) {
     const verifier = localToolkit?.executorTransport();
-    engine = new AgentEngine(repository, { ...modelServices, ...(verifier ? { verifier } : {}), maxDerivationDepth, executionLimits: executionLimitsConfig(process.env), actionPolicies, workGrants, domain, brain, brainPersistence: brainStore, ...(brainSemanticIndex ? { brainSemanticSearcher: brainSemanticIndex } : {}), evolution: rsi, projectSourceCheckpoints, ...(globalBudgetLedger ? { globalBudget: { ledger: globalBudgetLedger, select: createGlobalBudgetSelector(globalBudgetRules) } } : {}), ...(toolkit ? { tools: toolkit } : {}), ...(skills ? { skills } : {}), ...(agents ? { agents } : {}), ...(knowledge ? { knowledge } : {}), ...(projectSources ? { projectSources } : {}), ...(resourceRegistry ? { resourceRegistry } : {}), personQuota, personalMemory: personalMemories, channelMemory: channelMemories });
+    engine = new AgentEngine(repository, { ...modelServices, ...(verifier ? { verifier } : {}), maxDerivationDepth, executionLimits: executionLimitsConfig(process.env), actionPolicies, workGrants, domain, brain, brainPersistence: brainStore, ...(brainSemanticIndex ? { brainSemanticSearcher: brainSemanticIndex } : {}), evolution: rsi, projectSourceCheckpoints, ...(globalBudgetLedger ? { globalBudget: { ledger: globalBudgetLedger, select: createGlobalBudgetSelector(globalBudgetRules) } } : {}), ...(toolkit ? { tools: toolkit } : {}), ...(skills ? { skills } : {}), ...(agents ? { agents } : {}), ...(knowledge ? { knowledge } : {}), ...(projectSources ? { projectSources } : {}), ...(resourceRegistry ? { resourceRegistry } : {}), personQuota, personalMemory: personalMemories, channelMemory: channelMemories, ...(credentialSetup.vault ? { credentials: credentialSetup.vault } : {}) });
     const threadService = new ThreadService(repository, engine, Number(process.env.AEEIS_THREAD_CONTEXT_BUDGET_BYTES ?? DEFAULT_THREAD_HISTORY_BYTES));
     await new ConversationService(conversationStore, repository, threadService, undefined, undefined, undefined, undefined, conversationThreads).recover();
     await threadService.recover();

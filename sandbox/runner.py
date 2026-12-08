@@ -96,8 +96,50 @@ def command_env():
     return env
 
 
+# Credential vault section 5.1: steps with a saved login go to this Run's proxy, which forwards them with the Run's
+# pass to the credential host. The login browser there types the values; nothing secret ever reaches this container.
+CREDENTIAL_FORWARDER = os.environ.get('AEEIS_CREDENTIAL_FORWARDER', 'http://aeeis-proxy:3130')
+
+
+def browse_session(args, timeout):
+    import urllib.error
+    import urllib.request
+    body = {key: args[key] for key in ('session', 'url', 'steps', 'screenshot') if key in args}
+    request = urllib.request.Request(CREDENTIAL_FORWARDER + '/browse', data=json.dumps(body).encode(), method='POST', headers={'Content-Type': 'application/json'})
+    # The forwarder is the proxy itself: never send this through HTTP_PROXY.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=max(5, timeout - 5)) as response:
+            answer = json.loads(response.read(16 * 1024 * 1024))
+    except urllib.error.HTTPError as error:
+        try:
+            answer = json.loads(error.read(64 * 1024))
+        except ValueError:
+            answer = {}
+        raise ToolError(f"Saved login refused ({error.code}): {str(answer.get('error', ''))[:300]}", 'failed', {k: answer[k] for k in ('needsApproval',) if k in answer} or None)
+    except TimeoutError:
+        raise ToolError('The login browser did not answer in time; steps may have run', 'unknown')
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        raise ToolError(f'The credential forwarder is unreachable: {str(error)[:200]}')
+    if 'result' not in answer:
+        details = {k: answer[k] for k in ('url', 'title', 'text', 'hidden') if k in answer}
+        raise ToolError('Login browser step failed: ' + str(answer.get('error', 'no result'))[:300], 'failed', details or None)
+    result = dict(answer['result'])
+    shot = result.pop('screenshot', None)
+    if shot and args.get('screenshot', True):
+        data = base64.b64decode(shot)
+        directory = safe_path('artifacts/screenshots/.keep', parents=True).parent
+        name = f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{os.urandom(3).hex()}.png"
+        (directory / name).write_bytes(data)
+        result['screenshot'] = {'path': f'artifacts/screenshots/{name}', 'sha256': sha(data), 'bytes': len(data), 'painted': 'values and anything hidden are blacked out'}
+    result['session'] = args['session']
+    return result
+
+
 def browse(args, timeout):
     """Open one page in headless Chromium, run a few steps, and keep a screenshot as an artifact."""
+    if args.get('session'):
+        return browse_session(args, timeout)
     from playwright.sync_api import sync_playwright, Error as PlaywrightError
     deadline_ms = int(max(5, min(timeout, 120)) * 1000)
     console, failures = [], []

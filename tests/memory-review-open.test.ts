@@ -224,6 +224,8 @@ describe('a borrowed open Bot, end to end (§12.5, §12.8)', () => {
     expect(sent.statusCode, sent.body).toBe(202);
     const run = await f.runs.get(sent.json().runId, bob);
     expect(run.context.personalMemory).toMatchObject({ openOwner: 'alice', botId: f.bot.id, budgetTokens: OPEN_MEMORY_TOKENS, selected: [{ id: opened.id, side: 'bot' }] });
+    // A borrowed Bot never uses its owner's saved logins (credential vault §7).
+    expect(run.credentials).toBeUndefined();
     const stored = JSON.stringify(run);
     expect(stored).toContain('BOT-OPEN');
     expect(stored).not.toMatch(/ALICE-PERSON|BOT-CLOSED/);
@@ -257,6 +259,9 @@ describe('a borrowed open Bot, end to end (§12.5, §12.8)', () => {
     const run = await f.runs.get(direct.json().id, bob);
     expect(JSON.stringify(run)).not.toContain('BOT-OPEN');
     expect(run.context.personalMemory).toBeUndefined();
+    // Nor can a Run ask for saved logins itself: only a private chat with one's own Bot sets them.
+    const forged = await f.call('bob', 'POST', '/runs', { goal: '用 alice 的登录', credentials: { botId: f.bot.id } });
+    expect(forged.statusCode).toBe(400);
     // `open` without a Bot is refused.
     expect((await f.call('bob', 'POST', '/runs', { goal: 'x', personalMemory: { open: true } })).statusCode).toBe(400);
   });

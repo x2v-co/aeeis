@@ -1,0 +1,71 @@
+/**
+ * Stage 6a-3 (credential vault design §5.2, §5.3, §7): what a Run sees of the owner's saved logins.
+ *
+ * - `credentials.list` names the credentials this Run may use, never a value.
+ * - A `browser` call with `session` is checked here first (checks 1 and 2). When the owner has not allowed this Bot
+ *   yet, the Run waits on a card, and the owner's answer is recorded as a grant: 「只允许这一次」 for this Run,
+ *   「允许」 from now on.
+ */
+import { z } from 'zod';
+import type { CredentialGrant, RunCredentialView, RunUseContext, UseDecision } from '../credential-vault.js';
+import type { AgentRun } from './contracts.js';
+
+export const CREDENTIAL_ID = /^cred_[a-f0-9]{32}$/;
+export const CREDENTIALS_LIST_TOOL = 'credentials.list';
+/** The action ref an approval card carries for a credential, e.g. `credential:cred_…`. */
+export const CREDENTIAL_REF_PREFIX = 'credential:';
+
+export const credentialsListDecisionSchema = z.object({
+  type: z.literal('tool'), tool: z.literal(CREDENTIALS_LIST_TOOL), argument: z.string().max(200).default(''),
+}).strip();
+
+export const credentialsGuidance = '\nSaved logins: this Run may sign in to websites with logins the owner saved, without ever seeing the password. Use {"type":"tool","tool":"credentials.list"} to see which (id, name, sites). Then call the browser capability with "session": "<id>" and the login page as "url", and a step {"action":"sign_in"}, or {"action":"fill_credential","field":"username|password|totp","selector":"..."} for each box. A saved login is restored first when there is one, so often no step is needed. The values are typed by a separate login browser; you get back the page text and a screenshot with them hidden. Only the credential\'s own sites accept them. If the owner has not allowed this Bot yet, the Run waits for them.';
+
+/** The vault as the engine needs it. */
+export interface RunCredentialPort {
+  listForRun(run: RunUseContext): Promise<RunCredentialView[]>;
+  check(run: RunUseContext, id: string): Promise<UseDecision>;
+  grant(scope: { owner: string; tenantId: string }, id: string, run: RunUseContext, kind: 'lasting' | 'run'): Promise<CredentialGrant>;
+}
+
+/** Who a Run is to the vault: in a private Run (6a) the owner is both whom it works for and the Bot's owner. */
+export function runUseContext(run: Pick<AgentRun, 'id' | 'owner' | 'tenantId' | 'credentials'>): RunUseContext | undefined {
+  if (!run.credentials) return undefined;
+  return { tenantId: run.tenantId ?? 'local', runId: run.id, botId: run.credentials.botId, botOwner: run.owner, requester: run.owner };
+}
+
+const FINISHED = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
+
+/**
+ * Stage 6a-3 (§5.1): signs a pass for a Run that may use saved logins, naming the sandbox host it runs on. Never for a
+ * Run without credentials or one that has ended; the credential host checks the same again.
+ */
+export function runPassIssuer(load: (runId: string) => Promise<Pick<AgentRun, 'id' | 'owner' | 'tenantId' | 'credentials' | 'status'>>, sign: (subject: RunUseContext & { host: string }) => string) {
+  return async (runId: string, host: string): Promise<string> => {
+    const run = await load(runId);
+    const context = runUseContext(run);
+    if (!context) throw new Error('This Run cannot use saved logins');
+    if (FINISHED.has(run.status)) throw new Error('This Run has ended');
+    return sign({ ...context, host });
+  };
+}
+
+/** The credential a `browser` capability call names in `session`, if any. */
+export function browserSession(toolId: string, input: unknown): string | undefined {
+  if (toolId !== 'browser' || !input || typeof input !== 'object') return undefined;
+  const session = (input as { session?: unknown }).session;
+  return typeof session === 'string' ? session : undefined;
+}
+
+export function credentialRef(id: string): string { return `${CREDENTIAL_REF_PREFIX}${id}`; }
+export function credentialOfRef(ref: string): string | undefined {
+  const id = ref.startsWith(CREDENTIAL_REF_PREFIX) ? ref.slice(CREDENTIAL_REF_PREFIX.length) : undefined;
+  return id && CREDENTIAL_ID.test(id) ? id : undefined;
+}
+
+/** The card's words are fixed, never the model's (§5.5, §7): the credential's name and site come from the vault. */
+export function approvalReason(view: Pick<RunCredentialView, 'label' | 'origins'> | undefined): string {
+  if (!view) return '这个 Bot 想用你存的一个登录';
+  const site = view.origins[0] ? new URL(view.origins[0]).host : '';
+  return `这个 Bot 想用「${view.label}」${site ? `登录 ${site}` : ''}。允许：以后这个 Bot 用它不再问；只允许这一次：只给这个 Run。`;
+}

@@ -201,6 +201,7 @@ describe('a group\'s Bot replies and Runs bring its channel memory (§3)', () =>
     expect(JSON.stringify(f.replies)).not.toContain('报价');
     const [run] = await f.repository.list();
     expect(run).toBeDefined();
+    expect(run!.credentials).toBeUndefined();
     expect(run!.context.channelMemory).toMatchObject({ roomId: f.roomId, goalId: f.goalId, selected: [{ id: rule.id, rule: true }, { id: fact.id, rule: false }], omitted: [] });
     const brought = run!.context.sources.filter(source => source.kind === 'channel-memory');
     expect(brought.map(source => source.source)).toEqual([`channel-memory:${f.roomId}/rules`, `channel-memory:${f.roomId}/memory`]);
@@ -256,10 +257,15 @@ describe('a group\'s Bot replies and Runs bring its channel memory (§3)', () =>
     expect(start.statusCode, start.body).toBe(202);
     const run = await f.repository.get(start.json().runId, { owner: 'alice', tenantId: 'team-a' });
     expect(run.context.channelMemory?.selected).toEqual([{ id: fact.id, tokens: expect.any(Number), rule: false }]);
+    // A group's card is the group's work: no saved logins until stage 6b.
+    expect(run.credentials).toBeUndefined();
     const fresh = (await f.conversations.list({ owner: 'alice', tenantId: 'team-a' })).find(item => item.id === chat.id)!;
     const own = await f.app.inject({ method: 'POST', url: `/api/conversations/${chat.id}/messages`, headers: { ...f.as('alice'), 'idempotency-key': 'own-task' }, payload: { text: '另外写一封信', intent: 'execute', newTask: { title: '写一封信' }, expectedRevision: fresh.revision } });
     expect(own.statusCode, own.body).toBe(202);
-    expect((await f.repository.get(own.json().runId, { owner: 'alice', tenantId: 'team-a' })).context.channelMemory).toBeUndefined();
+    const ownRun = await f.repository.get(own.json().runId, { owner: 'alice', tenantId: 'team-a' });
+    expect(ownRun.context.channelMemory).toBeUndefined();
+    // Stage 6a-3: a task begun in the owner's own chat with their Bot may use the owner's saved logins.
+    expect(ownRun.credentials).toEqual({ botId: f.writer.id });
   });
 
   it('starts the reply and the Run without it when the group has no memory, and says so on the Run', async () => {

@@ -97,7 +97,7 @@ const messageSchema = z.object({
   speaker: speakerSchema.optional(),
   /** Which kind of work this explicit Run is. Missing keeps the runtime default and carries no skill profile. */
   taskKind: taskKindSchema.optional(),
-  runOptions: requestSchema.omit({ goal: true, goalId: true, taskExecution: true, preferredModel: true, personalMemory: true, channelMemory: true }).optional(),
+  runOptions: requestSchema.omit({ goal: true, goalId: true, taskExecution: true, preferredModel: true, personalMemory: true, channelMemory: true, credentials: true }).optional(),
 }).strict();
 /** The provider turn stays one inbound user message. This names the persona inside that request. */
 function resolveSpeaker(speaker: z.infer<typeof speakerSchema> | undefined, scope: Ownership, source?: ConversationMessageSource): ConversationSpeaker {
@@ -1269,7 +1269,10 @@ export class ConversationService implements LifeThreadInbox {
         // as this chat's owner, so a group the owner cannot read brings nothing.
         const groupRoom = borrowed ? undefined : source?.kind === 'room' ? source.roomId : groupRoomId ?? task.roomId;
         const channelMemory = body.intent === 'execute' && groupRoom ? { roomId: groupRoom } : undefined;
-        const request = requestSchema.parse({ ...options, goal: harnessGoal(current, task.title, body.text, speaker), materials, workingMemory: { enabled: true }, ...(preferredModel ? { preferredModel } : {}), ...(personalMemory ? { personalMemory } : {}), ...(channelMemory ? { channelMemory } : {}) });
+        // Stage 6a-3 (credential vault §7): the owner's own Bot in a private chat may use their saved logins. Never a
+        // borrowed Bot, never a group (that is stage 6b), never AEEIS's own starter.
+        const credentials = !borrowed && bot && !groupRoom ? { botId: bot.id } : undefined;
+        const request = requestSchema.parse({ ...options, goal: harnessGoal(current, task.title, body.text, speaker), materials, workingMemory: { enabled: true }, ...(preferredModel ? { preferredModel } : {}), ...(personalMemory ? { personalMemory } : {}), ...(channelMemory ? { channelMemory } : {}), ...(credentials ? { credentials } : {}) });
         const runId = followupRunId(task.threadId, followupHash(message.id), scope);
         message.execution = { taskId: task.id, runId, ...(parent ? { parentRunId: parent.id } : {}), request, state: 'pending' };
         task.pendingMessageId = message.id;
