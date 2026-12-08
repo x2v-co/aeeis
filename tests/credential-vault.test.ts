@@ -104,6 +104,14 @@ describe('the vault (§3, §4, §10)', () => {
     expect((await vault.grants(alice, created.id)).find(grant => grant.id === forB.id)?.revokedAt).toBeUndefined();
   });
 
+  it('names the Bot on the use when the owner revokes its permission', async () => {
+    const { vault } = setup();
+    const created = await vault.create(alice, login());
+    const forB = await vault.grant(alice, created.id, privateRun({ botId: 'bot-b' }), 'lasting');
+    await vault.revokeGrant(alice, created.id, forB.id);
+    expect((await vault.uses(alice, created.id))[0]).toMatchObject({ action: 'revoke', actor: 'alice', botId: 'bot-b' });
+  });
+
   it('keeps the policy fields a change leaves out', async () => {
     const { store, vault } = setup();
     const created = await vault.create(alice, login({ policy: { bots: ['bot-b'], blockedPaths: ['/admin'] } }));

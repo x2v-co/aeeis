@@ -1049,7 +1049,9 @@ export class CredentialVault {
   async revokeGrant(scope: VaultScope, id: string, grantId: string): Promise<void> {
     await this.mine(scope, id);
     const at = this.now();
-    const revoked = await this.store.revokeGrant(scope.tenantId, id, grantId, at, '主人撤回', { tenantId: scope.tenantId, credentialId: id, action: 'revoke', actor: scope.owner, outcome: 'ok', at });
+    // The use names the Bot that loses it, as the grant's use did, so the list can say whose permission went.
+    const grant = (await this.store.grants(scope.tenantId, id)).find(item => item.id === grantId);
+    const revoked = await this.store.revokeGrant(scope.tenantId, id, grantId, at, '主人撤回', { tenantId: scope.tenantId, credentialId: id, action: 'revoke', actor: scope.owner, outcome: 'ok', at, ...(grant ? { botId: grant.botId } : {}) });
     if (!revoked) throw new CredentialProblem(404, '没有这条允许，或者已经撤回了');
   }
 
