@@ -1269,9 +1269,10 @@ export class ConversationService implements LifeThreadInbox {
         // as this chat's owner, so a group the owner cannot read brings nothing.
         const groupRoom = borrowed ? undefined : source?.kind === 'room' ? source.roomId : groupRoomId ?? task.roomId;
         const channelMemory = body.intent === 'execute' && groupRoom ? { roomId: groupRoom } : undefined;
-        // Stage 6a-3 (credential vault §7): the owner's own Bot in a private chat may use their saved logins. Never a
-        // borrowed Bot, never a group (that is stage 6b), never AEEIS's own starter.
-        const credentials = !borrowed && bot && !groupRoom ? { botId: bot.id } : undefined;
+        // Stage 6a-3 (credential vault §7): the owner's own Bot in a private chat may use their saved logins, when the
+        // owner sent the message (like 我的记忆). Never a borrowed Bot, a group (that is stage 6b), AEEIS's own starter,
+        // or a Bot's own start.
+        const credentials = ownMemory && bot && !groupRoom ? { botId: bot.id } : undefined;
         const request = requestSchema.parse({ ...options, goal: harnessGoal(current, task.title, body.text, speaker), materials, workingMemory: { enabled: true }, ...(preferredModel ? { preferredModel } : {}), ...(personalMemory ? { personalMemory } : {}), ...(channelMemory ? { channelMemory } : {}), ...(credentials ? { credentials } : {}) });
         const runId = followupRunId(task.threadId, followupHash(message.id), scope);
         message.execution = { taskId: task.id, runId, ...(parent ? { parentRunId: parent.id } : {}), request, state: 'pending' };

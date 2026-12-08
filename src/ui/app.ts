@@ -9,6 +9,8 @@ import { artifactDownloadLink, releaseArtifactDownloads, renderArtifactMarkdown 
 import { isFillablePdfArtifact, renderFillablePdf } from './fillable-pdf.js';
 /** Mirrors src/runtime/run-credentials.ts: an approval for a saved login carries `credential:<id>`. */
 const CREDENTIAL_REF_PREFIX = 'credential:';
+/** The card's title is the reason's first line (run-credentials approvalReason puts a line break after it). */
+function credentialCardTitle(reason: string): string { return reason.split('\n')[0]!.trim() || '这个 Bot 想用你存的一个登录'; }
 
 window.addEventListener('pagehide', releaseArtifactDownloads);
 
@@ -6419,8 +6421,8 @@ function conversationDecisionCard(task: ConversationTaskView, answerDraft = ''):
     // Stage 6a-3 (credential vault §7): the words come from the vault (the credential's name and site), never the model.
     card.dataset.kind = 'credential';
     card.setAttribute('aria-label', `「${task.title}」想用你存的登录`);
-    card.append(element('strong', action.reason.split('。')[0] || '这个 Bot 想用你存的一个登录', 'decision-card-title'));
-    card.append(element('p', '它看不到密码：密码由单独的登录浏览器填，只填进这个登录绑定的网站。允许后这个 Bot 以后用它不再问；随时可以在设置里撤回。', 'decision-card-note'));
+    card.append(element('strong', credentialCardTitle(action.reason), 'decision-card-title'));
+    card.append(element('p', '它看不到密码：密码由单独的登录浏览器填，只填进这个登录绑定的网站。允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run。', 'decision-card-note'));
     const actions = element('div', '', 'decision-card-actions');
     const allow = dashboardButton('允许', () => decideConversationAction(task, 'always'));
     allow.className = 'decision-primary'; allow.dataset.cardDecision = 'always';
@@ -6475,7 +6477,9 @@ async function decideConversationAction(task: ConversationTaskView, decision: 'o
   const epoch = conversationEpoch, runId = task.runId;
   conversationBusy = true; updateConversationControls();
   try {
-    await api(`/runs/${encodeURIComponent(runId)}/approve-action`, { idempotencyKey: action.idempotencyKey, decision });
+    const answered = await api<{ actionApproval?: { idempotencyKey?: string; decision?: string } }>(`/runs/${encodeURIComponent(runId)}/approve-action`, { idempotencyKey: action.idempotencyKey, decision });
+    // A saved login set to ask on every Run takes 「允许」 as this Run only; say what was actually granted.
+    const kept = answered?.actionApproval?.idempotencyKey === action.idempotencyKey && answered.actionApproval.decision === 'once' && decision === 'always';
     if (epoch !== conversationEpoch) return;
     await refreshConversation(false, true);
     if (epoch !== conversationEpoch) return;
@@ -6485,7 +6489,7 @@ async function decideConversationAction(task: ConversationTaskView, decision: 'o
     const credential = action.ref.startsWith(CREDENTIAL_REF_PREFIX);
     const done: Record<typeof decision, string> = credential ? {
       once: `只给这个 Run 用这一次，「${task.title}」接着做。`,
-      always: `已允许这个 Bot 用这个登录，「${task.title}」接着做。可以在设置里撤回。`,
+      always: kept ? `这个登录设成每个 Run 都要你允许，这次只给这个 Run 用；「${task.title}」接着做。` : `已允许这个 Bot 以后用这个登录，「${task.title}」接着做。`,
       deny: `没让它用，「${task.title}」会接着做，并知道你没同意。`,
       block: `没让它用，「${task.title}」会接着做，并知道你没同意。`,
     } : {
@@ -10416,9 +10420,9 @@ function renderRunDecision(run: RunView): void {
     reviewActions.replaceChildren();
     if (isReview && pendingAction && pendingAction.ref.startsWith(CREDENTIAL_REF_PREFIX)) {
       const item = element('div', '', 'review-fact');
-      item.append(element('small', '想用你存的登录'), element('strong', pendingAction.reason));
+      item.append(element('small', '想用你存的登录'), element('strong', credentialCardTitle(pendingAction.reason)));
       reviewGrid.append(item);
-      reviewTasks.append(element('p', '它看不到密码：密码由单独的登录浏览器填，只填进这个登录绑定的网站。拒绝时这一步不做，Run 会继续，执行器会知道原因。', 'muted'));
+      reviewTasks.append(element('p', '它看不到密码：密码由单独的登录浏览器填，只填进这个登录绑定的网站。允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run；拒绝时这一步不做，Run 会继续，执行器会知道原因。', 'muted'));
       if (!readOnlyShare && run.canEdit !== false) {
         const decide = (decision: 'once' | 'always' | 'deny') => () => command('approve-action', { idempotencyKey: pendingAction.idempotencyKey, decision });
         const allow = button('允许', decide('always'));

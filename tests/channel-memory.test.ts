@@ -11,6 +11,8 @@ import { InMemoryRoomMembershipRepository } from '../src/room-membership.js';
 import { InMemorySessionEventRepository, SessionEventService } from '../src/session-events.js';
 import { InMemoryOwnedBotStore } from '../src/owned-bots.js';
 import { AgentEngine } from '../src/runtime/engine.js';
+import { ConversationService } from '../src/application/conversation-service.js';
+import { ThreadService } from '../src/application/thread-service.js';
 import type { ModelRequest } from '../src/runtime/model.js';
 import type { MemoryEntry } from '../src/contracts.js';
 import { CHANNEL_MEMORY_TOKENS, CHANNEL_RULE_COUNT, ChannelMemories, selectChannelMemory } from '../src/channel-memory.js';
@@ -187,7 +189,7 @@ describe('a group\'s Bot replies and Runs bring its channel memory (§3)', () =>
       expect(response.statusCode, response.body).toBe(200);
       await app.aeeisBots!.drain();
     };
-    return { app, conversations, repository, engine, replies, roomId, goalId, writer, remember, say, as };
+    return { app, conversations, repository, engine, bots, replies, roomId, goalId, writer, remember, say, as };
   }
 
   it('gives the group\'s rules and background to the reply and to the Run it starts; nothing confidential', async () => {
@@ -266,6 +268,14 @@ describe('a group\'s Bot replies and Runs bring its channel memory (§3)', () =>
     expect(ownRun.context.channelMemory).toBeUndefined();
     // Stage 6a-3: a task begun in the owner's own chat with their Bot may use the owner's saved logins.
     expect(ownRun.credentials).toEqual({ botId: f.writer.id });
+    // Not when the owner did not send it, e.g. a Bot's own start: the service is called with no owner actor.
+    const service = new ConversationService(f.conversations, f.repository, new ThreadService(f.repository, f.engine), undefined, undefined, undefined, f.bots);
+    const later = (await f.conversations.list({ owner: 'alice', tenantId: 'team-a' })).find(item => item.id === chat.id)!;
+    const before = new Set((await f.repository.list()).map(item => item.id));
+    await service.post(chat.id, { text: '再写一封', intent: 'execute', newTask: { title: '再写一封' }, expectedRevision: later.revision }, { owner: 'alice', tenantId: 'team-a' }, 'no-actor', true);
+    const unsentRun = (await f.repository.list()).find(item => !before.has(item.id))!;
+    expect(unsentRun).toBeDefined();
+    expect(unsentRun.credentials).toBeUndefined();
   });
 
   it('starts the reply and the Run without it when the group has no memory, and says so on the Run', async () => {

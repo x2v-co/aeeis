@@ -550,6 +550,12 @@ export class LocalToolGateway implements ToolGateway {
     const handle = await open(path, 'wx', 0o600);
     try { await handle.writeFile(content); await handle.sync(); } finally { await handle.close(); }
   }
+  /** Stage 6a-3: whether this Run's sandbox host can use saved logins: it forwards to a credential host and passes are
+   * signed here. A host that cannot be found counts as not ready. */
+  async savedLoginsReady(runId: string): Promise<boolean> {
+    if (!this.issueRunPass || !this.config.tools.includes('browser')) return false;
+    try { return Boolean((await this.sandboxFor(runId)).credentialHost); } catch { return false; }
+  }
   /** Stage 6a-3 (§5.1): a pass for this Run on this host, signed by the API. A new one for every call that uses a
    * saved login, so it never runs out while the Run is going. */
   private async runPass(runId: string, sandbox: DockerSandbox): Promise<string> {

@@ -18,6 +18,8 @@ export const threadRunSchema = z.object({
   contextBudgetBytes: z.number().int().positive().max(MAX_THREAD_HISTORY_BYTES).optional(),
   idempotencyKey: idempotencyKeySchema.optional(),
 }).strict();
+/** What a person may send to start a follow-up. `credentials` is set only by the conversation service (stage 6a-3). */
+export const publicThreadRunSchema = threadRunSchema.extend({ request: requestSchema.omit({ goalId: true, taskExecution: true, credentials: true }) }).strict();
 export const threadPageSchema = z.object({
   limit: z.string().regex(/^[0-9]+$/).transform(Number).pipe(z.number().int().min(1).max(100)).default(50),
   afterSequence: z.string().regex(/^[0-9]+$/).transform(Number).pipe(z.number().int().min(0).max(2147483647)).default(0),

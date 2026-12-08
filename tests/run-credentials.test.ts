@@ -6,6 +6,8 @@ import type { ToolGateway } from '../src/integrations.js';
 import type { RunUseContext, UseDecision } from '../src/credential-vault.js';
 import { approvalReason, browserSession, credentialOfRef, credentialRef, runPassIssuer, runUseContext, type RunCredentialPort } from '../src/runtime/run-credentials.js';
 import { RunPassSigner } from '../src/run-pass.js';
+import { InMemoryActionPolicyStore } from '../src/action-policy-store.js';
+import { explainRun } from '../src/runtime/explanation.js';
 import { randomBytes } from 'node:crypto';
 
 const CRED = `cred_${'a'.repeat(32)}`;
@@ -29,7 +31,7 @@ function fakeVault(options: { refuse?: string; failCheck?: boolean; lastingFails
   return { port, grants };
 }
 
-function harness(vault?: RunCredentialPort) {
+function harness(vault?: RunCredentialPort, actionPolicies?: InMemoryActionPolicyStore) {
   const repository = new InMemoryRunRepository();
   const invoke = vi.fn<ToolGateway['invoke']>(async request => ({ status: 'completed',
     output: { title: 'Dashboard', text: 'Signed in' }, outputRefs: ['page'], receipt: {
@@ -53,7 +55,7 @@ function harness(vault?: RunCredentialPort) {
     return { value: { type: 'finish', title: 'Sign-in', content: `Done. [${refs[0]}]`, evidenceRefs: refs, limitations: invoke.mock.calls.length ? [] : ['Did not sign in.'] } };
   });
   const model = { pin: { model: 'fixture', endpoint: 'http://localhost', promptVersion: 'test' }, complete };
-  const engine = new AgentEngine(repository, { model, tools, executionLimits: { maxNodeIterations: 4 }, ...(vault ? { credentials: vault } : {}) });
+  const engine = new AgentEngine(repository, { model, tools, executionLimits: { maxNodeIterations: 4 }, ...(vault ? { credentials: vault } : {}), ...(actionPolicies ? { actionPolicies } : {}) });
   const materials = [{ title: 'Task', source: 'user-input', content: 'Sign in to GitHub and check the dashboard.' }];
   const create = () => engine.create({ goal: 'Sign in to GitHub', allowedTools: ['browser'], materials, actionPolicy: { allow: ['browser'] }, credentials: { botId: 'bot_1' } } as any);
   const settle = async (id: string) => {
@@ -91,7 +93,7 @@ describe('run credential helpers', () => {
   });
 
   it('words the card from the vault, never the model', () => {
-    expect(approvalReason({ label: 'GitHub 工作号', origins: ['https://github.com'] })).toContain('「GitHub 工作号」登录 github.com');
+    expect(approvalReason({ label: 'GitHub 工作号', origins: ['https://github.com'] }).split('\n')[0]).toBe('这个 Bot 想用「GitHub 工作号」登录 github.com');
     expect(approvalReason(undefined)).toBe('这个 Bot 想用你存的一个登录');
   });
 });
@@ -142,6 +144,37 @@ describe('saved logins in the engine', () => {
     expect((await h.repository.get(run.id)).actionPolicy).toEqual({ allow: ['browser'], block: [] });
   });
 
+  it('keeps a credential answer off the owner\'s standing action list, and explains the card in its own words', async () => {
+    const vault = fakeVault();
+    const policies = new InMemoryActionPolicyStore();
+    const h = harness(vault.port, policies);
+    const run = await h.create();
+    await h.settle(run.id);
+    const waiting = await h.repository.get(run.id);
+    const attention = explainRun(waiting).attention;
+    expect(attention.nextAction).toContain('允许、只允许这一次或拒绝');
+    expect(attention.nextAction).not.toContain('阻止');
+    expect(attention.nextAction).toContain('GitHub 工作号');
+    await h.engine.command(run.id, 'approve-action', { idempotencyKey: waiting.actionApproval!.idempotencyKey, decision: 'always' });
+    expect((await policies.get({ owner: run.owner, tenantId: 'local' })).allow).toEqual([]);
+    expect((await h.repository.get(run.id)).actionApproval).toMatchObject({ status: 'approved', decision: 'always' });
+  });
+
+  it('offers nothing about saved logins on a host that cannot use them', async () => {
+    const vault = fakeVault();
+    vault.port.ready = vi.fn(async () => false);
+    const h = harness(vault.port);
+    const run = await h.create();
+    expect(await h.settle(run.id)).toBe('succeeded');
+    const finished = await h.repository.get(run.id);
+    expect(h.prompts.some(prompt => prompt.includes('Saved logins'))).toBe(false);
+    expect(finished.actionApproval).toBeUndefined();
+    expect(vault.port.check).not.toHaveBeenCalled();
+    expect(vault.port.grant).not.toHaveBeenCalled();
+    expect(h.invoke).not.toHaveBeenCalled();
+    expect(JSON.stringify(finished.steps.flatMap(step => step.observations))).toContain('credentials_unavailable');
+  });
+
   it('records 只允许这一次 as a grant for this Run only', async () => {
     const vault = fakeVault();
     const h = harness(vault.port);
@@ -162,6 +195,8 @@ describe('saved logins in the engine', () => {
     const waiting = await h.repository.get(run.id);
     await h.engine.command(run.id, 'approve-action', { idempotencyKey: waiting.actionApproval!.idempotencyKey, decision: 'always' });
     expect(vault.grants).toEqual([{ id: CRED, kind: 'run', runId: run.id }]);
+    // What was granted is recorded, so the page can say it was this Run only.
+    expect((await h.repository.get(run.id)).actionApproval).toMatchObject({ status: 'approved', decision: 'once' });
     expect(await h.settle(run.id)).toBe('succeeded');
   });
 

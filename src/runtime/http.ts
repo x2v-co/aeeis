@@ -41,7 +41,7 @@ import { externalBudgetSchema, modelBudgetSchema, requestSchema } from './contra
 import { projectRunGraphs } from './graphs.js';
 import { explainRun } from './explanation.js';
 import { AeeisConflict, AeeisNotFound, AeeisService } from '../application/aeeis-service.js';
-import { ThreadService } from '../application/thread-service.js';
+import { publicThreadRunSchema, ThreadService } from '../application/thread-service.js';
 import { ConversationService, ReplayablePreparationError } from '../application/conversation-service.js';
 import { BotDialogueService } from '../application/bot-dialogue-service.js';
 import { InMemoryBotDialogueStore, type BotDialogueStore } from '../bot-dialogues.js';
@@ -3028,6 +3028,7 @@ export function buildApp(options: Options) {
     const scope = { owner: principal.id, tenantId: principal.tenantId };
     await options.repository.getThread(request.params.id, scope);
     if (!options.engine || !options.dispatcher) return reply.code(503).send({ error: 'Configure a model and dispatcher before starting a thread run' });
+    publicThreadRunSchema.parse(request.body);
     const run = await threads.followUp(request.params.id, request.body, scope, request.headers['idempotency-key']);
     // A lost-response retry must not restart a completed parent or child.
     // Approval/input paths wake waiting children after committing their state.

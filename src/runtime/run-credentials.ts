@@ -26,6 +26,8 @@ export interface RunCredentialPort {
   listForRun(run: RunUseContext): Promise<RunCredentialView[]>;
   check(run: RunUseContext, id: string): Promise<UseDecision>;
   grant(scope: { owner: string; tenantId: string }, id: string, run: RunUseContext, kind: 'lasting' | 'run'): Promise<CredentialGrant>;
+  /** Whether this Run's sandbox host can reach a credential host and get a pass. Missing: assumed ready (tests). */
+  ready?(runId: string): Promise<boolean>;
 }
 
 /** Who a Run is to the vault: in a private Run (6a) the owner is both whom it works for and the Bot's owner. */
@@ -67,5 +69,5 @@ export function credentialOfRef(ref: string): string | undefined {
 export function approvalReason(view: Pick<RunCredentialView, 'label' | 'origins'> | undefined): string {
   if (!view) return '这个 Bot 想用你存的一个登录';
   const site = view.origins[0] ? new URL(view.origins[0]).host : '';
-  return `这个 Bot 想用「${view.label}」${site ? `登录 ${site}` : ''}。允许：以后这个 Bot 用它不再问；只允许这一次：只给这个 Run。`;
+  return `这个 Bot 想用「${view.label}」${site ? `登录 ${site}` : ''}\n允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run。`;
 }

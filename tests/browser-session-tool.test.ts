@@ -65,6 +65,17 @@ describe('browser with a saved login', () => {
     expect((await call(input)).status).toBe(status);
   });
 
+  it('says saved logins are ready only with a credential host and a pass signer', async () => {
+    await load(proxied);
+    expect(await gateway.savedLoginsReady(runId)).toBe(false);
+    gateway.issueRunPass = async () => 'aeeis-pass.1.claims.sig';
+    expect(await gateway.savedLoginsReady(runId)).toBe(true);
+    await gateway.close();
+    await load({ network: 'proxied', egressHosts: ['example.com'] });
+    gateway.issueRunPass = async () => 'aeeis-pass.1.claims.sig';
+    expect(await gateway.savedLoginsReady(runId)).toBe(false);
+  });
+
   it('refuses a saved login on a host with no credential host, or when no pass can be signed', async () => {
     await load({ network: 'proxied', egressHosts: ['example.com'] });
     gateway.issueRunPass = async () => 'aeeis-pass.1.claims.sig';
