@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { response, date, harness, start, doc, el, dom, ownedBot } from './support/conversations-ui.js';
+import { response, date, harness, start, doc, el, dom, ownedBot, intervals } from './support/conversations-ui.js';
 
 /**
  * Stage 6a-3b (credential vault §10): Settings → 密码与登录 lists my saved logins without ever showing a password, and
@@ -183,6 +183,21 @@ describe('Settings → 密码与登录', () => {
     expect(adderForm.querySelector<HTMLInputElement>('input[name="label"]')!.value).toBe('打到一半');
     expect(adderForm.querySelector(`input[type="checkbox"][value="${ownedBot.id}"]`)).not.toBeNull();
     expect(adderForm.querySelector('.credential-bots')!.hasAttribute('hidden')).toBe(false);
+  });
+
+  it('leaves the rows alone on a poll that brings the same Bots', async () => {
+    const { h } = open();
+    await listed();
+    await vi.waitFor(() => expect(panel().querySelector(`.credential-add input[type="checkbox"][value="${ownedBot.id}"]`)).not.toBeNull());
+    const before = row();
+    const bots = () => h.fetch.mock.calls.filter((call: any) => call[0] === '/api/bots' && (call[1]?.method ?? 'GET') === 'GET').length;
+    const seen = bots();
+    // Run the page's 2-second poll by hand.
+    const poll = intervals.find(item => item.ms === 2000)!;
+    poll.callback();
+    await vi.waitFor(() => expect(bots()).toBeGreaterThan(seen));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(row()).toBe(before);
   });
 
   it('stops offering a Bot that is removed while a form is open', async () => {

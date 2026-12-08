@@ -1915,13 +1915,17 @@ function renderCredentialsPanel(host: HTMLElement): void {
   let adder: { node: HTMLElement; fill: () => void } | undefined;
   let openFill: (() => void) | undefined;
   let shown: CredentialRow[] | undefined;
+  // The Bots the rows were last drawn with. The page re-reads the Bot list every few seconds; the rows are drawn
+  // again only when a Bot's id or name changed, never on every poll (that would take focus and clicks away).
+  const botNames = () => ownedBotRecords.map(bot => `${bot.id}\u0000${bot.name}`).join('\u0001');
+  let drawnBots = '';
   // The Bots arrived or changed: open forms offer them, and with no row open the rows are drawn again so their tags
   // name the Bots (the add form is kept, so nothing typed is lost).
   refreshCredentialBots = () => {
     if (!host.isConnected) return;
     adder?.fill();
     if (opened) openFill?.();
-    else if (shown) draw(shown);
+    else if (shown && botNames() !== drawnBots) draw(shown);
   };
   const run = async (work: () => Promise<unknown>, done: string): Promise<void> => {
     // `false` from the work means the person stopped it (say, at the spaces question): nothing changed, nothing to say.
@@ -2075,6 +2079,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
     adder ??= addForm();
     openFill = undefined;
     shown = credentials;
+    drawnBots = botNames();
     host.replaceChildren(adder.node);
     const list = element('div', '', 'member-list');
     if (!credentials.length) list.append(element('p', '还没有存登录。', 'muted'));
