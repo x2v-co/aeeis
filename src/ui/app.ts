@@ -1866,6 +1866,12 @@ function credentialPolicyFields(policy?: CredentialRow['policy']): { nodes: HTML
   const bots = element('div', '', 'memory-form-row credential-bots');
   bots.append(element('span', '哪些 Bot 能用（都不选就是我所有的 Bot）：', 'muted'));
   const fill = () => {
+    // A Bot that was removed meanwhile is no longer offered: ticking it would only get the save refused.
+    for (const check of [...checks]) {
+      if (ownedBotRecords.some(bot => bot.id === check.value)) continue;
+      check.closest('label')?.remove();
+      checks.splice(checks.indexOf(check), 1);
+    }
     for (const bot of ownedBotRecords) {
       if (checks.some(check => check.value === bot.id)) continue;
       const label = element('label', '', 'memory-check');
@@ -1908,7 +1914,15 @@ function renderCredentialsPanel(host: HTMLElement): void {
   // Kept across redraws, so opening a row never throws away what is being typed here; rebuilt after a save.
   let adder: { node: HTMLElement; fill: () => void } | undefined;
   let openFill: (() => void) | undefined;
-  refreshCredentialBots = () => { adder?.fill(); openFill?.(); };
+  let shown: CredentialRow[] | undefined;
+  // The Bots arrived or changed: open forms offer them, and with no row open the rows are drawn again so their tags
+  // name the Bots (the add form is kept, so nothing typed is lost).
+  refreshCredentialBots = () => {
+    if (!host.isConnected) return;
+    adder?.fill();
+    if (opened) openFill?.();
+    else if (shown) draw(shown);
+  };
   const run = async (work: () => Promise<unknown>, done: string): Promise<void> => {
     // `false` from the work means the person stopped it (say, at the spaces question): nothing changed, nothing to say.
     try {
@@ -2047,6 +2061,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
         const cleared = use.action === 'update' && use.reason === '清掉了登录态';
         const what = cleared ? '清掉了登录态'
           : use.action === 'grant' && !byBot && use.botId ? `允许 ${credentialBotName(use.botId)} 用`
+          : use.action === 'revoke' && !byBot && use.botId ? `撤回了 ${credentialBotName(use.botId)} 的允许`
           : `${CREDENTIAL_ACTION[use.action] ?? use.action}${use.field ? CREDENTIAL_FIELD[use.field] ?? '' : ''}`;
         const where = use.origin ? `（${credentialSites([use.origin])}）` : '';
         const why = use.reason && !cleared ? `：${use.reason}` : '';
@@ -2059,6 +2074,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
   const draw = (credentials: CredentialRow[]): void => {
     adder ??= addForm();
     openFill = undefined;
+    shown = credentials;
     host.replaceChildren(adder.node);
     const list = element('div', '', 'member-list');
     if (!credentials.length) list.append(element('p', '还没有存登录。', 'muted'));
@@ -3053,6 +3069,7 @@ function ownedRosterBot(bot: OwnedBotView): RosterBot {
 function rememberOwnedBot(bot: OwnedBotView): void {
   const next = ownedRosterBot(bot);
   ownedBotRecords = [...ownedBotRecords.filter(item => item.id !== next.id), next];
+  refreshCredentialBots?.();
 }
 function loadCustomBots(): RosterBot[] {
   const raw = localStorage.getItem(CUSTOM_BOTS_KEY);
@@ -7910,6 +7927,7 @@ async function removeOwnedBot(id: string): Promise<void> {
   if (!window.confirm(`移除${bot.name}。这位会从房间里撤下，名额空出来。这个编号留下。还要人处理的事会交给 AEEIS。`)) return;
   await api(`/bots/${encodeURIComponent(id)}`, undefined, 'DELETE');
   ownedBotRecords = ownedBotRecords.filter(item => item.id !== id);
+  refreshCredentialBots?.();
   if (selectedBotId === id) { selectedBotId = 'aeeis'; localStorage.setItem('aeeis.bot', 'aeeis'); }
   renderBotRoster();
   selectBot('aeeis');

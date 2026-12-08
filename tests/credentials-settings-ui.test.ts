@@ -15,10 +15,12 @@ const login = (over: Record<string, unknown> = {}) => ({
 });
 
 interface Call { method: string; url: string; body?: any }
-function open(options: { page?: unknown; confirm?: () => boolean; answer?: (call: Call) => unknown } = {}) {
+function open(options: { page?: unknown; confirm?: () => boolean; answer?: (call: Call) => unknown; bots?: Promise<unknown> } = {}) {
   const calls: Call[] = [];
   let listed = [login()];
   const h = harness(undefined, { owned: true, handler: (url: string, init: any) => {
+    // A test can hold the Bot list back until the logins are on the page.
+    if (options.bots && url === '/api/bots' && (init?.method ?? 'GET') === 'GET') return options.bots.then(() => response([ownedBot]));
     if (!String(url).startsWith('/api/credentials')) return undefined;
     const call = { method: init?.method ?? 'GET', url, body: init?.body ? JSON.parse(init.body) : undefined };
     calls.push(call);
@@ -35,6 +37,7 @@ function open(options: { page?: unknown; confirm?: () => boolean; answer?: (call
       { action: 'path_denied', actor: 'bot:bot_00000001', botId: 'bot_00000001', origin: 'https://github.com', outcome: 'denied', reason: '设置页不让进', at: date },
       { action: 'update', actor: 'owner', outcome: 'ok', reason: '清掉了登录态', at: date },
       { action: 'grant', actor: 'owner', runId: 'run-1', botId: 'bot_00000001', outcome: 'ok', at: date },
+      { action: 'revoke', actor: 'owner', botId: 'bot_00000001', outcome: 'ok', at: date },
     ] });
     if (call.method === 'DELETE') return { ok: true, status: 204, text: async () => '' };
     if (call.method === 'PUT') return response(login(call.body.label ? { label: call.body.label } : {}));
@@ -165,6 +168,40 @@ describe('Settings → 密码与登录', () => {
     expect(calls.filter(call => call.method === 'PUT')[1]!.body.policy).toEqual({ bots: [], approval: 'first_use' });
   });
 
+  it('fills the Bots into forms and tags already on the page when the Bot list comes late', async () => {
+    let release!: () => void;
+    const bots = new Promise<void>(resolve => { release = resolve; });
+    open({ bots, page: { enabled: true, credentials: [login({ policy: { bots: [ownedBot.id], rooms: [], approval: 'first_use', blockedPaths: [] } })] } });
+    await listed();
+    const adderForm = panel().querySelector<HTMLFormElement>('.credential-add form')!;
+    set(adderForm, 'label', '打到一半');
+    expect(row().textContent).toContain(`只给 ${ownedBot.id}`);
+    expect(adderForm.querySelector('.credential-bots')!.hasAttribute('hidden')).toBe(true);
+    release();
+    await vi.waitFor(() => expect(row().textContent).toContain(`只给 ${ownedBot.name}`));
+    expect(panel().querySelector<HTMLFormElement>('.credential-add form')).toBe(adderForm);
+    expect(adderForm.querySelector<HTMLInputElement>('input[name="label"]')!.value).toBe('打到一半');
+    expect(adderForm.querySelector(`input[type="checkbox"][value="${ownedBot.id}"]`)).not.toBeNull();
+    expect(adderForm.querySelector('.credential-bots')!.hasAttribute('hidden')).toBe(false);
+  });
+
+  it('stops offering a Bot that is removed while a form is open', async () => {
+    const { h } = open();
+    await listed();
+    await vi.waitFor(() => expect(panel().querySelector(`.credential-add input[type="checkbox"][value="${ownedBot.id}"]`)).not.toBeNull());
+    button('改').click();
+    expect(row().querySelector(`form input[type="checkbox"][value="${ownedBot.id}"]`)).not.toBeNull();
+    // Removing the Bot from the roster goes through removeOwnedBot, which asks first (confirm answers yes here).
+    // Remove it the way the roster does: open its chat, then 移除 on its profile (confirm answers yes here).
+    await vi.waitFor(() => expect([...el('chats').querySelectorAll('button')].some(item => item.textContent?.includes(ownedBot.name))).toBe(true));
+    [...el('chats').querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent?.includes(ownedBot.name))!.click();
+    await vi.waitFor(() => expect(dom.window.localStorage.getItem('aeeis.bot')).toBe(ownedBot.id));
+    el<HTMLButtonElement>('bot-profile-remove').click();
+    await vi.waitFor(() => expect(h.fetch.mock.calls.some(call => call[0] === `/api/bots/${ownedBot.id}` && call[1]?.method === 'DELETE')).toBe(true));
+    await vi.waitFor(() => expect(row().querySelector(`form input[type="checkbox"][value="${ownedBot.id}"]`)).toBeNull());
+    expect(panel().querySelector(`.credential-add input[type="checkbox"][value="${ownedBot.id}"]`)).toBeNull();
+  });
+
   it('keeps what is typed in the add form while a row is opened', async () => {
     open();
     await listed();
@@ -223,9 +260,10 @@ describe('Settings → 密码与登录', () => {
     const { calls } = open();
     await listed();
     button('最近使用').click();
-    await vi.waitFor(() => expect(row().querySelectorAll('.credential-uses li')).toHaveLength(4));
+    await vi.waitFor(() => expect(row().querySelectorAll('.credential-uses li')).toHaveLength(5));
     expect(calls.some(call => call.url === `/api/credentials/${ID}/uses?limit=30`)).toBe(true);
-    const [filled, denied, cleared, granted] = [...row().querySelectorAll('.credential-uses li')];
+    const [filled, denied, cleared, granted, revoked] = [...row().querySelectorAll('.credential-uses li')];
+    expect(revoked!.textContent).toMatch(/你撤回了 阿研 的允许$/);
     // The owner gave the permission; the Bot only received it.
     expect(granted!.textContent).toMatch(/你允许 阿研 用$/);
     expect(filled!.textContent).toContain('阿研填了密码');
