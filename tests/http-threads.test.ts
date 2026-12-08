@@ -195,6 +195,15 @@ describe('authenticated thread API', () => {
     expect(JSON.stringify((await repository.get(child.id)).context.threadHistory)).toBe(frozen);
     expect((await repository.get(root.id)).status).toBe('succeeded');
   });
+  it('refuses saved logins asked for in a follow-up request: only a private chat sets them', async () => {
+    const { app, repository, headers } = await fixture();
+    const root = threadRun();
+    await repository.create(root);
+    const thread = (await app.inject({ method: 'POST', url: '/api/threads', headers, payload: { initialRunId: root.id } })).json();
+    const response = await app.inject({ method: 'POST', url: `/api/threads/${thread.id}/runs`, headers, payload: { request: { goal: 'Sign in', credentials: { botId: 'bot_1' } } } });
+    expect(response.statusCode).toBe(400);
+    expect((await repository.list()).map(run => run.id)).toEqual([root.id]);
+  });
   it('redacts copied parent credentials before persisting history or exposing child shares and debug bundles', async () => {
     const { app, repository, headers, directory } = await fixture();
     // These opaque values are recognizable only through the parent's fields.

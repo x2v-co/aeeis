@@ -7,6 +7,10 @@ import { answerArtifact, readableAnswer } from '../readable-answer.js';
 import { planReview } from './plan-review.js';
 import { artifactDownloadLink, releaseArtifactDownloads, renderArtifactMarkdown } from './artifact-markdown.js';
 import { isFillablePdfArtifact, renderFillablePdf } from './fillable-pdf.js';
+/** Mirrors src/runtime/run-credentials.ts: an approval for a saved login carries `credential:<id>`. */
+const CREDENTIAL_REF_PREFIX = 'credential:';
+/** The card's title is the reason's first line (run-credentials approvalReason puts a line break after it). */
+function credentialCardTitle(reason: string): string { return reason.split('\n')[0]!.trim() || '这个 Bot 想用你存的一个登录'; }
 
 window.addEventListener('pagehide', releaseArtifactDownloads);
 
@@ -6413,6 +6417,23 @@ function conversationDecisionCard(task: ConversationTaskView, answerDraft = ''):
   head.append(element('span', '需要你', 'decision-card-badge'));
   if (action?.step) head.append(element('span', action.step, 'decision-card-step'));
   card.append(head);
+  if (action && action.ref.startsWith(CREDENTIAL_REF_PREFIX)) {
+    // Stage 6a-3 (credential vault §7): the words come from the vault (the credential's name and site), never the model.
+    card.dataset.kind = 'credential';
+    card.setAttribute('aria-label', `「${task.title}」想用你存的登录`);
+    card.append(element('strong', credentialCardTitle(action.reason), 'decision-card-title'));
+    card.append(element('p', '它看不到密码：密码由单独的登录浏览器填，只填进这个登录绑定的网站。允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run。', 'decision-card-note'));
+    const actions = element('div', '', 'decision-card-actions');
+    const allow = dashboardButton('允许', () => decideConversationAction(task, 'always'));
+    allow.className = 'decision-primary'; allow.dataset.cardDecision = 'always';
+    const once = dashboardButton('只允许这一次', () => decideConversationAction(task, 'once'));
+    once.dataset.cardDecision = 'once';
+    const deny = dashboardButton('拒绝', () => decideConversationAction(task, 'deny'));
+    deny.dataset.cardDecision = 'deny';
+    actions.append(allow, once, deny);
+    card.append(actions);
+    return card;
+  }
   if (action) {
     card.setAttribute('aria-label', `「${task.title}」等你决定一个动作`);
     card.append(element('strong', action.kind === 'agent' ? `想交给外部代理 ${action.ref}` : `想调用 ${action.ref}`, 'decision-card-title'));
@@ -6456,14 +6477,22 @@ async function decideConversationAction(task: ConversationTaskView, decision: 'o
   const epoch = conversationEpoch, runId = task.runId;
   conversationBusy = true; updateConversationControls();
   try {
-    await api(`/runs/${encodeURIComponent(runId)}/approve-action`, { idempotencyKey: action.idempotencyKey, decision });
+    const answered = await api<{ actionApproval?: { idempotencyKey?: string; decision?: string } }>(`/runs/${encodeURIComponent(runId)}/approve-action`, { idempotencyKey: action.idempotencyKey, decision });
+    // A saved login set to ask on every Run takes 「允许」 as this Run only; say what was actually granted.
+    const kept = answered?.actionApproval?.idempotencyKey === action.idempotencyKey && answered.actionApproval.decision === 'once' && decision === 'always';
     if (epoch !== conversationEpoch) return;
     await refreshConversation(false, true);
     if (epoch !== conversationEpoch) return;
     if (currentId === runId) await refresh();
     void refreshHandoffViews();
     if (epoch !== conversationEpoch) return;
-    const done: Record<typeof decision, string> = {
+    const credential = action.ref.startsWith(CREDENTIAL_REF_PREFIX);
+    const done: Record<typeof decision, string> = credential ? {
+      once: `只给这个 Run 用这一次，「${task.title}」接着做。`,
+      always: kept ? `这个登录设成每个 Run 都要你允许，这次只给这个 Run 用；「${task.title}」接着做。` : `已允许这个 Bot 以后用这个登录，「${task.title}」接着做。`,
+      deny: `没让它用，「${task.title}」会接着做，并知道你没同意。`,
+      block: `没让它用，「${task.title}」会接着做，并知道你没同意。`,
+    } : {
       once: `已批准 ${action.ref} 这一次，「${task.title}」接着做。`,
       always: `已允许 ${action.ref}，「${task.title}」接着做。它已加到设置里的动作清单，以后的 Run 不再问。`,
       deny: `没有执行 ${action.ref}，「${task.title}」会接着做，并知道你没同意。`,
@@ -10389,7 +10418,22 @@ function renderRunDecision(run: RunView): void {
     reviewGrid.replaceChildren();
     reviewTasks.replaceChildren();
     reviewActions.replaceChildren();
-    if (isReview && pendingAction) {
+    if (isReview && pendingAction && pendingAction.ref.startsWith(CREDENTIAL_REF_PREFIX)) {
+      const item = element('div', '', 'review-fact');
+      item.append(element('small', '想用你存的登录'), element('strong', credentialCardTitle(pendingAction.reason)));
+      reviewGrid.append(item);
+      reviewTasks.append(element('p', '它看不到密码：密码由单独的登录浏览器填，只填进这个登录绑定的网站。允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run；拒绝时这一步不做，Run 会继续，执行器会知道原因。', 'muted'));
+      if (!readOnlyShare && run.canEdit !== false) {
+        const decide = (decision: 'once' | 'always' | 'deny') => () => command('approve-action', { idempotencyKey: pendingAction.idempotencyKey, decision });
+        const allow = button('允许', decide('always'));
+        allow.className = 'decision-primary'; allow.dataset.actionDecision = 'always';
+        const once = button('只允许这一次', decide('once'));
+        once.dataset.actionDecision = 'once';
+        const deny = button('拒绝', decide('deny'));
+        deny.dataset.actionDecision = 'deny';
+        reviewActions.append(allow, once, deny);
+      }
+    } else if (isReview && pendingAction) {
       const reviewValues: Array<[string, string]> = [
         ['动作', `${pendingAction.kind === 'agent' ? '交给外部代理' : '调用工具'} ${pendingAction.ref}`],
         ['任务', pendingAction.taskId],

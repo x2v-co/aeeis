@@ -41,7 +41,7 @@ import { externalBudgetSchema, modelBudgetSchema, requestSchema } from './contra
 import { projectRunGraphs } from './graphs.js';
 import { explainRun } from './explanation.js';
 import { AeeisConflict, AeeisNotFound, AeeisService } from '../application/aeeis-service.js';
-import { ThreadService } from '../application/thread-service.js';
+import { publicThreadRunSchema, ThreadService } from '../application/thread-service.js';
 import { ConversationService, ReplayablePreparationError } from '../application/conversation-service.js';
 import { BotDialogueService } from '../application/bot-dialogue-service.js';
 import { InMemoryBotDialogueStore, type BotDialogueStore } from '../bot-dialogues.js';
@@ -1987,7 +1987,7 @@ export function buildApp(options: Options) {
     const plans = await options.domain.listPlans(request.params.id, principal.id, principal.tenantId);
     const plan = plans[0];
     if (!plan) throw new AeeisNotFound(`Goal ${request.params.id} has no plan`);
-    const body = requestSchema.omit({ goal: true, goalId: true, taskExecution: true }).parse(request.body ?? {});
+    const body = requestSchema.omit({ goal: true, goalId: true, taskExecution: true, credentials: true }).parse(request.body ?? {});
     const dispatches = await options.taskScheduler.schedulePlan(plan.id, { owner: principal.id, tenantId: principal.tenantId }, { runOptions: body });
     return reply.code(202).send({ goalId: request.params.id, planId: plan.id, dispatches: dispatches.map(publicTaskDispatch) });
   });
@@ -2083,7 +2083,7 @@ export function buildApp(options: Options) {
     const task = plan.nodes.find(node => node.id === request.params.taskId);
     if (!task) throw new AeeisNotFound(`Unknown task: ${request.params.taskId}`);
     const goal = await options.domain.getGoal(plan.goalId, principal.id, principal.tenantId);
-    const body = requestSchema.omit({ goal: true, goalId: true, taskExecution: true }).parse(request.body ?? {});
+    const body = requestSchema.omit({ goal: true, goalId: true, taskExecution: true, credentials: true }).parse(request.body ?? {});
     const run = await options.engine.create({ goal: `${goal.title}：${task.title}`, goalId: goal.id, taskExecution: { domainPlanId: plan.id, taskId: task.id }, ...body }, principal.id, principal.tenantId);
     await notify(run.id);
     return reply.code(202).send({ id: run.id, goalId: goal.id, domainPlanId: plan.id, taskId: task.id });
@@ -2099,7 +2099,7 @@ export function buildApp(options: Options) {
     if (!options.taskScheduler) return reply.code(503).send({ error: 'Task scheduler is not configured' });
     if (!options.domain) throw new Conflict('Goal domain is not configured');
     const principal = principalOf(request);
-    const body = requestSchema.omit({ goal: true, goalId: true, taskExecution: true }).parse(request.body ?? {});
+    const body = requestSchema.omit({ goal: true, goalId: true, taskExecution: true, credentials: true }).parse(request.body ?? {});
     const dispatches = await options.taskScheduler.schedulePlan(request.params.id, { owner: principal.id, tenantId: principal.tenantId }, { runOptions: body });
     return reply.code(202).send({ planId: request.params.id, dispatches: dispatches.map(publicTaskDispatch) });
   });
@@ -2111,7 +2111,7 @@ export function buildApp(options: Options) {
   app.post<{ Params: { planId: string; taskId: string } }>('/api/plans/:planId/tasks/:taskId/schedule', async (request, reply) => {
     if (!options.taskScheduler) return reply.code(503).send({ error: 'Task scheduler is not configured' });
     const principal = principalOf(request);
-    const body = requestSchema.omit({ goal: true, goalId: true, taskExecution: true }).parse(request.body ?? {});
+    const body = requestSchema.omit({ goal: true, goalId: true, taskExecution: true, credentials: true }).parse(request.body ?? {});
     const dispatch = await options.taskScheduler.scheduleNodeById(request.params.planId, request.params.taskId, { owner: principal.id, tenantId: principal.tenantId }, { runOptions: body });
     return reply.code(202).send(publicTaskDispatch(dispatch));
   });
@@ -3028,6 +3028,7 @@ export function buildApp(options: Options) {
     const scope = { owner: principal.id, tenantId: principal.tenantId };
     await options.repository.getThread(request.params.id, scope);
     if (!options.engine || !options.dispatcher) return reply.code(503).send({ error: 'Configure a model and dispatcher before starting a thread run' });
+    publicThreadRunSchema.parse(request.body);
     const run = await threads.followUp(request.params.id, request.body, scope, request.headers['idempotency-key']);
     // A lost-response retry must not restart a completed parent or child.
     // Approval/input paths wake waiting children after committing their state.
@@ -3036,7 +3037,7 @@ export function buildApp(options: Options) {
   });
   app.post('/api/runs', async (request, reply) => {
     if (!options.engine || !options.dispatcher) return reply.code(503).send({ error: 'Configure a pinned model or AEEIS_PLANPRICE_URL with provider endpoints before starting an agent run' });
-    const body = requestSchema.omit({ goalId: true, taskExecution: true }).parse(request.body);
+    const body = requestSchema.omit({ goalId: true, taskExecution: true, credentials: true }).parse(request.body);
     const principal = principalOf(request); const run = await options.engine.create(body, principal.id, principal.tenantId);
     await notify(run.id); return reply.code(202).send({ id: run.id });
   });
@@ -3044,7 +3045,7 @@ export function buildApp(options: Options) {
     if (!options.domain || !options.engine || !options.dispatcher) return reply.code(503).send({ error: 'Configure the Goal service, model and dispatcher before starting a Goal run' });
     const principal = principalOf(request);
     const goal = await options.domain.getGoal(request.params.id, principal.id, principal.tenantId);
-    const body = requestSchema.omit({ goal: true, goalId: true, taskExecution: true }).parse(request.body ?? {});
+    const body = requestSchema.omit({ goal: true, goalId: true, taskExecution: true, credentials: true }).parse(request.body ?? {});
     const run = await options.engine.create({ goal: goal.title, goalId: goal.id, ...body }, principal.id, principal.tenantId);
     await notify(run.id); return reply.code(202).send({ id: run.id, goalId: goal.id });
   });

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { contextDecisionSchema, memoryRecallDecisionSchema, workingMemoryOptionSchema, type WorkingMemory } from './working-memory.js';
+import { credentialsListDecisionSchema } from './run-credentials.js';
 import { csvQueryDecisionSchema } from './csv-query.js';
 import { structuredSourceDecisionSchemas } from './source-readers.js';
 import { pdfDecisionSchemas, pdfValueSchema, type PdfOutput } from './fillable-pdf.js';
@@ -114,6 +115,9 @@ export const requestSchema = z.object({
   /** Stage 5d-1: bring this group's team rules and channel memory. The engine reads them as the Run's owner, so a group
    * the owner cannot read brings nothing. */
   channelMemory: z.object({ roomId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/) }).strict().optional(),
+  /** Stage 6a-3 (credential vault §7): the owner's own Bot this Run works as. Its saved logins may be used, after the
+   * vault's checks; the vault also checks that the Bot is the owner's. Private Runs only until stage 6b. */
+  credentials: z.object({ botId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/) }).strict().optional(),
 }).strict();
 export const nodeSchema = z.object({
   id: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
@@ -146,6 +150,7 @@ export const decisionSchema = z.discriminatedUnion('type', [
     csvQueryDecisionSchema,
     contextDecisionSchema,
     memoryRecallDecisionSchema,
+    credentialsListDecisionSchema,
     ...structuredSourceDecisionSchemas,
     ...pdfDecisionSchemas,
   ]),
@@ -417,6 +422,8 @@ export interface AgentRun {
   partial?: boolean;
   limitations?: string[];
   schemaVersion: 1; id: string; revision: number; owner: string; tenantId?: string;
+  /** Stage 6a-3: the owner's Bot whose saved logins this Run may use (TaskRequest.credentials). */
+  credentials?: { botId: string };
   /** Optional cross-run conversation membership, assigned by the repository. */
   threadId?: string; parentRunId?: string; threadSequence?: number;
   goal: string; goalId?: string; domainPlanId?: string;

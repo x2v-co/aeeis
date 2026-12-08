@@ -1,3 +1,4 @@
+import { credentialOfRef } from './run-credentials.js';
 import type { AgentRun, RunStatus } from './contracts.js';
 import { projectRunGraphs } from './graphs.js';
 import { runInputRequest } from './input-requests.js';
@@ -79,6 +80,10 @@ function countState(counter: Counter, state: string): void {
 function attentionFor(run: AgentRun): RunExplanation['attention'] {
   if (run.status === 'needs_approval' && run.actionApproval?.status === 'pending') {
     const pending = run.actionApproval;
+    if (credentialOfRef(pending.ref)) {
+      const title = pending.reason.split('\n')[0]!.slice(0, 240);
+      return { kind: 'approve_action', nextAction: `决定是否让这个 Bot 用你存的登录：允许、只允许这一次或拒绝。${title}。`, blockers: [{ kind: 'action_approval', detail: `等待允许使用存下的登录：${title}`, refs: [pending.ref, pending.idempotencyKey] }] };
+    }
     return { kind: 'approve_action', nextAction: `决定这一个动作：仅这一次、以后都允许、拒绝或阻止。原因：${pending.reason.slice(0, 240)}。`, blockers: [{ kind: 'action_approval', detail: `等待批准动作 ${pending.ref}`, refs: [pending.ref, pending.idempotencyKey] }] };
   }
   if (run.status === 'needs_approval') {

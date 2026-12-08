@@ -7,6 +7,7 @@ import { readSnapshot, commitSnapshot } from './sandbox-workspace.js';
 import { ClaudeCodeTransport, executorConfigSchema } from './executor.js';
 import { EXPORT_LIMITS, EXPORT_SKIP, REPO_PUSH_TOOL, REPO_PUSH_VERSION, RepoConnector, reposConfigSchema } from './repo-connector.js';
 import { z } from 'zod';
+import { CREDENTIAL_ID } from './runtime/run-credentials.js';
 import { digestProtocol } from './protocol.js';
 import { PreviewProxy } from './preview-proxy.js';
 import type { MachineInterrupt, MachineInterruptResult, Receipt, ToolCallContext, ToolDescriptor, ToolGateway, ToolInvocation, ToolResult } from './integrations.js';
@@ -74,18 +75,25 @@ const schemas = {
     z.object({ action: z.literal('preview'), port: z.number().int().min(1024).max(65535) }).strict(),
   ]),
   browser: z.object({
-    url: z.string().url().max(2000).refine(value => /^https?:\/\//.test(value), 'Use an http:// or https:// URL'),
+    url: z.string().url().max(2000).refine(value => /^https?:\/\//.test(value), 'Use an http:// or https:// URL').optional(),
+    /** Stage 6a-3 (credential vault §5.2): a saved login's id. The steps then run in that credential's login browser on
+     * the credential host, which types the values; this container never sees them. */
+    session: z.string().regex(CREDENTIAL_ID, 'session is a saved login id from credentials.list (cred_…)').optional(),
     steps: z.array(z.discriminatedUnion('action', [
       z.object({ action: z.literal('click'), selector: z.string().min(1).max(500) }).strict(),
       z.object({ action: z.literal('type'), selector: z.string().min(1).max(500), text: z.string().max(10_000) }).strict(),
       z.object({ action: z.literal('press'), key: z.string().min(1).max(50) }).strict(),
       z.object({ action: z.literal('wait'), selector: z.string().min(1).max(500).optional(), ms: z.number().int().min(0).max(10_000).optional() }).strict(),
+      z.object({ action: z.literal('fill_credential'), field: z.enum(['username', 'password', 'totp']), selector: z.string().min(1).max(500) }).strict(),
+      z.object({ action: z.literal('sign_in') }).strict(),
     ])).max(30).default([]),
     screenshot: z.boolean().default(true),
     fullPage: z.boolean().default(false),
     width: z.number().int().min(320).max(2560).default(1280),
     height: z.number().int().min(320).max(2560).default(800),
-  }).strict(),
+  }).strict()
+    .refine(input => input.session || input.url, 'url is required unless session names a saved login')
+    .refine(input => input.session || !input.steps.some(step => step.action === 'fill_credential' || step.action === 'sign_in'), 'fill_credential and sign_in need session'),
   'web-fetch': z.object({ input: z.string().url().max(8000) }).strict(),
 };
 const descriptions: Record<typeof names[number], string> = {
@@ -97,7 +105,7 @@ const descriptions: Record<typeof names[number], string> = {
   python: 'Run Python 3.12 in this Run persistent Linux container. Installed packages and files persist between calls and AEEIS restarts. Network follows sandbox policy. Put final deliverable files under artifacts/ to export them to the host. No host files or credentials are mounted.',
   shell: 'Execute Bash in /workspace inside this Run persistent Linux container. Can use git, apt, pip, install dependencies and run system commands. Container root is available; no host mounts or Docker socket. Put deliverables in artifacts/. Use process start for persistent services. Foreground timeout stops ALL processes in this Run but preserves its files.',
   process: 'Manage background commands in this Run container: start, list, logs (last 24 KB per stream), stop, ports (host loopback mappings). Use returned processId. Services persist between tool calls and AEEIS restarts, until Run completion, idle expiry, timeout or explicit stop. Listen on 0.0.0.0 inside the container to use configured published ports. preview returns a private link to a running dev server, for the configured preview ports; share it with the people reviewing the work.',
-  browser: 'Open a page in headless Chromium inside this Run container, optionally click, type, press keys or wait, then return the title, HTTP status, visible text, console errors and failed requests. A screenshot is saved under artifacts/screenshots/ and its path and SHA-256 are returned. Use http://127.0.0.1:<port> for a dev server started with process start. Each call opens a fresh page.',
+  browser: 'Open a page in headless Chromium inside this Run container, optionally click, type, press keys or wait, then return the title, HTTP status, visible text, console errors and failed requests. A screenshot is saved under artifacts/screenshots/ and its path and SHA-256 are returned. Use http://127.0.0.1:<port> for a dev server started with process start. Each call opens a fresh page. With "session": "<id from credentials.list>", the steps run instead in that saved login\'s own browser, which stays open for this Run between calls (url optional), restores a saved login, and accepts {"action":"sign_in"} or {"action":"fill_credential","field":"username|password|totp","selector":"..."}: the values are typed for you and hidden in what comes back.',
   'web-fetch': 'Fetch an allowlisted HTTPS URL and return bounded text evidence with source URL, fetch time and content hash. Redirects are rejected.',
 };
 const screenshotName = /^\d{8}T\d{6}-[a-f0-9]{6}\.png$/;
@@ -137,6 +145,8 @@ export class LocalToolGateway implements ToolGateway {
   private closing = false;
   /** Who each Run belongs to; the server sets it. Without it every Run is the single owner's. */
   principalOf: ((runId: string) => Promise<RunPrincipal | undefined>) | undefined;
+  /** Stage 6a-3: signs a Run pass naming this sandbox host (credentialHostName); the server sets it. */
+  issueRunPass: ((runId: string, host: string) => Promise<string>) | undefined;
   /** Publishes workspace folders to the configured repos. Its effect is outside the Run, so it is never contained. */
   repoConnector: RepoConnector | undefined;
   private constructor(readonly config: LocalToolsConfig) {
@@ -504,7 +514,11 @@ export class LocalToolGateway implements ToolGateway {
       if (previous) return previous.result ?? this.result(request, 'unknown', { error: 'A previous invocation was interrupted; reconcile before retrying.' }, startedAt);
       const id = request.toolId as typeof names[number];
       const input = schemas[id].parse(request.input);
-      if (id === 'browser') this.checkBrowserUrl((input as z.infer<typeof schemas.browser>).url);
+      const browser = id === 'browser' ? input as z.infer<typeof schemas.browser> : undefined;
+      // A saved login's sites are the credential's, enforced on the credential host; the Run's allowlist is not theirs.
+      if (browser && !browser.session) this.checkBrowserUrl(browser.url!);
+      if (browser?.session && !sandbox.credentialHost) throw new ToolError('This machine cannot use saved logins: its sandbox host has no credential host');
+      const pass = browser?.session ? await this.runPass(grant[1]!, sandbox) : undefined;
       const workspace = join(this.config.workspaceRoot, grant[1]!);
       // Validate host state before recording a possibly side-effecting invocation.
       const files = id === 'web-fetch' ? [] : await readSnapshot(workspace, this.config.sandbox.snapshotMiB * 1024 * 1024);
@@ -513,7 +527,7 @@ export class LocalToolGateway implements ToolGateway {
       const timeout = Math.max(100, Math.min(request.timeoutMs, this.config.timeoutMs));
       const response = id === 'web-fetch'
         ? { status: 'completed' as const, output: await this.webFetch(input, timeout), files: null }
-        : await sandbox.execute(grant[1]!, id, input, files, timeout, sharedWorkspace, principal);
+        : await sandbox.execute(grant[1]!, id, input, files, timeout, sharedWorkspace, principal, pass);
       if (response.files !== null) await this.saveArtifacts(grant[1]!, response.files);
       const result = this.result(request, response.status, response.output, startedAt);
       await this.saveResult(request, result);
@@ -535,6 +549,19 @@ export class LocalToolGateway implements ToolGateway {
   private async durableWrite(path: string, content: string) {
     const handle = await open(path, 'wx', 0o600);
     try { await handle.writeFile(content); await handle.sync(); } finally { await handle.close(); }
+  }
+  /** Stage 6a-3: whether this Run's sandbox host can use saved logins: it forwards to a credential host and passes are
+   * signed here. A host that cannot be found counts as not ready. */
+  async savedLoginsReady(runId: string): Promise<boolean> {
+    if (!this.issueRunPass || !this.config.tools.includes('browser')) return false;
+    try { return Boolean((await this.sandboxFor(runId)).credentialHost); } catch { return false; }
+  }
+  /** Stage 6a-3 (§5.1): a pass for this Run on this host, signed by the API. A new one for every call that uses a
+   * saved login, so it never runs out while the Run is going. */
+  private async runPass(runId: string, sandbox: DockerSandbox): Promise<string> {
+    if (!this.issueRunPass) throw new ToolError('Saved logins are not set up on this AEEIS');
+    try { return await this.issueRunPass(runId, sandbox.credentialHost!); }
+    catch (error) { throw new ToolError(error instanceof Error ? error.message : 'No pass for this Run'); }
   }
   /** The page itself is checked here for a clear error; the proxy (or no network) is what actually enforces it. */
   private checkBrowserUrl(value: string) {
