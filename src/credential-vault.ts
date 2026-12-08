@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import pg from 'pg';
 import { z } from 'zod';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
@@ -10,8 +10,9 @@ import { ContentCipher, InMemoryContentKeyStore, PostgresContentKeyStore, dataKe
 /**
  * The credential vault, stage 6a-1 of docs/design/2026-12-05-credential-vault.md: what a credential is, how it is
  * sealed and stored, and the two checks of §5.3 that decide whether a Run may use one (eligibility and permission).
- * The login browser, the Run pass and the approval cards come in later steps; nothing here ever returns a value to
- * a caller: the credential host (6a-2) will open it at the moment it types, after `check`.
+ * Stage 6a-2 adds what the credential host calls: a value leaves only through `fillForHost`, one field at the moment
+ * the login browser types it, after checks 1 and 2 here and checks 3 and 4 on the page; and the password goes into the
+ * Run's redaction table through `openForHost`. Nothing returns a value to the settings page or to a model.
  *
  * Values are sealed with their own master key (`AEEIS_VAULT_KEY_FILE`), never the content key (§4). Without
  * PostgreSQL or that key the vault stays off: file stores are plaintext.
@@ -136,6 +137,11 @@ export const credentialSchema = z.object({
   /** 6a: website logins. API keys come with the relay (6b). */
   kind: z.literal('login'),
   origins: z.array(z.string().url()).min(1).max(20),
+  /**
+   * Other hosts these sites' login pages load from (§5.1, e.g. `github.githubassets.com`): the login browser may fetch
+   * from them, never type into them.
+   */
+  auxiliaryHosts: z.array(z.string()).max(20).optional(),
   source: z.literal('builtin'),
   policy: credentialPolicySchema,
   status: credentialStatusSchema,
@@ -183,8 +189,10 @@ export type CredentialGrant = z.infer<typeof credentialGrantSchema>;
 
 export const credentialActionSchema = z.enum([
   'create', 'update', 'delete', 'grant', 'revoke', 'fill', 'session_restore',
-  'use_denied', 'fill_denied', 'path_denied', 'reveal_denied', 'leak_redacted',
+  'use_denied', 'fill_denied', 'path_denied', 'reveal_denied', 'leak_redacted', 'secret_pattern_redacted', 'session_saved',
 ]);
+export const credentialFieldSchema = z.enum(['username', 'password', 'totp']);
+export type CredentialField = z.infer<typeof credentialFieldSchema>;
 export const credentialUseSchema = z.object({
   tenantId: identity,
   credentialId: credentialIdSchema,
@@ -194,6 +202,8 @@ export const credentialUseSchema = z.object({
   runId: z.string().min(1).max(200).optional(),
   botId: identity.optional(),
   origin: z.string().max(300).optional(),
+  /** Which field a `fill` or `fill_denied` was for: password fills are what the hourly limit counts (§5.2). */
+  field: credentialFieldSchema.optional(),
   outcome: z.enum(['ok', 'denied', 'failed']),
   reason: z.string().max(300).optional(),
   at: isoDate,
@@ -289,6 +299,21 @@ export function decideUse(credential: Credential, grants: readonly CredentialGra
   return reason ? { ok: false, needsApproval: false, reason } : permission(credential, grants, run);
 }
 
+/**
+ * A login the login browser saved (§5.4): Playwright's `storageState` (cookies and localStorage) and where it was made.
+ * As secret as the password: whoever has the cookies is signed in.
+ */
+export const SAVED_LOGIN_MAX_BYTES = 512 * 1024;
+export const savedLoginSchema = z.object({
+  origin: z.string().url().max(300),
+  state: z.object({ cookies: z.array(z.record(z.string(), z.unknown())).max(2000), origins: z.array(z.record(z.string(), z.unknown())).max(200) }).passthrough()
+    .refine(state => Buffer.byteLength(JSON.stringify(state)) <= SAVED_LOGIN_MAX_BYTES, 'A saved login is at most 512 KB'),
+  /** The earliest expiry among the login's cookies; none when they are all session cookies (§5.4: the site decides). */
+  expiresAt: isoDate.optional(),
+  savedAt: isoDate,
+}).strict();
+export type SavedLogin = z.infer<typeof savedLoginSchema>;
+
 // ---------------------------------------------------------------------------------------------------------------
 // Sealing: the vault's own master key, its own data keys (`aeeis_vault_keys`).
 
@@ -308,6 +333,13 @@ export class VaultCipher {
     const record = credentialSchema.parse(await this.cipher.open({ aggregate: 'credential', tenantId, id }, sealed));
     if (record.tenantId !== tenantId || record.id !== id) throw new Error('A credential record does not match its row');
     return record;
+  }
+  /** A saved login is bound to the credential's version: a new password leaves no old login that still opens. */
+  sealSession(credential: Pick<Credential, 'tenantId' | 'id' | 'version'>, session: SavedLogin): Promise<string> {
+    return this.cipher.seal({ aggregate: 'credential-session', tenantId: credential.tenantId, id: `${credential.id}#${credential.version}` }, savedLoginSchema.parse(session));
+  }
+  async openSession(credential: Pick<Credential, 'tenantId' | 'id' | 'version'>, sealed: string): Promise<SavedLogin> {
+    return savedLoginSchema.parse(await this.cipher.open({ aggregate: 'credential-session', tenantId: credential.tenantId, id: `${credential.id}#${credential.version}` }, sealed));
   }
   rewrap() { return this.cipher.rewrap(); }
 }
@@ -332,6 +364,8 @@ export interface CredentialChange {
   dropSessions?: boolean;
 }
 
+/** `limited_first`: the first refusal in the window, decided under the credential's lock, so the owner is told exactly once. */
+export type FillOutcome = 'ok' | 'limited' | 'limited_first' | 'gone';
 export interface CredentialStore {
   init?(): Promise<void>;
   list(tenantId: string, ownerKind: Credential['ownerKind'], ownerId: string): Promise<Credential[]>;
@@ -352,6 +386,21 @@ export interface CredentialStore {
   uses(tenantId: string, credentialId: string, limit: number): Promise<CredentialUse[]>;
   /** Member removal (§7): up to `limit` of the person's own credentials, with their saved logins, grants and uses; then the uses of credentials they deleted earlier. 0 when done. */
   purgePerson(scope: PersonScope, limit: number): Promise<number>;
+  /** The newest saved login that has not expired at `now`, opened; undefined when there is none. */
+  loadSession(tenantId: string, id: string, now: string): Promise<SavedLogin | undefined>;
+  /**
+   * Keeps one saved login per origin, sealed under the credential's version. False, and nothing saved, when the
+   * credential is gone or its value changed since `version` (the login was made with a password that is no longer it).
+   */
+  saveSession(tenantId: string, id: string, version: number, session: SavedLogin, use: CredentialUse): Promise<boolean>;
+  /** Drops the credential's saved logins, e.g. when restoring one fell back to the login page. */
+  dropSessions(tenantId: string, id: string): Promise<void>;
+  /**
+   * Records a password fill unless `limit` of them already happened since `since`, across all Runs (§5.2). Counted and
+   * written under the credential's lock, so two Runs at once cannot both take the last one. `limited` records a
+   * `fill_denied` instead; `gone` records nothing (the credential was deleted meanwhile).
+   */
+  recordFill(use: CredentialUse, limit: number, since: string, denied: CredentialUse): Promise<FillOutcome>;
   close?(): Promise<void>;
 }
 
@@ -371,6 +420,8 @@ export class InMemoryCredentialStore implements CredentialStore {
   private grantRows: CredentialGrant[] = [];
   /** Each use with its credential's owner, as PostgreSQL keeps it: a removal finds uses of deleted credentials too. */
   private useRows: Array<{ use: CredentialUse; ownerKind: string; ownerId: string }> = [];
+  /** Saved logins by credential, then origin: sealed, as at rest in PostgreSQL. */
+  private readonly sessionRows = new Map<string, Map<string, { sealed: string; expiresAt?: string; savedAt: string }>>();
   private pushUse(use: CredentialUse, owner: { ownerKind: string; ownerId: string }): void { this.useRows.push({ use: credentialUseSchema.parse(use), ownerKind: owner.ownerKind, ownerId: owner.ownerId }); }
   private tail: Promise<unknown> = Promise.resolve();
   constructor(private readonly cipher: VaultCipher) {}
@@ -409,6 +460,7 @@ export class InMemoryCredentialStore implements CredentialStore {
       const change = work(current);
       const next = checkedChange(current, change);
       this.rows.set(this.key(tenantId, id), { ...row, record: await this.cipher.sealRecord(next), secret: change.secret ? await this.cipher.sealSecret(next, change.secret) : row.secret });
+      if (change.dropSessions) this.sessionRows.delete(this.key(tenantId, id));
       if (change.revoke) {
         const at = next.updatedAt;
         this.grantRows = [...this.grantRows.filter(grant => !(grant.tenantId === tenantId && grant.credentialId === id)), ...revokeIn(this.grantRows.filter(grant => grant.tenantId === tenantId && grant.credentialId === id), change.revoke.match, at, change.revoke.reason)];
@@ -422,6 +474,7 @@ export class InMemoryCredentialStore implements CredentialStore {
       const row = this.rows.get(this.key(tenantId, id));
       if (!row) return false;
       this.rows.delete(this.key(tenantId, id));
+      this.sessionRows.delete(this.key(tenantId, id));
       this.grantRows = this.grantRows.filter(grant => !(grant.tenantId === tenantId && grant.credentialId === id));
       this.pushUse(use, row);
       return true;
@@ -459,7 +512,7 @@ export class InMemoryCredentialStore implements CredentialStore {
       const ids = [...this.rows.entries()].filter(([, row]) => row.tenantId === scope.tenantId && row.ownerKind === 'user' && row.ownerId === scope.owner)
         .slice(0, batchLimit(limit)).map(([key]) => key.split('\u0000')[1]!);
       if (ids.length) {
-        for (const id of ids) this.rows.delete(this.key(scope.tenantId, id));
+        for (const id of ids) { this.rows.delete(this.key(scope.tenantId, id)); this.sessionRows.delete(this.key(scope.tenantId, id)); }
         const gone = (item: { tenantId: string; credentialId: string }) => item.tenantId === scope.tenantId && ids.includes(item.credentialId);
         this.grantRows = this.grantRows.filter(grant => !gone(grant));
         this.useRows = this.useRows.filter(row => !gone(row.use));
@@ -471,6 +524,42 @@ export class InMemoryCredentialStore implements CredentialStore {
       return orphaned.length;
     });
   }
+  async loadSession(tenantId: string, id: string, now: string): Promise<SavedLogin | undefined> {
+    const row = this.rows.get(this.key(tenantId, id));
+    const saved = [...(this.sessionRows.get(this.key(tenantId, id))?.values() ?? [])].filter(item => !item.expiresAt || item.expiresAt > now).sort((a, b) => b.savedAt.localeCompare(a.savedAt))[0];
+    if (!row || !saved) return undefined;
+    return this.cipher.openSession(await this.cipher.openRecord(tenantId, id, row.record), saved.sealed);
+  }
+  saveSession(tenantId: string, id: string, version: number, session: SavedLogin, use: CredentialUse): Promise<boolean> {
+    return this.serial(async () => {
+      const row = this.rows.get(this.key(tenantId, id));
+      if (!row) return false;
+      const credential = await this.cipher.openRecord(tenantId, id, row.record);
+      if (credential.version !== version) return false;
+      const parsed = savedLoginSchema.parse(session);
+      const sessions = this.sessionRows.get(this.key(tenantId, id)) ?? new Map();
+      sessions.set(parsed.origin, { sealed: await this.cipher.sealSession(credential, parsed), savedAt: parsed.savedAt, ...(parsed.expiresAt ? { expiresAt: parsed.expiresAt } : {}) });
+      this.sessionRows.set(this.key(tenantId, id), sessions);
+      this.pushUse(use, row);
+      return true;
+    });
+  }
+  dropSessions(tenantId: string, id: string): Promise<void> {
+    return this.serial(async () => { this.sessionRows.delete(this.key(tenantId, id)); });
+  }
+  recordFill(use: CredentialUse, limit: number, since: string, denied: CredentialUse): Promise<FillOutcome> {
+    return this.serial(async () => {
+      const row = this.rows.get(this.key(use.tenantId, use.credentialId));
+      if (!row) return 'gone' as const;
+      const recent = this.useRows.filter(item => item.use.tenantId === use.tenantId && item.use.credentialId === use.credentialId && item.use.action === 'fill' && item.use.field === 'password' && item.use.at >= since).length;
+      const allowed = recent < limit;
+      const refusedBefore = !allowed && this.useRows.some(item => item.use.tenantId === use.tenantId && item.use.credentialId === use.credentialId && item.use.action === 'fill_denied' && item.use.reason === denied.reason && item.use.at >= since);
+      this.pushUse(allowed ? use : denied, row);
+      return allowed ? 'ok' as const : refusedBefore ? 'limited' as const : 'limited_first' as const;
+    });
+  }
+  /** Tests: whether saved logins are at rest for a credential. */
+  sessionCount(tenantId: string, id: string): number { return this.sessionRows.get(this.key(tenantId, id))?.size ?? 0; }
 }
 
 export const credentialTablesMigration = `${dataKeysMigration('aeeis_vault_keys')}
@@ -668,6 +757,48 @@ export class PostgresCredentialStore implements CredentialStore {
       throw error;
     } finally { client.release(); }
   }
+  async loadSession(tenantId: string, id: string, now: string): Promise<SavedLogin | undefined> {
+    const found = await this.pool.query<{ record: string; sealed_state: string }>(`SELECT c.record, s.sealed_state FROM aeeis_credential_sessions s
+      JOIN aeeis_credentials c ON c.tenant_id = s.tenant_id AND c.id = s.credential_id
+      WHERE s.tenant_id=$1 AND s.credential_id=$2 AND (s.expires_at IS NULL OR s.expires_at > $3) ORDER BY s.created_at DESC LIMIT 1`, [tenantId, id, now]);
+    const row = found.rows[0];
+    if (!row) return undefined;
+    const credential = await this.cipher.openRecord(tenantId, id, row.record);
+    // Sealed under an older version: made with a password that is no longer it. Never opened, whatever is left of it.
+    return this.cipher.openSession(credential, row.sealed_state).catch(() => undefined);
+  }
+  async saveSession(tenantId: string, id: string, version: number, session: SavedLogin, use: CredentialUse): Promise<boolean> {
+    const parsed = savedLoginSchema.parse(session);
+    return this.transaction(tenantId, id, async client => {
+      const found = await client.query<{ record: string; owner_kind: Credential['ownerKind']; owner_id: string }>('SELECT record, owner_kind, owner_id FROM aeeis_credentials WHERE tenant_id=$1 AND id=$2', [tenantId, id]);
+      const row = found.rows[0];
+      if (!row) return false;
+      const credential = await this.cipher.openRecord(tenantId, id, row.record);
+      if (credential.version !== version) return false;
+      await client.query(`INSERT INTO aeeis_credential_sessions(tenant_id, credential_id, origin, sealed_state, created_at, expires_at) VALUES($1,$2,$3,$4,$5,$6)
+        ON CONFLICT (tenant_id, credential_id, origin) DO UPDATE SET sealed_state=EXCLUDED.sealed_state, created_at=EXCLUDED.created_at, expires_at=EXCLUDED.expires_at`,
+      [tenantId, id, parsed.origin, await this.cipher.sealSession(credential, parsed), parsed.savedAt, parsed.expiresAt ?? null]);
+      await insertUse(client, use, { ownerKind: row.owner_kind, ownerId: row.owner_id });
+      return true;
+    });
+  }
+  async dropSessions(tenantId: string, id: string): Promise<void> {
+    await this.transaction(tenantId, id, async client => { await client.query('DELETE FROM aeeis_credential_sessions WHERE tenant_id=$1 AND credential_id=$2', [tenantId, id]); });
+  }
+  async recordFill(use: CredentialUse, limit: number, since: string, denied: CredentialUse): Promise<FillOutcome> {
+    const parsed = credentialUseSchema.parse(use);
+    return this.transaction(parsed.tenantId, parsed.credentialId, async (client): Promise<FillOutcome> => {
+      const owner = await this.ownerOf(client, parsed.tenantId, parsed.credentialId);
+      if (!owner) return 'gone';
+      const count = await client.query<{ n: string }>(`SELECT count(*) AS n FROM aeeis_credential_uses WHERE tenant_id=$1 AND credential_id=$2 AND at >= $3
+        AND state->>'action' = 'fill' AND state->>'field' = 'password'`, [parsed.tenantId, parsed.credentialId, since]);
+      const allowed = Number(count.rows[0]?.n ?? 0) < limit;
+      const refusedBefore = !allowed && (await client.query(`SELECT 1 FROM aeeis_credential_uses WHERE tenant_id=$1 AND credential_id=$2 AND at >= $3
+        AND state->>'action' = 'fill_denied' AND state->>'reason' = $4 LIMIT 1`, [parsed.tenantId, parsed.credentialId, since, denied.reason ?? ''])).rowCount! > 0;
+      await insertUse(client, allowed ? parsed : denied, owner);
+      return allowed ? 'ok' : refusedBefore ? 'limited' : 'limited_first';
+    });
+  }
   async close(): Promise<void> { await this.pool.end(); }
 }
 
@@ -677,12 +808,16 @@ export class PostgresCredentialStore implements CredentialStore {
 export interface VaultScope { owner: string; tenantId: string }
 /** What the settings page shows. Never the username or the value. */
 export interface CredentialView {
-  id: string; label: string; kind: Credential['kind']; origins: string[]; status: CredentialStatus; policy: CredentialPolicy;
+  id: string; label: string; kind: Credential['kind']; origins: string[]; auxiliaryHosts: string[]; status: CredentialStatus; policy: CredentialPolicy;
   usernameHint: string; hasTotp: boolean; createdAt: string; updatedAt: string; lastUsedAt?: string; rotateSuggested?: true;
   createdBy: Credential['createdBy'];
 }
 /** What `credentials.list` gives the model (§5.2). The masked username only in the owner's own private Runs. */
 export interface RunCredentialView { id: string; label: string; origins: string[]; usernameHint?: string; hasTotp: boolean }
+
+/** A plain host name for `auxiliaryHosts`: lower-case letters, digits, dots and hyphens; no port, no address. */
+export const auxiliaryHostSchema = z.string().trim().toLowerCase().max(253)
+  .regex(/^(?=.*[a-z])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/, '附属主机只写域名，比如 github.githubassets.com');
 
 export const createCredentialSchema = z.object({
   label: z.string().trim().min(1, '起个名字，比如「GitHub 工作号」').max(LABEL_MAX).refine(noControl, '名字不能含控制字符'),
@@ -690,6 +825,7 @@ export const createCredentialSchema = z.object({
   username: z.string().max(400),
   password: z.string().max(SECRET_MAX_BYTES + 16),
   totp: z.string().max(200).optional(),
+  auxiliaryHosts: z.array(auxiliaryHostSchema).max(20).optional(),
   policy: policyPatchSchema.optional(),
   /** The page asked 「首尾有空格，确定吗」 and the person said yes. */
   confirmEdgeSpaces: z.boolean().optional(),
@@ -701,6 +837,7 @@ export const updateCredentialSchema = z.object({
   password: z.string().max(SECRET_MAX_BYTES + 16).optional(),
   /** Null removes the two-step key. */
   totp: z.string().max(200).nullable().optional(),
+  auxiliaryHosts: z.array(auxiliaryHostSchema).max(20).optional(),
   policy: policyPatchSchema.optional(),
   confirmEdgeSpaces: z.boolean().optional(),
 }).strict();
@@ -709,7 +846,55 @@ export interface CredentialVaultDeps {
   /** The person's own live Bots; `policy.bots` may only name these. */
   ownedBotIds(scope: VaultScope): Promise<string[]>;
   now?: () => Date;
+  /** Tells a credential's owner something they should know now, e.g. that the hourly login limit refused a fill (§5.2). */
+  notifyOwner?(credential: Credential, message: string): Promise<void>;
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// What the credential host gets (§5.1–5.4). Every call carries the Run, from a pass the API signed.
+
+/** Password fills per credential per hour, across all Runs (§5.2). Restoring a saved login does not count. */
+export const FILLS_PER_HOUR = 5;
+export const FILL_LIMIT_REASON = '这个账号这一小时登录太多次';
+/** What the login browser needs to know about a credential. Never the username or a value. */
+export interface HostCredential { id: string; label: string; origins: string[]; auxiliaryHosts: string[]; blockedPaths: string[]; hasTotp: boolean; version: number }
+export type UseRefusal = { ok: false; needsApproval: boolean; reason: string; limited?: true };
+/** `redact`: the values this Run must hide from now on (§8), with the label the placeholder shows. Restoring alone fetches them too. */
+export type HostOpen = { ok: true; credential: HostCredential; session?: SavedLogin; redact: Array<{ label: string; value: string }> } | UseRefusal;
+export type HostFill = { ok: true; value: string } | UseRefusal;
+/** What the login browser may report about a credential it has open (§5.3, §5.4, §8). */
+export const hostReportSchema = z.object({
+  action: z.enum(['use_denied', 'fill_denied', 'path_denied', 'leak_redacted', 'secret_pattern_redacted']),
+  reason: z.string().min(1).max(300),
+  origin: z.string().max(300).optional(),
+  field: credentialFieldSchema.optional(),
+}).strict();
+export type HostReport = z.infer<typeof hostReportSchema>;
+
+function base32Bytes(seed: string): Buffer {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = 0, value = 0;
+  const out: number[] = [];
+  for (const char of seed) {
+    value = (value << 5) | alphabet.indexOf(char);
+    bits += 5;
+    if (bits >= 8) { out.push((value >>> (bits - 8)) & 0xff); bits -= 8; }
+  }
+  return Buffer.from(out);
+}
+/** RFC 6238 with the usual settings (SHA-1, 30 seconds, 6 digits). Computed here, so the seed never leaves the API. */
+export function totpCode(seed: string, atMs: number, step = 30, digits = 6): string {
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(atMs / 1000 / step)));
+  const mac = createHmac('sha1', base32Bytes(seed)).update(counter).digest();
+  const offset = mac[mac.length - 1]! & 0x0f;
+  const number = (mac.readUInt32BE(offset) & 0x7fffffff) % 10 ** digits;
+  return String(number).padStart(digits, '0');
+}
+
+const originOf = (url: string): string | undefined => { try { const parsed = new URL(url); return parsed.origin === 'null' ? undefined : parsed.origin; } catch { return undefined; } };
+/** The Run's Bot's owner, or its group, owns this credential: the only ones a Run may report about. */
+const reportable = (credential: Credential, run: RunUseContext) => credential.tenantId === run.tenantId && (credential.ownerKind === 'user' ? credential.ownerId === run.botOwner : credential.ownerId === run.roomId);
 
 /** The stored policy with a patch applied, duplicates dropped. */
 export type PolicyPatch = { [K in keyof CredentialPolicy]?: CredentialPolicy[K] | undefined };
@@ -746,7 +931,7 @@ export class CredentialVault {
 
   static view(credential: Credential): CredentialView {
     return {
-      id: credential.id, label: credential.label, kind: credential.kind, origins: [...credential.origins], status: credential.status,
+      id: credential.id, label: credential.label, kind: credential.kind, origins: [...credential.origins], auxiliaryHosts: [...(credential.auxiliaryHosts ?? [])], status: credential.status,
       policy: structuredClone(credential.policy), usernameHint: credential.usernameHint, hasTotp: credential.hasTotp,
       createdAt: credential.createdAt, updatedAt: credential.updatedAt, createdBy: credential.createdBy,
       ...(credential.lastUsedAt ? { lastUsedAt: credential.lastUsedAt } : {}), ...(credential.rotateSuggested ? { rotateSuggested: true as const } : {}),
@@ -790,6 +975,7 @@ export class CredentialVault {
     const credential: Credential = {
       schemaVersion: 1, id: newCredentialId(), tenantId: scope.tenantId, ownerKind: 'user', ownerId: scope.owner,
       label: body.label, kind: 'login', origins: [...new Set(body.origins)], source: 'builtin',
+      ...(body.auxiliaryHosts?.length ? { auxiliaryHosts: [...new Set(body.auxiliaryHosts)] } : {}),
       policy: await this.checkedPolicy(scope, credentialPolicySchema.parse({}), body.policy),
       status: 'active', version: 1, usernameHint: maskUsername(username), hasTotp: Boolean(totp),
       createdBy: { kind: 'person', id: scope.owner }, createdAt: at, updatedAt: at,
@@ -827,6 +1013,7 @@ export class CredentialVault {
       } : undefined;
       const updated: Credential = {
         ...credential, label: body.label ?? credential.label, origins, policy, updatedAt: at,
+        ...(body.auxiliaryHosts ? { auxiliaryHosts: [...new Set(body.auxiliaryHosts)] } : {}),
         ...(secret ? { version: credential.version + 1, usernameHint: maskUsername(secret.username), hasTotp: Boolean(secret.totp) } : {}),
       };
       // A changed value means the person already acted on the warning.
@@ -890,6 +1077,110 @@ export class CredentialVault {
       await this.store.recordUse({ tenantId: run.tenantId, credentialId: id, action: 'use_denied', actor: `bot:${run.botId}`, runId: run.runId, botId: run.botId, outcome: 'denied', reason: decision.reason.slice(0, 300), at: this.now() });
     }
     return decision;
+  }
+
+  private use(run: RunUseContext, id: string, action: CredentialUse['action'], outcome: CredentialUse['outcome'], extra: Partial<Pick<CredentialUse, 'origin' | 'field' | 'reason'>> = {}): CredentialUse {
+    return { tenantId: run.tenantId, credentialId: id, action, actor: `bot:${run.botId}`, runId: run.runId, botId: run.botId, outcome, at: this.now(), ...extra };
+  }
+
+  /**
+   * Before the login browser opens (§5.3): checks 1 and 2, then the saved login if there is one, recorded as
+   * `session_restore` because restoring is a use. The password comes along only for the Run's redaction table (§8).
+   */
+  async openForHost(run: RunUseContext, id: string): Promise<HostOpen> {
+    const decision = await this.check(run, id);
+    if (!decision.ok) return decision;
+    const found = await this.store.secret(run.tenantId, id);
+    if (!found) return { ok: false, needsApproval: false, reason: '没有这条凭据' };
+    const { credential, secret } = found;
+    const session = await this.store.loadSession(run.tenantId, id, this.now());
+    if (session) await this.store.recordUse(this.use(run, id, 'session_restore', 'ok', { origin: session.origin }));
+    return {
+      ok: true,
+      credential: { id, label: credential.label, origins: [...credential.origins], auxiliaryHosts: [...(credential.auxiliaryHosts ?? [])], blockedPaths: [...credential.policy.blockedPaths], hasTotp: credential.hasTotp, version: credential.version },
+      ...(session ? { session } : {}),
+      redact: [{ label: credential.label, value: secret.password }],
+    };
+  }
+
+  /** Before every step the login browser takes (§5.3: 每一步之前第 1、2 条都再查一次). */
+  checkForHost(run: RunUseContext, id: string): Promise<UseDecision> { return this.check(run, id); }
+
+  /**
+   * One field, at the moment the login browser types it, after it passed checks 3 and 4 on the page. `origin` is the
+   * top-level page's: checked again here against the credential's origins. Password fills count toward the hourly
+   * limit; past it the owner is told.
+   */
+  async fillForHost(run: RunUseContext, id: string, field: CredentialField, origin: string): Promise<HostFill> {
+    const decision = await this.check(run, id);
+    if (!decision.ok) return decision;
+    const found = await this.store.secret(run.tenantId, id);
+    if (!found) return { ok: false, needsApproval: false, reason: '没有这条凭据' };
+    const { credential, secret } = found;
+    const pageOrigin = originOf(origin);
+    if (!pageOrigin || !credential.origins.includes(pageOrigin)) {
+      const reason = `${(pageOrigin ?? origin).slice(0, 200)} 不是这条凭据的网站`;
+      await this.store.recordUse(this.use(run, id, 'fill_denied', 'denied', { origin: origin.slice(0, 300), field, reason }));
+      return { ok: false, needsApproval: false, reason };
+    }
+    if (field === 'totp') {
+      if (!secret.totp) {
+        await this.store.recordUse(this.use(run, id, 'fill_denied', 'denied', { origin: pageOrigin, field, reason: '这条凭据没存两步验证' }));
+        return { ok: false, needsApproval: false, reason: '这条凭据没存两步验证' };
+      }
+      await this.store.recordUse(this.use(run, id, 'fill', 'ok', { origin: pageOrigin, field }));
+      return { ok: true, value: totpCode(secret.totp, (this.deps.now?.() ?? new Date()).getTime()) };
+    }
+    if (field === 'username') {
+      await this.store.recordUse(this.use(run, id, 'fill', 'ok', { origin: pageOrigin, field }));
+      return { ok: true, value: secret.username };
+    }
+    const now = this.deps.now?.() ?? new Date();
+    const since = new Date(now.getTime() - 60 * 60_000).toISOString();
+    const outcome = await this.store.recordFill(this.use(run, id, 'fill', 'ok', { origin: pageOrigin, field }), FILLS_PER_HOUR, since,
+      this.use(run, id, 'fill_denied', 'denied', { origin: pageOrigin, field, reason: FILL_LIMIT_REASON }));
+    if (outcome === 'gone') return { ok: false, needsApproval: false, reason: '没有这条凭据' };
+    if (outcome === 'limited' || outcome === 'limited_first') {
+      // Once per hour, not once per refusal: a Run stuck in a loop would otherwise send the owner one notice per try.
+      // The store decides which refusal is the first under the credential's lock, so two at once never both tell.
+      if (outcome === 'limited_first') await this.deps.notifyOwner?.(credential, `「${credential.label}」这一小时登录太多次：Bot 又要填密码，被拒绝了。很多网站会因为反复登录锁账号；看看是哪个 Run 一直在登录。`).catch(() => undefined);
+      return { ok: false, needsApproval: false, reason: FILL_LIMIT_REASON, limited: true };
+    }
+    return { ok: true, value: secret.password };
+  }
+
+  /** After the login browser sees the login worked (§5.4). Only for a credential this Run may still use, on one of its origins. */
+  async saveSessionForHost(run: RunUseContext, id: string, version: number, session: SavedLogin): Promise<{ ok: boolean; reason?: string }> {
+    const decision = await this.check(run, id);
+    if (!decision.ok) return { ok: false, reason: decision.reason };
+    const parsed = savedLoginSchema.parse(session);
+    const credential = await this.store.get(run.tenantId, id);
+    if (!credential || !credential.origins.includes(new URL(parsed.origin).origin)) return { ok: false, reason: '登录态不在这条凭据的网站上' };
+    const saved = await this.store.saveSession(run.tenantId, id, version, parsed, this.use(run, id, 'session_saved', 'ok', { origin: parsed.origin }));
+    return saved ? { ok: true } : { ok: false, reason: '这条凭据刚改过，这次的登录态不存' };
+  }
+
+  /** Restoring fell back to the login page: the site ended that login (§5.4). */
+  async dropSessionsForHost(run: RunUseContext, id: string): Promise<void> {
+    const credential = await this.store.get(run.tenantId, id);
+    if (credential && reportable(credential, run)) await this.store.dropSessions(run.tenantId, id);
+  }
+
+  /**
+   * What the login browser refused or hid. A value found where it should not have been means some layer leaked: the
+   * credential is marked 「建议更换」 (§8).
+   */
+  async reportForHost(run: RunUseContext, id: string, input: unknown): Promise<void> {
+    const report = hostReportSchema.parse(input);
+    const credential = credentialIdSchema.safeParse(id).success ? await this.store.get(run.tenantId, id) : undefined;
+    if (!credential || !reportable(credential, run)) return;
+    const use = this.use(run, id, report.action, report.action === 'leak_redacted' || report.action === 'secret_pattern_redacted' ? 'ok' : 'denied',
+      { reason: report.reason, ...(report.origin ? { origin: report.origin } : {}), ...(report.field ? { field: report.field } : {}) });
+    if (report.action === 'leak_redacted' && !credential.rotateSuggested) {
+      await this.store.update(run.tenantId, id, current => ({ credential: { ...current, rotateSuggested: true } }), () => use);
+      return;
+    }
+    await this.store.recordUse(use);
   }
 
   /** Member removal (§7). Freezing at removal time, with the 30-day wait, comes in stage 6a-3. */

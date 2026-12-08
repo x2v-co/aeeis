@@ -82,4 +82,45 @@ describe('PostgreSQL credential vault (credential vault design §3, §4)', () =>
     cleanup.push(() => rotated.close());
     expect((await rotated.secret('team-a', sealed.id))?.secret.password).toBe(PASSWORD);
   });
+
+  it.skipIf(!databaseUrl)('seals saved logins under the version, and counts password fills across Runs under the lock (§5.2, §5.4)', async () => {
+    const db = await isolatedPostgres(databaseUrl!);
+    cleanup.push(() => db.close());
+    const keys = PostgresCredentialStore.keyStore(db.url);
+    cleanup.push(() => keys.close());
+    const store = new PostgresCredentialStore(db.url, vaultCipher(randomBytes(32), keys.keys));
+    cleanup.push(() => store.close());
+    await store.init();
+    let clock = Date.parse('2026-12-07T10:00:00Z');
+    let told = 0;
+    const vault = new CredentialVault(store, { ownedBotIds: async () => ['bot-a'], now: () => new Date(clock), notifyOwner: async () => { told += 1; } });
+    const raw = new pg.Pool({ connectionString: db.url }); cleanup.push(() => raw.end());
+    const created = await vault.create(alice, { label: 'GitHub', origins: ['https://github.com'], username: 'alice@example.com', password: PASSWORD, policy: { approval: 'auto' } });
+    const run = (runId: string) => ({ tenantId: 'team-a', runId, botId: 'bot-a', botOwner: 'alice', requester: 'alice' });
+    const session = { origin: 'https://github.com', state: { cookies: [{ name: 's', value: 'COOKIE-AT-REST', domain: 'github.com', expires: -1 }], origins: [] }, savedAt: new Date(clock).toISOString() };
+
+    expect(await vault.saveSessionForHost(run('run-1'), created.id, 1, session)).toEqual({ ok: true });
+    expect(JSON.stringify((await raw.query('SELECT * FROM aeeis_credential_sessions')).rows)).not.toContain('COOKIE-AT-REST');
+    expect(await vault.openForHost(run('run-2'), created.id)).toMatchObject({ ok: true, session: { state: { cookies: [{ value: 'COOKIE-AT-REST' }] } } });
+    // A login sealed under the old password's version never opens under the new one, even if its row came back.
+    const old = (await raw.query('SELECT * FROM aeeis_credential_sessions')).rows[0];
+    await vault.update(alice, created.id, { password: 'Changed-Pa55word' });
+    expect((await raw.query('SELECT count(*)::int AS n FROM aeeis_credential_sessions')).rows[0].n).toBe(0);
+    await raw.query('INSERT INTO aeeis_credential_sessions(tenant_id, credential_id, origin, sealed_state, created_at, expires_at) VALUES($1,$2,$3,$4,$5,$6)', [old.tenant_id, old.credential_id, old.origin, old.sealed_state, old.created_at, old.expires_at]);
+    expect(await store.loadSession('team-a', created.id, new Date(clock).toISOString())).toBeUndefined();
+    const PASSWORD2 = 'Changed-Pa55word';
+
+    // Ten Runs at once: exactly five password fills get through, and the owner hears of the refusals exactly once.
+    const results = await Promise.all(Array.from({ length: 10 }, (_, n) => vault.fillForHost(run(`run-${n}`), created.id, 'password', 'https://github.com/login')));
+    expect(results.filter(result => result.ok)).toHaveLength(5);
+    expect(results.filter(result => !result.ok && result.limited)).toHaveLength(5);
+    expect(told).toBe(1);
+    const counted = await raw.query("SELECT state->>'action' AS action, count(*)::int AS n FROM aeeis_credential_uses WHERE state->>'field' = 'password' GROUP BY 1 ORDER BY 1");
+    expect(counted.rows).toEqual([{ action: 'fill', n: 5 }, { action: 'fill_denied', n: 5 }]);
+    clock += 61 * 60_000;
+    expect(await vault.fillForHost(run('run-later'), created.id, 'password', 'https://github.com/login')).toEqual({ ok: true, value: PASSWORD2 });
+
+    await vault.remove(alice, created.id);
+    expect((await raw.query('SELECT count(*)::int AS n FROM aeeis_credential_sessions')).rows[0].n).toBe(0);
+  });
 });

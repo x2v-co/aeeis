@@ -1,0 +1,501 @@
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { createServer, request as httpRequest, type IncomingMessage, type Server } from 'node:http';
+import { connect as netConnect, type AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { valueForms, RedactionTable } from '../src/credential-redaction.js';
+import { DEFAULT_BLOCKED_PATHS, isBlocked } from '../src/credential-vault.js';
+import { RunPassSigner, type RunPassSubject } from '../src/run-pass.js';
+import { RUN_ENDED_ERROR } from '../src/credential-host-api.js';
+
+/**
+ * The credential host is Python with the standard library only (credential vault design §5.1), so it is tested here
+ * without a browser or Docker: its rules against the TypeScript ones, the pass check against the API's signer, and
+ * host.py and the Run proxy's forwarder end to end with a stub login browser.
+ */
+const HOST_DIR = join(process.cwd(), 'credential-host');
+const cleanup: Array<() => void> = [];
+afterEach(() => { while (cleanup.length) cleanup.pop()!(); });
+
+function py(code: string, input: unknown): any {
+  const result = spawnSync('python3', ['-I', '-c', `import json, sys\nsys.path.insert(0, ${JSON.stringify(HOST_DIR)})\n${code}`], { input: JSON.stringify(input), encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(result.stderr);
+  return JSON.parse(result.stdout);
+}
+const subject = (extra: Partial<RunPassSubject> = {}): RunPassSubject => ({ runId: 'run-1', tenantId: 'team-a', botId: 'bot-a', botOwner: 'alice', requester: 'alice', host: 'sandbox-a', ...extra });
+
+describe('the login browser’s rules match the API’s (§3, §5.3, §8)', () => {
+  it('blocks the same pages as the TypeScript matcher', () => {
+    const origins = ['https://github.com'];
+    const rules = [...DEFAULT_BLOCKED_PATHS, 'DELETE /repos/*/*', 'https://api.github.com/user/keys', 'bad rule', 'GET /'];
+    const cases = [
+      ['https://github.com/settings/tokens', 'GET'], ['https://github.com/settings/tokens/new', 'GET'], ['https://GitHub.com/Settings//Tokens', 'GET'],
+      ['https://github.com/settings%2Ftokens', 'GET'], ['https://github.com/settings/profile', 'GET'], ['https://gitlab.com/settings/tokens', 'GET'],
+      ['https://github.com/app/installations/12/access_tokens', 'POST'], ['https://github.com/app/installations/12/access_tokens', 'GET'],
+      ['https://github.com/repos/a/b', 'DELETE'], ['https://github.com/repos/a/b', 'GET'], ['https://api.github.com/user/keys/1', 'GET'],
+      ['https://github.com/-/profile/personal_access_tokens', 'GET'], ['https://github.com/%E0%A4%A/x', 'GET'], ['https://github.com/', 'GET'],
+    ] as const;
+    const python = py('from vault_checks import is_blocked\nv = json.load(sys.stdin)\nprint(json.dumps([is_blocked(v["rules"], u, m, v["origins"]) for u, m in v["cases"]]))', { rules, origins, cases });
+    expect(python).toEqual(cases.map(([url, method]) => isBlocked(rules, new URL(url), method, origins) ?? null));
+    expect(python.filter(Boolean)).toHaveLength(8);
+  });
+
+  it('looks for a value in the same forms and hides the same secret formats', () => {
+    const values = ['Sup3r-Secret-Pa55', 'pässwörd "quoted" & <tag>', 'emoji 😀 / slash+plus=', 'abc defgh'];
+    const python = py('from vault_checks import value_forms\nprint(json.dumps([value_forms(v) for v in json.load(sys.stdin)]))', values);
+    expect(python).toEqual(values.map(valueForms));
+    const text = 'token ghp_abcdefghijklmnopqrstuvwxyz0123 and Sup3r-Secret-Pa55 as U3VwM3ItU2VjcmV0LVBhNTU= and AKIAABCDEFGHIJKLMNOP and -----BEGIN RSA PRIVATE KEY-----\nabc';
+    const table = new RedactionTable();
+    table.add('GitHub 工作号', 'Sup3r-Secret-Pa55');
+    const redacted = py('from vault_checks import RedactionTable\nt = RedactionTable()\nt.add("GitHub 工作号", "Sup3r-Secret-Pa55")\ntext, hits = t.redact(json.load(sys.stdin))\nprint(json.dumps({"text": text, "hits": hits}, ensure_ascii=False))', text);
+    expect(redacted).toEqual(table.redact(text));
+    expect(redacted.text).not.toContain('Sup3r');
+  });
+
+  it('checks the page and frame origins, and which input each field may go into (checks 3 and 4)', () => {
+    const origins = ['https://github.com'];
+    const result = py(`from vault_checks import check_origins, check_field, origin_of
+v = json.load(sys.stdin)
+print(json.dumps({
+  "origins": [check_origins(p, f, v["origins"]) is None for p, f in v["pages"]],
+  "fields": [check_field(field, attrs) is None for field, attrs in v["fields"]],
+  "origin": [origin_of(u) for u in ["https://GitHub.com:443/x", "http://a.test:8080/", "javascript:alert(1)", "https://[::1]:8443/"]],
+}))`, {
+      origins,
+      pages: [['https://github.com/login', 'https://github.com/login'], ['https://github.com.evil.test/login', 'https://github.com/'], ['https://github.com/login', 'https://evil.test/frame'], ['http://github.com/login', 'http://github.com/login']],
+      fields: [
+        ['password', { tag: 'INPUT', type: 'password', visible: true, editable: true }],
+        ['password', { tag: 'INPUT', type: 'text', visible: true, editable: true }],
+        ['password', { tag: 'TEXTAREA', type: '', visible: true, editable: true }],
+        ['password', { tag: 'INPUT', type: 'password', visible: false, editable: true }],
+        ['totp', { tag: 'INPUT', type: 'text', autocomplete: 'one-time-code', visible: true, editable: true }],
+        ['totp', { tag: 'INPUT', type: 'text', maxlength: '6', visible: true, editable: true }],
+        ['totp', { tag: 'INPUT', type: 'text', visible: true, editable: true }],
+        ['username', { tag: 'INPUT', type: 'email', visible: true, editable: true }],
+        ['username', { tag: 'INPUT', type: 'hidden', visible: true, editable: true }],
+        ['username', { tag: 'INPUT', type: 'text', visible: true, editable: false }],
+      ],
+    });
+    expect(result).toEqual({
+      origins: [true, false, false, false],
+      fields: [true, false, false, false, true, true, false, true, false, false],
+      origin: ['https://github.com', 'http://a.test:8080', null, 'https://[::1]:8443'],
+    });
+  });
+
+  it('keeps a login as long as the cookies the login set say, not a short-lived bot-check cookie, and knows when a login worked', () => {
+    const now = 1_800_000_000;
+    const result = py(`from vault_checks import earliest_expiry, login_cookies, looks_logged_in
+v = json.load(sys.stdin)
+now = v["now"]
+made = login_cookies(v["before"], v["after"])
+print(json.dumps([sorted(c["name"] for c in made), earliest_expiry(made, ["https://github.com"], now), earliest_expiry(v["after"], ["https://github.com"], now),
+  earliest_expiry([v["after"][0]], ["https://github.com"], now), earliest_expiry([v["after"][1]], ["https://github.com"], now),
+  looks_logged_in("https://github.com/login", "https://github.com/", False, 3), looks_logged_in("https://github.com/login", "https://github.com/login?x=1", False, 3),
+  looks_logged_in("https://github.com/login", "https://github.com/", True, 3), looks_logged_in("https://github.com/login", "https://github.com/", False, 0),
+  looks_logged_in("https://app.example.com/", "https://app.example.com/", False, 3, True), looks_logged_in("https://app.example.com/", "https://app.example.com/", False, 3, False)]))`, {
+      now,
+      before: [{ name: '_octo', domain: '.github.com', path: '/', value: 'a', expires: now + 30_000_000 }, { name: 'user_session', domain: 'github.com', path: '/', value: 'anon', expires: -1 }],
+      after: [
+        { name: 'user_session', domain: 'github.com', path: '/', value: 'signed-in', expires: -1 },
+        { name: '__cf_bm', domain: '.github.com', path: '/', value: 'b', expires: now + 1800 },
+        { name: 'logged_in', domain: '.github.com', path: '/', value: 'yes', expires: now + 20_000_000 },
+        { name: '_octo', domain: '.github.com', path: '/', value: 'a', expires: now + 30_000_000 },
+        { name: 'tracker', domain: 'evil.test', path: '/', value: 'x', expires: now + 100 },
+      ],
+    });
+    expect(result).toEqual([
+      ['__cf_bm', 'logged_in', 'tracker', 'user_session'],
+      // The 30-minute bot-check cookie is ignored; the login cookie decides.
+      now + 20_000_000, now + 20_000_000,
+      // Only session cookies: no end. Only short ones: the login really is short.
+      null, now + 1800,
+      true, false, false, false,
+      // A single-page app that stays on its address: the cookies the login set say it worked.
+      true, false,
+    ]);
+  });
+});
+
+describe('passes on the credential host (§5.1)', () => {
+  it('accepts what the API signed and nothing else, with only the public key', () => {
+    const now = Date.parse('2026-12-07T10:00:00Z');
+    const signer = new RunPassSigner(randomBytes(32), () => now);
+    const good = signer.sign(subject());
+    const [a, b, body, signature] = good.split('.');
+    const forged = [a, b, Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(body!, 'base64url').toString()), runId: 'run-2' })).toString('base64url'), signature].join('.');
+    const result = py(`import base64, host
+v = json.load(sys.stdin)
+key = base64.b64decode(v["key"])
+out = []
+for token, now in v["cases"]:
+    try:
+        out.append(host.verify_pass(token, key, now)["runId"])
+    except host.Refusal as refusal:
+        out.append(str(refusal))
+print(json.dumps(out, ensure_ascii=False))`, {
+      key: signer.publicKeyBase64(),
+      cases: [[good, now / 1000], [forged, now / 1000], [good, now / 1000 + 15 * 60], [good.slice(0, -1), now / 1000], ['not a pass', now / 1000], [new RunPassSigner(randomBytes(32), () => now).sign(subject()), now / 1000]],
+    });
+    expect(result).toEqual(['run-1', '通行证签名不对', '通行证过期了', '通行证格式不对', '通行证格式不对', '通行证签名不对']);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// host.py and the forwarder, end to end
+
+const STUB_BROWSER = `
+import json, sys
+def say(m):
+    sys.stdout.write(json.dumps(m) + "\\n"); sys.stdout.flush()
+def ask(m):
+    say(m); return json.loads(sys.stdin.readline())
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["op"] == "open":
+        say({"ok": True, "restored": bool(m.get("session"))}); opened = m
+    elif m["op"] == "close":
+        break
+    elif "hang" in m["url"]:
+        import time; time.sleep(60)
+    elif "garbage" in m["url"]:
+        sys.stdout.write("not json\\n"); sys.stdout.flush()
+    else:
+        check = ask({"need": "check"})
+        if not check.get("ok"):
+            say({"error": "不能再用这条凭据了：" + check.get("reason", ""), "reason": check.get("reason")}); continue
+        got = ask({"need": "fill", "field": "password", "origin": m["url"]})
+        ask({"need": "report", "report": {"action": "path_denied", "reason": "挡住的页面：/settings/tokens"}})
+        saved = ask({"need": "save", "session": {"origin": "https://github.com", "state": {"cookies": [], "origins": []}, "savedAt": "2026-12-07T10:00:00Z"}})
+        say({"result": {"url": m["url"], "typedLength": len(got.get("value", "")), "fillRefused": got.get("reason"), "saved": saved.get("ok"), "redactLabels": [r["label"] for r in opened.get("redact", [])], "steps": len(m["steps"])}})
+`;
+
+async function listen(server: Server): Promise<number> {
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  cleanup.push(() => server.close());
+  return (server.address() as AddressInfo).port;
+}
+const readBody = (request: IncomingMessage) => new Promise<string>(resolve => { let data = ''; request.on('data', chunk => { data += chunk; }); request.on('end', () => resolve(data)); });
+function post(port: number, path: string, body: unknown, headers: Record<string, string> = {}): Promise<{ status: number; body: any }> {
+  const data = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const request = httpRequest({ host: '127.0.0.1', port, path, method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data), ...headers } }, response => {
+      readBody(response).then(text => resolve({ status: response.statusCode!, body: text ? JSON.parse(text) : undefined }), reject);
+    });
+    request.on('error', reject);
+    request.end(data);
+  });
+}
+async function started(child: ChildProcess, pattern: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    let seen = '';
+    child.stdout!.on('data', chunk => { seen += chunk; if (seen.includes(pattern)) resolve(); });
+    child.once('exit', code => reject(new Error(`exited ${code}`)));
+  });
+}
+
+describe('host.py (§5.1, §5.3)', () => {
+  async function harness(checkOk: () => boolean = () => true, sessionStatus = 200) {
+    const calls: Array<{ path: string; body: any; pass: string | undefined; token: string | undefined }> = [];
+    const api = createServer(async (request, response) => {
+      const body = JSON.parse(await readBody(request) || '{}');
+      const path = request.url!.replace('/credential-host/', '');
+      calls.push({ path, body, pass: request.headers['x-aeeis-run-pass'] as string | undefined, token: request.headers.authorization });
+      const answers: Record<string, unknown> = {
+        alive: { alive: true }, check: checkOk() ? { ok: true, via: 'auto' } : { ok: false, needsApproval: false, reason: '主人撤回了允许' },
+        open: body.credentialId === `cred_${'0'.repeat(32)}` ? { ok: false, needsApproval: true, reason: '这个 Bot 第一次用这条凭据，要主人允许' }
+          : { ok: true, credential: { id: body.credentialId, label: 'GitHub 工作号', origins: ['https://github.com'], auxiliaryHosts: [], blockedPaths: [], hasTotp: false, version: 3 }, redact: [{ label: 'GitHub 工作号', value: 'Sup3r-Secret-Pa55' }] },
+        fill: { ok: true, value: 'Sup3r-Secret-Pa55' }, report: { ok: true }, session: { ok: true }, 'session/drop': { ok: true },
+      };
+      response.setHeader('content-type', 'application/json');
+      if (path === 'session' && sessionStatus !== 200) { response.statusCode = sessionStatus; response.end(JSON.stringify({ error: 'A saved login is at most 512 KB' })); return; }
+      response.end(JSON.stringify(answers[path] ?? {}));
+    });
+    const apiPort = await listen(api);
+    const dir = mkdtempSync(join(tmpdir(), 'aeeis-credential-host-'));
+    writeFileSync(join(dir, 'stub_browser.py'), STUB_BROWSER);
+    const signer = new RunPassSigner(randomBytes(32));
+    const port = 20000 + Math.floor(Math.random() * 20000);
+    const child = spawn('python3', ['-I', '-u', join(HOST_DIR, 'host.py')], {
+      env: {
+        PATH: process.env.PATH!, AEEIS_RUN_PASS_PUBLIC_KEY: signer.publicKeyBase64(), AEEIS_CREDENTIAL_HOST_TOKEN: 'host-token-123', AEEIS_API_URL: `http://127.0.0.1:${apiPort}`,
+        AEEIS_SANDBOX_HOSTS: JSON.stringify({ 'sandbox-a': ['127.0.0.1'], 'sandbox-b': ['100.64.0.99'] }), AEEIS_LOGIN_BROWSER_COMMAND: JSON.stringify(['python3', '-I', '-u', join(dir, 'stub_browser.py')]),
+        AEEIS_CREDENTIAL_HOST_BIND: '127.0.0.1', AEEIS_CREDENTIAL_HOST_PORT: String(port), AEEIS_LOGIN_BROWSE_SECONDS: '2',
+      }, stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    cleanup.push(() => child.kill());
+    await started(child, '"ready": true');
+    return { calls, port, signer };
+  }
+  const credential = `cred_${'a'.repeat(32)}`;
+
+  it('checks the pass, the machine and the Run, then drives the login browser with the API’s answers', async () => {
+    const { calls, port, signer } = await harness();
+    const pass = signer.sign(subject());
+    const first = await post(port, '/browse', { session: credential, url: 'https://github.com/login', steps: [{ action: 'sign_in' }] }, { 'x-aeeis-run-pass': pass });
+    expect(first).toEqual({ status: 200, body: { result: { url: 'https://github.com/login', typedLength: 17, fillRefused: null, saved: true, redactLabels: ['GitHub 工作号'], steps: 1 } } });
+    expect(JSON.stringify(first.body)).not.toContain('Sup3r');
+    expect(calls.map(call => call.path)).toEqual(['alive', 'open', 'check', 'fill', 'report', 'session']);
+    expect(calls.every(call => call.pass === pass && call.token === 'Bearer host-token-123')).toBe(true);
+    expect(calls.find(call => call.path === 'fill')!.body).toEqual({ credentialId: credential, field: 'password', origin: 'https://github.com/login' });
+    expect(calls.find(call => call.path === 'session')!.body).toMatchObject({ credentialId: credential, version: 3 });
+
+    // The same Run again: the browser stays open, and the Run's liveness is cached for a few seconds.
+    await post(port, '/browse', { session: credential, url: 'https://github.com/', steps: [] }, { 'x-aeeis-run-pass': pass });
+    expect(calls.filter(call => call.path === 'open')).toHaveLength(1);
+    expect(calls.filter(call => call.path === 'alive')).toHaveLength(1);
+  });
+
+  it('refuses a forged pass, a pass for another machine, a missing permission and a bad session', async () => {
+    const { calls, port, signer } = await harness();
+    const forged = new RunPassSigner(randomBytes(32)).sign(subject());
+    expect(await post(port, '/browse', { session: credential, url: 'https://github.com/' }, { 'x-aeeis-run-pass': forged })).toEqual({ status: 403, body: { error: '通行证签名不对' } });
+    const elsewhere = signer.sign(subject({ host: 'sandbox-b' }));
+    expect(await post(port, '/browse', { session: credential, url: 'https://github.com/' }, { 'x-aeeis-run-pass': elsewhere })).toEqual({ status: 403, body: { error: '请求不是从通行证上写的那台沙箱主机来的' } });
+    expect(calls).toEqual([expect.objectContaining({ path: 'report', body: { credentialId: credential, report: { action: 'use_denied', reason: '请求不是从通行证上写的那台沙箱主机来的' } } })]);
+    const asks = await post(port, '/browse', { session: `cred_${'0'.repeat(32)}`, url: 'https://github.com/' }, { 'x-aeeis-run-pass': signer.sign(subject()) });
+    expect(asks).toEqual({ status: 409, body: { error: '这个 Bot 第一次用这条凭据，要主人允许', needsApproval: true } });
+    expect((await post(port, '/browse', { session: '../etc', url: 'x' }, { 'x-aeeis-run-pass': signer.sign(subject()) })).status).toBe(400);
+  });
+
+  it('keeps a login that worked when saving it is refused, and closes a browser that hangs or talks nonsense', async () => {
+    const { calls, port, signer } = await harness(() => true, 400);
+    const pass = signer.sign(subject());
+    const worked = await post(port, '/browse', { session: credential, url: 'https://github.com/', steps: [] }, { 'x-aeeis-run-pass': pass });
+    expect(worked).toMatchObject({ status: 200, body: { result: { saved: false, typedLength: 17 } } });
+    const started = Date.now();
+    expect(await post(port, '/browse', { session: credential, url: 'https://github.com/hang', steps: [] }, { 'x-aeeis-run-pass': pass })).toEqual({ status: 504, body: { error: '登录浏览器太久没做完' } });
+    expect(Date.now() - started).toBeLessThan(8000);
+    expect(await post(port, '/browse', { session: credential, url: 'https://github.com/garbage', steps: [] }, { 'x-aeeis-run-pass': pass })).toEqual({ status: 502, body: { error: '登录浏览器说了看不懂的话' } });
+    // The hang reused the first browser and closed it, so the next browse opened a second one; the nonsense closed that.
+    expect(calls.filter(call => call.path === 'open')).toHaveLength(2);
+    await post(port, '/browse', { session: credential, url: 'https://github.com/', steps: [] }, { 'x-aeeis-run-pass': pass });
+    expect(calls.filter(call => call.path === 'open')).toHaveLength(3);
+  });
+
+  it('closes the login browser when a re-check fails, so the next step opens a new one after the checks (§5.3)', async () => {
+    let allowed = true;
+    const { calls, port, signer } = await harness(() => allowed);
+    const pass = signer.sign(subject());
+    expect((await post(port, '/browse', { session: credential, url: 'https://github.com/', steps: [] }, { 'x-aeeis-run-pass': pass })).body).toHaveProperty('result');
+    allowed = false;
+    const stopped = await post(port, '/browse', { session: credential, url: 'https://github.com/', steps: [] }, { 'x-aeeis-run-pass': pass });
+    expect(stopped.body).toMatchObject({ error: '不能再用这条凭据了：主人撤回了允许', revoked: true });
+    allowed = true;
+    await post(port, '/browse', { session: credential, url: 'https://github.com/', steps: [] }, { 'x-aeeis-run-pass': pass });
+    expect(calls.filter(call => call.path === 'open')).toHaveLength(2);
+  });
+});
+
+describe('what the login browser sends back (§5.4, §8)', () => {
+  // Found trying it live in Chromium: a refused step re-described the page it stayed on, and a failed navigation lost the address.
+  it('records a leak on a page once, and reads the page again while a failed navigation settles, keeping the address if it never does', () => {
+    const out = py(`
+import login_browser
+reports = []
+login_browser.ask = lambda m: reports.append(m['report']) or {'ok': True}
+class Body: pass
+class Page:
+    url = 'https://site.test/leak'
+    broken = 0
+    arriving = None
+    def wait_for_load_state(self, *a, **k):
+        if self.arriving: self.url, self.arriving = self.arriving, None
+    def wait_for_timeout(self, ms): pass
+    def title(self):
+        if self.broken:
+            self.broken -= 1
+            raise Exception('Page.title: Execution context was destroyed')
+        return 'Leak'
+    def query_selector(self, s): return Body()
+    def inner_text(self, s): return 'your password is hunter2-secret'
+b = login_browser.LoginBrowser()
+b.table.add('Test site', 'hunter2-secret')
+b.page = Page()
+first = b.view(False)
+again = b.view(False)
+b.page.url = 'https://site.test/leak?again'
+moved = b.view(False)
+b.page.broken = 2
+settled = b.view(False)
+b.page.broken = 10
+failed = b.view(False)
+b.page.broken = 0
+b.page.arriving = 'https://site.test/after'
+arrived = b.view(False)
+login_browser.PROTOCOL_OUT.write(json.dumps({'arrived': arrived['url'], 'reports': [r['action'] for r in reports], 'first': first, 'again': again, 'settled': settled, 'failed': failed}))
+`, null);
+    expect(out.first.text).toBe('your password is [已隐藏：Test site]');
+    expect(out.again.hidden).toBe(1);
+    expect(out.reports).toEqual(['leak_redacted', 'leak_redacted', 'leak_redacted']);
+    expect(out.settled).toMatchObject({ url: 'https://site.test/leak?again', title: 'Leak' });
+    expect(out.settled.viewError).toBeUndefined();
+    expect(out.failed.url).toBe('https://site.test/leak?again');
+    expect(out.failed.viewError).toContain('Execution context was destroyed');
+    // A navigation finishing while the page settles: the address names the page the title and text came from.
+    expect(out.arrived).toBe('https://site.test/after');
+  });
+});
+
+describe('host.py keeps its browsers straight (§5.1, §5.3)', () => {
+  it('ends only the browser that failed, never closes one mid-browse, and ends a finished Run’s browsers at once', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aeeis-credential-host-'));
+    writeFileSync(join(dir, 'stub_browser.py'), STUB_BROWSER);
+    const result = py(`import host, time
+class Api:
+    def call(self, path, token, body):
+        if path == 'alive' and token == 'ended':
+            raise host.Refusal(403, host.RUN_ENDED, run_ended=True)
+        if path == 'alive' and token == 'misconfigured':
+            raise host.Refusal(403, 'Untrusted host')
+        return {'ok': True, 'credential': {'version': 1}} if path == 'open' else {}
+h = host.Host(b'x' * 32, Api(), {'s': ['127.0.0.1']}, ['python3', '-I', '-u', json.load(sys.stdin)], idle_seconds=0)
+key1, key2 = ('t', 'run-1', 'c1'), ('t', 'run-2', 'c1')
+first = h.browser_for(key1, 'p', 'c1')
+second = host.Browser(h.command, key1); second.send({'op': 'open', 'credential': {}}); second.receive(time.monotonic() + 10)
+h.browsers[key1] = second
+h.discard(key1, first, kill=True)
+out = {'replacedKept': h.browsers.get(key1) is second and second.child.poll() is None, 'failedEnded': first.child.poll() is not None}
+second.lock.acquire()
+time.sleep(0.05)
+h.reap()
+out['busyKept'] = h.browsers.get(key1) is second
+second.lock.release()
+h.reap()
+out['idleClosed'] = key1 not in h.browsers
+other = h.browser_for(key2, 'p', 'c1')
+h.verified['misconfigured'] = {'tenantId': 't', 'runId': 'run-2', 'host': 's', 'exp': time.time() + 600}
+try:
+    h.admit('misconfigured', '127.0.0.1')
+except host.Refusal:
+    pass
+out['misconfigurationKept'] = h.browsers.get(key2) is other and other.child.poll() is None
+h.verified['ended'] = {'tenantId': 't', 'runId': 'run-2', 'host': 's', 'exp': time.time() + 600}
+try:
+    h.admit('ended', '127.0.0.1')
+except host.Refusal as refusal:
+    out['refused'] = refusal.status
+out['endedGone'] = key2 not in h.browsers and other.child.poll() is not None
+try:
+    other.send({'op': 'browse'})
+except host.Refusal as refusal:
+    out['deadSend'] = [refusal.status, str(refusal)]
+print(json.dumps(out))`, join(dir, 'stub_browser.py'));
+    expect(result).toEqual({ replacedKept: true, failedEnded: true, busyKept: true, idleClosed: true, misconfigurationKept: true, refused: 403, endedGone: true, deadSend: [502, '登录浏览器停了'] });
+  });
+
+  it('tells the API’s “Run ended” answer apart from a wrong token or an untrusted hostname', () => {
+    const result = py(`import host, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+answers = {'/credential-host/ended': (403, host.RUN_ENDED), '/credential-host/untrusted': (403, 'Untrusted host'), '/credential-host/token': (401, 'Credential host authentication required')}
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        code, error = answers[self.path]
+        data = json.dumps({'error': error}).encode()
+        self.send_response(code); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+server = ThreadingHTTPServer(('127.0.0.1', 0), H)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+api = host.Api(f'http://127.0.0.1:{server.server_address[1]}', 't')
+out = {}
+for path in ('ended', 'untrusted', 'token'):
+    try:
+        api.call(path, 'p', {})
+    except host.Refusal as refusal:
+        out[path] = [refusal.status, bool(refusal.extra.get('run_ended'))]
+out['message'] = host.RUN_ENDED
+print(json.dumps(out))`, null);
+    expect(result).toEqual({ ended: [403, true], untrusted: [403, false], token: [403, false], message: RUN_ENDED_ERROR });
+  });
+});
+
+describe('the forwarder in the Run’s proxy (§5.1)', () => {
+  it('forwards only login-browser steps, with the pass the API delivered, and nothing before it has one', async () => {
+    const received: Array<{ path: string; pass: string | undefined; body: string }> = [];
+    const credentialHost = createServer(async (request, response) => {
+      received.push({ path: request.url!, pass: request.headers['x-aeeis-run-pass'] as string | undefined, body: await readBody(request) });
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ result: { text: '[已隐藏：GitHub 工作号]' } }));
+    });
+    const hostPort = await listen(credentialHost);
+    const dir = mkdtempSync(join(tmpdir(), 'aeeis-forwarder-'));
+    const [proxyPort, forwardPort] = [20000 + Math.floor(Math.random() * 10000), 30000 + Math.floor(Math.random() * 10000)];
+    const child = spawn('python3', ['-I', '-u', join(process.cwd(), 'sandbox/proxy.py')], {
+      env: { PATH: process.env.PATH!, AEEIS_PROXY_PORT: String(proxyPort), AEEIS_CREDENTIAL_HOST_URL: `http://127.0.0.1:${hostPort}/`, AEEIS_CREDENTIAL_PORT: String(forwardPort), AEEIS_RELAY_SOCKET: join(dir, 'relay.sock') },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    cleanup.push(() => child.kill());
+    await started(child, '"ready"');
+    const control = (message: unknown) => new Promise<any>((resolve, reject) => {
+      const socket = netConnect(join(dir, 'relay.sock'), () => { socket.end(JSON.stringify(message)); });
+      let data = ''; socket.on('data', chunk => { data += chunk; }); socket.on('end', () => resolve(JSON.parse(data))); socket.on('error', reject);
+    });
+    const step = { session: `cred_${'a'.repeat(32)}`, url: 'https://github.com/login', steps: [{ action: 'sign_in' }] };
+    expect(await post(forwardPort, '/browse', step)).toEqual({ status: 503, body: { error: '这个 Run 还没有用凭据的通行证' } });
+    expect(await control({ action: 'pass', pass: 'not-a-pass' })).toEqual({ error: 'bad pass' });
+    const pass = new RunPassSigner(randomBytes(32)).sign(subject());
+    expect(await control({ action: 'pass', pass })).toEqual({ stored: true });
+    expect(await post(forwardPort, '/browse', step)).toEqual({ status: 200, body: { result: { text: '[已隐藏：GitHub 工作号]' } } });
+    expect(received).toEqual([{ path: '/browse', pass, body: JSON.stringify(step) }]);
+    expect((await post(forwardPort, '/v1/messages', {})).status).toBe(403);
+  });
+
+  it('keeps login-browser steps from crowding out the Run’s egress, and refuses a pile-up', async () => {
+    const held: Array<() => void> = [];
+    const credentialHost = createServer((request, response) => {
+      request.resume();
+      held.push(() => { response.setHeader('content-type', 'application/json'); response.end('{"result":{}}'); });
+    });
+    const hostPort = await listen(credentialHost);
+    cleanup.push(() => { while (held.length) held.pop()!(); });
+    const dir = mkdtempSync(join(tmpdir(), 'aeeis-forwarder-'));
+    const [proxyPort, forwardPort] = [20000 + Math.floor(Math.random() * 10000), 30000 + Math.floor(Math.random() * 10000)];
+    const child = spawn('python3', ['-I', '-u', join(process.cwd(), 'sandbox/proxy.py')], {
+      env: { PATH: process.env.PATH!, AEEIS_EGRESS_HOSTS: 'egress.invalid', AEEIS_PROXY_PORT: String(proxyPort), AEEIS_CREDENTIAL_HOST_URL: `http://127.0.0.1:${hostPort}`, AEEIS_CREDENTIAL_PORT: String(forwardPort), AEEIS_RELAY_SOCKET: join(dir, 'relay.sock') },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    cleanup.push(() => child.kill());
+    await started(child, '"ready"');
+    await new Promise<void>((resolve, reject) => {
+      const socket = netConnect(join(dir, 'relay.sock'), () => { socket.end(JSON.stringify({ action: 'pass', pass: new RunPassSigner(randomBytes(32)).sign(subject()) })); });
+      socket.on('data', () => undefined); socket.on('end', () => resolve()); socket.on('error', reject);
+    });
+    const step = { session: `cred_${'a'.repeat(32)}`, url: 'https://github.com/login', steps: [] };
+    const steps = Array.from({ length: 8 }, () => post(forwardPort, '/browse', step));
+    while (held.length < 4) await new Promise(resolve => setTimeout(resolve, 20));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    // Four with the credential host, four queued: the ninth is refused at once.
+    expect(await post(forwardPort, '/browse', step)).toEqual({ status: 429, body: { error: '登录浏览器的步骤排太多了，等前面的做完' } });
+    // Egress still answers: its DNS lookup is not stuck behind the waiting steps.
+    const egress = await new Promise<string>((resolve, reject) => {
+      const socket = netConnect(proxyPort, '127.0.0.1', () => socket.write('CONNECT egress.invalid:443 HTTP/1.1\r\n\r\n'));
+      let data = ''; socket.on('data', chunk => { data += chunk; }); socket.on('end', () => resolve(data)); socket.on('error', reject);
+      socket.setTimeout(5000, () => { socket.destroy(); resolve(data); });
+    });
+    expect(egress).toMatch(/^HTTP\/1.1 \d{3}/);
+    while (held.length) held.shift()!();
+    while (held.length < 4) await new Promise(resolve => setTimeout(resolve, 20));
+    while (held.length) held.shift()!();
+    expect((await Promise.all(steps)).map(answer => answer.status)).toEqual(Array(8).fill(200));
+  });
+
+  it('lets the login browser’s proxy reach a site on its own HTTPS port, and no other port', async () => {
+    const port = 20000 + Math.floor(Math.random() * 20000);
+    const child = spawn('python3', ['-I', '-u', join(process.cwd(), 'sandbox/proxy.py')], {
+      env: { PATH: process.env.PATH!, AEEIS_EGRESS_HOSTS: 'git.example.test', AEEIS_EGRESS_HOST_PORTS: 'git.example.test:8443', AEEIS_PROXY_PORT: String(port) }, stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    cleanup.push(() => child.kill());
+    await started(child, '"ready"');
+    const ask = (head: string) => new Promise<string>((resolve, reject) => {
+      const socket = netConnect(port, '127.0.0.1', () => socket.write(head));
+      let data = ''; socket.on('data', chunk => { data += chunk; }); socket.on('end', () => resolve(data)); socket.on('error', reject);
+      socket.setTimeout(5000, () => { socket.destroy(); resolve(data); });
+    });
+    expect(await ask('CONNECT git.example.test:9443 HTTP/1.1\r\n\r\n')).toMatch(/^HTTP\/1.1 403 Only HTTPS on port 443/);
+    // Past the port rule: refused later only because the test name does not resolve to a public address.
+    expect(await ask('CONNECT git.example.test:8443 HTTP/1.1\r\n\r\n')).not.toMatch(/Only HTTPS on port 443/);
+  });
+});

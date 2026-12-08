@@ -37,6 +37,14 @@ export const sandboxConfigSchema = z.object({
   workspaceVolumes: z.boolean().default(false),
   /** Run the model relay in each Run's proxy container, so that an executor never holds a real API key. */
   modelRelay: z.boolean().default(false),
+  /**
+   * The credential host (credential vault design §5.1), e.g. http://100.64.0.20:8743 over Tailscale. Each Run's proxy
+   * then forwards login-browser steps there with the Run's pass. This host's Tailscale addresses must be listed in the
+   * credential host's AEEIS_SANDBOX_HOSTS under `credentialHostName`.
+   */
+  credentialHostUrl: z.string().url().regex(/^https?:\/\/[^/?#]+\/?$/, 'Only the credential host address, e.g. http://100.64.0.20:8743').optional(),
+  /** This sandbox host's name as the credential host knows it; Run passes name it. */
+  credentialHostName: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}$/).optional(),
   /** Ports a dev server may share through a link. The Run's proxy forwards them inbound; its container stays internal. */
   previewPorts: z.array(z.number().int().min(1024).max(65535)).max(5).default([]),
   /** Run (no shell, on the AEEIS host) to share a port and to stop sharing it; `{port}` is the port on the sandbox
@@ -48,6 +56,7 @@ export const sandboxConfigSchema = z.object({
 }).strict()
   .refine(config => new Set(config.ports).size === config.ports.length && (config.network === 'bridge' || config.ports.length === 0), 'Ports must be unique and need the bridge network')
   .refine(config => config.network === 'proxied' || config.egressHosts.length === 0, 'egressHosts need the proxied network')
+  .refine(config => !config.credentialHostUrl || (config.network === 'proxied' && config.credentialHostName), 'credentialHostUrl needs the proxied network and credentialHostName')
   .refine(config => !config.ssh || config.context === 'auto', 'Use either ssh or a Docker context')
   .refine(config => !config.sshLoginCommand || config.ssh, 'sshLoginCommand needs ssh')
   .refine(config => !config.modelRelay || config.network === 'proxied', 'modelRelay needs the proxied network')
@@ -199,7 +208,10 @@ export function proxyCreateArgs(config: SandboxConfig, name: string, imageId: st
     '--env', `AEEIS_EGRESS_HOSTS=${config.egressHosts.join(',')}`, '--env', `AEEIS_PROXY_PORT=${PROXY_PORT}`,
     ...(config.previewPorts.length ? ['--env', `AEEIS_PREVIEW_PORTS=${config.previewPorts.join(',')}`, '--env', `AEEIS_PREVIEW_TARGET=${RUN_ALIAS}`] : []),
     ...config.previewPorts.flatMap(port => ['--publish', `127.0.0.1::${port}`]),
-    ...(config.modelRelay ? ['--env', 'AEEIS_RELAY=1', '--tmpfs', '/run/aeeis:rw,size=1m,uid=65534,gid=65534,mode=0700'] : []),
+    ...(config.modelRelay ? ['--env', 'AEEIS_RELAY=1'] : []),
+    ...(config.credentialHostUrl ? ['--env', `AEEIS_CREDENTIAL_HOST_URL=${config.credentialHostUrl.replace(/\/$/, '')}`] : []),
+    // The control socket (relay keys, Run passes) lives here; only `docker exec` reaches it.
+    ...(config.modelRelay || config.credentialHostUrl ? ['--tmpfs', '/run/aeeis:rw,size=1m,uid=65534,gid=65534,mode=0700'] : []),
     '--entrypoint', 'python3', imageId, '-I', '-u', '/opt/aeeis/proxy.py'];
 }
 
@@ -672,6 +684,17 @@ export class DockerSandbox {
     if (typeof answer.error === 'string') throw new SandboxError(`Model relay: ${answer.error}`);
     return answer;
   }
+  /**
+   * Hands the Run's proxy its newest pass (credential vault §5.1), over the same control channel as the relay key. The
+   * engine calls this when a Run may use credentials, and again before the pass expires.
+   */
+  async deliverRunPass(runId: string, pass: string): Promise<void> {
+    if (!this.config.credentialHostUrl) throw new SandboxError('This sandbox has no credential host');
+    const state = await this.state(runId);
+    if (!state) throw new SandboxError('This Run has no machine');
+    await this.relay(state, { action: 'pass', pass });
+  }
+
   /** Opens a relay session and starts the executor in the Run's container. Nothing has run if this throws. */
   async startExecutor(runId: string, session: { id: string; token: string; prompt: string; argv: string[]; env: Record<string, string>; key: string; upstream: string; budget: number; seconds: number }, files: WorkspaceFile[], workspace?: string, principal?: string): Promise<void> {
     if (!this.config.modelRelay) throw new SandboxError('The executor needs sandbox.modelRelay');
