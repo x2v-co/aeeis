@@ -1,0 +1,209 @@
+import { describe, expect, it, vi } from 'vitest';
+import { response, date, harness, start, doc, el, dom } from './support/conversations-ui.js';
+
+/**
+ * Stage 6a-3b (credential vault §10): Settings → 密码与登录 lists my saved logins without ever showing a password, and
+ * adds, edits, re-keys, clears the saved login of, and deletes them, with recent uses and the grants I can revoke.
+ */
+const ID = `cred_${'a'.repeat(32)}`;
+const GRANT = `cgr_${'b'.repeat(32)}`;
+const SECRET = 'hunter2-not-shown';
+const login = (over: Record<string, unknown> = {}) => ({
+  id: ID, label: 'GitHub 工作号', kind: 'web_login', origins: ['https://github.com'], auxiliaryHosts: [], status: 'active',
+  policy: { bots: [], rooms: [], approval: 'first_use', blockedPaths: [] }, usernameHint: 'l••••@x••.co', hasTotp: true,
+  createdAt: date, updatedAt: date, lastUsedAt: date, createdBy: 'owner', ...over,
+});
+
+interface Call { method: string; url: string; body?: any }
+function open(options: { page?: unknown; confirm?: () => boolean; answer?: (call: Call) => unknown } = {}) {
+  const calls: Call[] = [];
+  let listed = [login()];
+  const h = harness(undefined, { owned: true, handler: (url: string, init: any) => {
+    if (!String(url).startsWith('/api/credentials')) return undefined;
+    const call = { method: init?.method ?? 'GET', url, body: init?.body ? JSON.parse(init.body) : undefined };
+    calls.push(call);
+    const custom = options.answer?.(call);
+    if (custom) return custom;
+    if (url === '/api/credentials' && call.method === 'GET') return response(options.page ?? { enabled: true, credentials: listed });
+    if (url === '/api/credentials' && call.method === 'POST') { listed = [...listed, login({ id: `cred_${'c'.repeat(32)}`, label: call.body.label })]; return response(listed.at(-1), 201); }
+    if (url === `/api/credentials/${ID}/grants`) return response({ grants: [
+      { id: GRANT, botId: 'bot_00000001', roomId: null, scope: 'lasting', grantedAt: date },
+      { id: `cgr_${'d'.repeat(32)}`, botId: 'bot_00000001', roomId: null, scope: 'lasting', grantedAt: date, revokedAt: date },
+    ] });
+    if (url.startsWith(`/api/credentials/${ID}/uses`)) return response({ uses: [
+      { action: 'fill', actor: 'bot:bot_00000001', botId: 'bot_00000001', field: 'password', origin: 'https://github.com', outcome: 'ok', at: date },
+      { action: 'path_denied', actor: 'bot:bot_00000001', botId: 'bot_00000001', origin: 'https://github.com', outcome: 'denied', reason: '设置页不让进', at: date },
+      { action: 'update', actor: 'owner', outcome: 'ok', reason: '清掉了登录态', at: date },
+    ] });
+    if (call.method === 'DELETE') return { ok: true, status: 204, text: async () => '' };
+    if (call.method === 'PUT') return response(login(call.body.label ? { label: call.body.label } : {}));
+    return undefined;
+  } });
+  start(h.fetch, { local: { 'aeeis.settings-tab': 'logins' }, setup: window => { window.confirm = vi.fn(options.confirm ?? (() => true)); } });
+  return { calls, h };
+}
+const panel = () => el('credentials-panel');
+const row = () => panel().querySelector<HTMLElement>(`[data-credential="${ID}"]`)!;
+const button = (text: string, root: ParentNode = row()) => {
+  const found = [...root.querySelectorAll('button')].find(item => item.textContent === text);
+  expect(found, text).toBeDefined();
+  return found as HTMLButtonElement;
+};
+const status = () => panel().querySelector('[role="status"]')!.textContent;
+const set = (root: ParentNode, name: string, value: string) => {
+  const input = root.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+  input.value = value;
+};
+const send = (form: HTMLFormElement) => form.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+async function listed() { await vi.waitFor(() => expect(row()).not.toBeNull()); }
+
+describe('Settings → 密码与登录', () => {
+  it('sits in its own tab and says so when the vault is off', async () => {
+    open({ page: { enabled: false, reason: '没配加密密钥', credentials: [] } });
+    expect(doc().querySelector('[data-settings-tab-button="logins"]')!.textContent).toBe('密码与登录');
+    expect(el('settings-logins').closest<HTMLElement>('[data-settings-tab]')!.hidden).toBe(false);
+    await vi.waitFor(() => expect(panel().textContent).toContain('密码库没开：没配加密密钥'));
+    expect(panel().querySelector('form')).toBeNull();
+  });
+
+  it('lists a login with its sites, masked username and tags, and no password anywhere', async () => {
+    open();
+    await listed();
+    expect(row().textContent).toContain('GitHub 工作号');
+    expect(row().textContent).toContain('github.com');
+    expect(row().textContent).toContain('用户名 l••••@x••.co');
+    expect(row().textContent).toContain('有两步验证');
+    expect([...row().querySelectorAll('.member-actions button')].map(item => item.textContent)).toEqual(['改', '换密码', '允许记录', '最近使用', '清掉登录态', '删除']);
+    expect(panel().querySelectorAll('input[type="password"]').length).toBeGreaterThan(0);
+    for (const input of panel().querySelectorAll<HTMLInputElement>('input')) expect(input.value).not.toBe(SECRET);
+  });
+
+  it('keeps a frozen login to reading and deleting', async () => {
+    open({ page: { enabled: true, credentials: [login({ status: 'frozen' })] } });
+    await listed();
+    expect(row().textContent).toContain('已冻结');
+    expect([...row().querySelectorAll('.member-actions button')].map(item => item.textContent)).toEqual(['允许记录', '最近使用', '删除']);
+  });
+
+  it('adds a login, turning a bare host into an origin and emptying the password box once kept', async () => {
+    const { calls } = open();
+    await listed();
+    const form = panel().querySelector<HTMLFormElement>('.credential-add form')!;
+    set(form, 'label', 'Linear');
+    set(form, 'origins', 'linear.app');
+    set(form, 'username', 'bot@example.com');
+    set(form, 'password', SECRET);
+    form.querySelector<HTMLSelectElement>('select[name="approval"]')!.value = 'each_run';
+    send(form);
+    await vi.waitFor(() => expect(status()).toContain('存下了'));
+    expect(calls.find(call => call.method === 'POST')!.body).toEqual({ label: 'Linear', origins: ['https://linear.app'], username: 'bot@example.com', password: SECRET, policy: { bots: [], approval: 'each_run' } });
+    expect(panel().textContent).toContain('Linear');
+    expect(panel().textContent).not.toContain(SECRET);
+  });
+
+  it('asks about spaces at the ends of a password, and resends only when confirmed', async () => {
+    let refused = 0;
+    const edge = (call: Call) => call.method === 'POST' && !call.body.confirmEdgeSpaces
+      ? (refused += 1, response({ error: '密码开头或结尾有空格', code: 'edge_spaces' }, 400)) : undefined;
+    const { calls } = open({ answer: edge });
+    await listed();
+    const form = panel().querySelector<HTMLFormElement>('.credential-add form')!;
+    set(form, 'label', 'Linear'); set(form, 'origins', 'https://linear.app/team'); set(form, 'username', 'bot'); set(form, 'password', ` ${SECRET}`);
+    send(form);
+    await vi.waitFor(() => expect(calls.filter(call => call.method === 'POST')).toHaveLength(2));
+    expect(dom.window.confirm).toHaveBeenCalledTimes(1);
+    expect(refused).toBe(1);
+    expect(calls.filter(call => call.method === 'POST')[1]!.body).toMatchObject({ origins: ['https://linear.app'], password: ` ${SECRET}`, confirmEdgeSpaces: true });
+  });
+
+  it('stops at the spaces question when it is turned down', async () => {
+    const { calls } = open({ confirm: () => false, answer: call => call.method === 'POST' ? response({ error: '密码开头或结尾有空格', code: 'edge_spaces' }, 400) : undefined });
+    await listed();
+    const form = panel().querySelector<HTMLFormElement>('.credential-add form')!;
+    set(form, 'label', 'Linear'); set(form, 'origins', 'linear.app'); set(form, 'username', 'bot'); set(form, 'password', `${SECRET} `);
+    send(form);
+    await vi.waitFor(() => expect(dom.window.confirm).toHaveBeenCalledTimes(1));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(calls.filter(call => call.method === 'POST')).toHaveLength(1);
+    expect(status()).toBe('');
+  });
+
+  it('edits the name, sites and asking', async () => {
+    const { calls } = open();
+    await listed();
+    button('改').click();
+    const form = row().querySelector<HTMLFormElement>('form')!;
+    set(form, 'label', 'GitHub 个人号');
+    set(form, 'origins', 'github.com gist.github.com');
+    form.querySelector<HTMLSelectElement>('select[name="approval"]')!.value = 'auto';
+    send(form);
+    await vi.waitFor(() => expect(status()).toBe('改好了。'));
+    expect(calls.find(call => call.method === 'PUT')).toEqual({ method: 'PUT', url: `/api/credentials/${ID}`, body: { label: 'GitHub 个人号', origins: ['https://github.com', 'https://gist.github.com'], policy: { bots: [], approval: 'auto' } } });
+  });
+
+  it('changes the password alone, or drops the 2FA key', async () => {
+    const { calls } = open();
+    await listed();
+    button('换密码').click();
+    let form = row().querySelector<HTMLFormElement>('form')!;
+    send(form);
+    expect(status()).toBe('什么都没填，没换。');
+    set(form, 'password', SECRET);
+    send(form);
+    await vi.waitFor(() => expect(status()).toBe('换好了。'));
+    expect(calls.filter(call => call.method === 'PUT').at(-1)!.body).toEqual({ password: SECRET });
+    button('换密码').click();
+    form = row().querySelector<HTMLFormElement>('form')!;
+    const drop = [...form.querySelectorAll('label')].find(label => label.textContent?.includes('去掉两步验证密钥'))!.querySelector('input')!;
+    drop.checked = true;
+    send(form);
+    await vi.waitFor(() => expect(calls.filter(call => call.method === 'PUT')).toHaveLength(2));
+    expect(calls.filter(call => call.method === 'PUT').at(-1)!.body).toEqual({ totp: null });
+  });
+
+  it('shows live grants only and revokes one', async () => {
+    const { calls } = open();
+    await listed();
+    button('允许记录').click();
+    await vi.waitFor(() => expect(row().querySelectorAll('[data-grant]')).toHaveLength(1));
+    expect(row().querySelector('[data-grant]')!.textContent).toContain('以后都能用');
+    button('撤回', row().querySelector('[data-grant]')!).click();
+    await vi.waitFor(() => expect(calls.some(call => call.method === 'DELETE')).toBe(true));
+    expect(calls.find(call => call.method === 'DELETE')!.url).toBe(`/api/credentials/${ID}/grants/${GRANT}`);
+    await vi.waitFor(() => expect(status()).toContain('撤回了'));
+  });
+
+  it('lists recent uses and marks the refused ones', async () => {
+    const { calls } = open();
+    await listed();
+    button('最近使用').click();
+    await vi.waitFor(() => expect(row().querySelectorAll('.credential-uses li')).toHaveLength(3));
+    expect(calls.some(call => call.url === `/api/credentials/${ID}/uses?limit=30`)).toBe(true);
+    const [filled, denied, cleared] = [...row().querySelectorAll('.credential-uses li')];
+    expect(cleared!.textContent).toMatch(/你清掉了登录态$/);
+    expect(filled!.textContent).toContain('填了密码（github.com）');
+    expect(filled!.classList.contains('credential-use-denied')).toBe(false);
+    expect(denied!.textContent).toContain('挡住了一个页面（github.com）：设置页不让进');
+    expect(denied!.classList.contains('credential-use-denied')).toBe(true);
+  });
+
+  it('clears the saved login', async () => {
+    const { calls } = open();
+    await listed();
+    button('清掉登录态').click();
+    await vi.waitFor(() => expect(status()).toContain('清掉了「GitHub 工作号」的登录态'));
+    expect(calls.find(call => call.method === 'DELETE')!.url).toBe(`/api/credentials/${ID}/session`);
+  });
+
+  it('deletes only after the confirm', async () => {
+    let yes = false;
+    const { calls } = open({ confirm: () => yes });
+    await listed();
+    button('删除').click();
+    expect(calls.some(call => call.method === 'DELETE')).toBe(false);
+    yes = true;
+    button('删除').click();
+    await vi.waitFor(() => expect(status()).toContain('删了「GitHub 工作号」'));
+    expect(calls.find(call => call.method === 'DELETE')!.url).toBe(`/api/credentials/${ID}`);
+  });
+});

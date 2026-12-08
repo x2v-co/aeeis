@@ -387,4 +387,24 @@ describe('the settings API (§10)', () => {
       expect((await app.inject({ method: 'GET', url: '/api/credentials', headers: headers('alice') })).json().credentials).toEqual([]);
     } finally { await app.close(); }
   });
+
+  it('clears the saved login of the person’s own credential only, and records it (6a-3b)', async () => {
+    const { store, vault } = setup();
+    const app = buildApp({ repository: new InMemoryRunRepository(), principalTokens: tokens, credentials: { vault } });
+    try {
+      const id = (await app.inject({ method: 'POST', url: '/api/credentials', headers: headers('alice'), payload: login() })).json().id as string;
+      const version = (await store.get('team-a', id))!.version;
+      const session = { origin: 'https://github.com', state: { cookies: [{ name: 's', value: 'COOKIE', domain: 'github.com', expires: -1 }], origins: [] }, savedAt: '2026-12-05T10:00:00.000Z' };
+      expect(await store.saveSession('team-a', id, version, session, { tenantId: 'team-a', credentialId: id, action: 'session_saved', actor: 'bot:bot-a', outcome: 'ok', at: '2026-12-05T10:00:00.000Z' })).toBe(true);
+      const now = '2026-12-05T11:00:00.000Z';
+      expect(await store.loadSession('team-a', id, now)).toBeDefined();
+      expect((await app.inject({ method: 'DELETE', url: `/api/credentials/${id}/session`, headers: headers('bob') })).statusCode).toBe(404);
+      expect(await store.loadSession('team-a', id, now)).toBeDefined();
+      expect((await app.inject({ method: 'DELETE', url: `/api/credentials/${id}/session`, headers: headers('agent') })).statusCode).toBe(403);
+      expect((await app.inject({ method: 'DELETE', url: `/api/credentials/${id}/session`, headers: headers('alice') })).statusCode).toBe(204);
+      expect(await store.loadSession('team-a', id, now)).toBeUndefined();
+      const uses = (await app.inject({ method: 'GET', url: `/api/credentials/${id}/uses`, headers: headers('alice') })).json().uses;
+      expect(uses[0]).toMatchObject({ action: 'update', actor: 'alice', outcome: 'ok', reason: '清掉了登录态' });
+    } finally { await app.close(); }
+  });
 });

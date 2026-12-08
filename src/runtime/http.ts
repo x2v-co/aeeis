@@ -1450,6 +1450,10 @@ export function buildApp(options: Options) {
     try { await vault().remove(conversationScope(request), request.params.id); return reply.code(204).send(); }
     catch (error) { return credentialFailure(reply, error); }
   });
+  app.delete<{ Params: { id: string } }>('/api/credentials/:id/session', async (request, reply) => {
+    try { await vault().clearSessions(conversationScope(request), request.params.id); return reply.code(204).send(); }
+    catch (error) { return credentialFailure(reply, error); }
+  });
   app.get<{ Params: { id: string } }>('/api/credentials/:id/uses', async (request, reply) => {
     try {
       const query = z.object({ limit: z.coerce.number().int().min(1).max(200).optional() }).strict().parse(request.query ?? {});
