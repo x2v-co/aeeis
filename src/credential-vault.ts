@@ -1031,6 +1031,16 @@ export class CredentialVault {
     if (!removed) throw new CredentialProblem(404, '没有这条凭据');
   }
 
+  /**
+   * 清掉登录态 (§10): the saved login for this credential is deleted, so the next use signs in again with the password.
+   * Recorded as an update with its reason, an action every version of the uses list can read.
+   */
+  async clearSessions(scope: VaultScope, id: string): Promise<void> {
+    await this.mine(scope, id);
+    await this.store.dropSessions(scope.tenantId, id);
+    await this.store.recordUse({ tenantId: scope.tenantId, credentialId: id, action: 'update', actor: scope.owner, outcome: 'ok', reason: '清掉了登录态', at: this.now() });
+  }
+
   async grants(scope: VaultScope, id: string): Promise<CredentialGrant[]> {
     await this.mine(scope, id);
     return (await this.store.grants(scope.tenantId, id)).sort((a, b) => b.grantedAt.localeCompare(a.grantedAt));

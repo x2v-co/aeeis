@@ -1820,9 +1820,266 @@ function loadMyMemory(): void {
   if (host) renderMemoryPanel(host);
 }
 loadMyMemory();
+// 密码与登录 (credential vault §10, stage 6a-3b): my saved logins. Values go in and never come back out: there is no
+// 「显示密码」, the list shows a masked username only, and a password is typed only into a password box.
+interface CredentialRow {
+  id: string; label: string; kind: string; origins: string[]; auxiliaryHosts: string[];
+  status: 'active' | 'signing_up' | 'unconfirmed' | 'awaiting_acceptance' | 'frozen';
+  policy: { bots: string[]; rooms: string[]; approval: 'first_use' | 'each_run' | 'auto'; blockedPaths: string[] };
+  usernameHint: string; hasTotp: boolean; createdAt: string; updatedAt: string; lastUsedAt?: string; rotateSuggested?: true;
+}
+interface CredentialGrantRow { id: string; botId: string; roomId: string | null; scope: 'lasting' | 'run'; runId?: string; grantedAt: string; revokedAt?: string; revokedReason?: string }
+interface CredentialUseRow { action: string; actor: string; runId?: string; botId?: string; origin?: string; field?: string; outcome: 'ok' | 'denied' | 'failed'; reason?: string; at: string }
+const CREDENTIAL_APPROVAL: Record<CredentialRow['policy']['approval'], string> = { first_use: '每个 Bot 第一次用时问我', each_run: '每个 Run 都问我', auto: '不问，直接用' };
+const CREDENTIAL_STATUS: Record<CredentialRow['status'], string> = { active: '可用', signing_up: '注册中', unconfirmed: '没确认注册成功', awaiting_acceptance: '等群里收下', frozen: '已冻结' };
+const CREDENTIAL_ACTION: Record<string, string> = {
+  create: '加上了', update: '改了', delete: '删了', grant: '允许了', revoke: '撤回了允许', fill: '填了', session_restore: '用存下的登录态进去了',
+  use_denied: '没让用', fill_denied: '没让填', path_denied: '挡住了一个页面', reveal_denied: '挡住了读取', leak_redacted: '隐藏了页面里的值',
+  secret_pattern_redacted: '隐藏了像秘密的内容', session_saved: '存下了登录态',
+};
+const CREDENTIAL_FIELD: Record<string, string> = { username: '用户名', password: '密码', totp: '两步验证码' };
+function credentialBotName(id: string): string { return id === 'aeeis' ? 'AEEIS' : ownedBotRecords.find(bot => bot.id === id)?.name ?? id; }
+function credentialWhen(at: string): string { return new Date(at).toLocaleString(); }
+function credentialSites(origins: string[]): string { return origins.map(origin => { try { return new URL(origin).host; } catch { return origin; } }).join('、'); }
+function credentialInput(label: string, type: string, options: { value?: string; required?: boolean; autocomplete?: string; placeholder?: string; name: string }): { wrap: HTMLElement; input: HTMLInputElement } {
+  const wrap = element('label', '', 'credential-field');
+  const input = document.createElement('input');
+  input.type = type; input.name = options.name; input.value = options.value ?? '';
+  input.required = Boolean(options.required);
+  input.autocomplete = (options.autocomplete ?? 'off') as AutoFill;
+  if (options.placeholder) input.placeholder = options.placeholder;
+  // Nothing typed here is checked or kept by the browser's spellchecker.
+  input.spellcheck = false;
+  wrap.append(element('span', label), input);
+  return { wrap, input };
+}
+/** Which of my Bots may use it (none ticked: all of them) and when to ask; shared by the add and edit forms. */
+function credentialPolicyFields(policy?: CredentialRow['policy']): { nodes: HTMLElement[]; read: () => { bots: string[]; approval: CredentialRow['policy']['approval'] } } {
+  const checks: HTMLInputElement[] = [];
+  const bots = element('div', '', 'memory-form-row credential-bots');
+  if (ownedBotRecords.length) {
+    bots.append(element('span', '哪些 Bot 能用（都不选就是我所有的 Bot）：', 'muted'));
+    for (const bot of ownedBotRecords) {
+      const label = element('label', '', 'memory-check');
+      const check = document.createElement('input'); check.type = 'checkbox'; check.value = bot.id; check.checked = Boolean(policy?.bots.includes(bot.id));
+      checks.push(check);
+      label.append(check, document.createTextNode(` ${bot.name}`));
+      bots.append(label);
+    }
+  }
+  const ask = element('label', '', 'credential-field');
+  const select = document.createElement('select');
+  select.name = 'approval';
+  for (const [value, label] of Object.entries(CREDENTIAL_APPROVAL)) { const option = document.createElement('option'); option.value = value; option.textContent = label; select.append(option); }
+  select.value = policy?.approval ?? 'first_use';
+  const askNote = element('small', '', 'muted');
+  const sayAsk = () => { askNote.textContent = select.value === 'auto' ? '不问：能用它的 Bot 随时可以登录，你只在使用记录里看到。' : select.value === 'each_run' ? '每个 Run 都问：改成这个后，之前的「允许」都撤回。' : '第一次问你；点「允许」以后这个 Bot 就不再问，可以在这里撤回。'; };
+  select.addEventListener('change', sayAsk); sayAsk();
+  ask.append(element('span', '要不要问我'), select, askNote);
+  return { nodes: [...(checks.length ? [bots] : []), ask], read: () => ({ bots: checks.filter(check => check.checked).map(check => check.value), approval: select.value as CredentialRow['policy']['approval'] }) };
+}
+function credentialOrigins(text: string): string[] {
+  return text.split(/[\s,，、]+/).map(item => item.trim()).filter(Boolean).map(item => /^https?:\/\//i.test(item) ? item : `https://${item}`).map(item => { try { return new URL(item).origin; } catch { return item; } });
+}
+/** Sends a request that sets a password, asking once more when the server sees spaces at either end of it. */
+async function withEdgeSpaceCheck<T>(send: (confirmEdgeSpaces: boolean) => Promise<T>): Promise<T | undefined> {
+  try { return await send(false); }
+  catch (error) {
+    if (!(error instanceof ApiError) || error.code !== 'edge_spaces') throw error;
+    if (!window.confirm('密码开头或结尾有空格。很多网站的密码不会这样，多半是复制时带上的。确定就是这样吗？')) return undefined;
+    return send(true);
+  }
+}
+function renderCredentialsPanel(host: HTMLElement): void {
+  const note = element('p', '', 'muted');
+  note.setAttribute('role', 'status');
+  let opened: { id: string; part: 'edit' | 'password' | 'grants' | 'uses' } | undefined;
+  const run = async (work: () => Promise<unknown>, done: string): Promise<void> => {
+    // `false` from the work means the person stopped it (say, at the spaces question): nothing changed, nothing to say.
+    try { if (await work() === false) return; await load(); note.textContent = done; }
+    catch (error) { note.textContent = errorMessage(error); }
+  };
+  const load = async (): Promise<void> => {
+    let page: { enabled?: boolean; reason?: string; credentials?: CredentialRow[] };
+    try { page = await api('/credentials'); }
+    catch (error) { host.replaceChildren(element('p', `读不到密码与登录：${errorMessage(error)}`, 'muted')); return; }
+    if (!page?.enabled) { host.replaceChildren(element('p', `密码库没开：${page?.reason ?? '这台 AEEIS 没配密码库'}。开了以后才能在这里加登录。`, 'muted')); return; }
+    draw(Array.isArray(page.credentials) ? page.credentials : []);
+  };
+  const addForm = (): HTMLElement => {
+    const details = document.createElement('details');
+    details.className = 'credential-add';
+    details.append(element('summary', '加一个登录'));
+    const form = document.createElement('form');
+    form.className = 'memory-form credential-form';
+    form.autocomplete = 'off';
+    const label = credentialInput('名字', 'text', { name: 'label', required: true, placeholder: '比如：GitHub 工作号' });
+    const sites = credentialInput('网站（可以写几个，用空格隔开）', 'text', { name: 'origins', required: true, placeholder: 'github.com' });
+    const username = credentialInput('用户名', 'text', { name: 'username', required: true, autocomplete: 'off' });
+    const password = credentialInput('密码', 'password', { name: 'password', required: true, autocomplete: 'new-password' });
+    const totp = credentialInput('两步验证密钥（可不填）', 'password', { name: 'totp', autocomplete: 'off', placeholder: '网站给的那串字母，不是 6 位数' });
+    const policy = credentialPolicyFields();
+    const tip = element('p', '给 Bot 的账号只给它该有的权限：单独的账号、只读角色、权限小的组织成员。登录后 Bot 做的每一步还是按它平时的审批走。', 'muted');
+    const save = element('button', '存下') as HTMLButtonElement; save.type = 'submit';
+    form.append(label.wrap, sites.wrap, username.wrap, password.wrap, totp.wrap, ...policy.nodes, tip, save);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const chosen = policy.read();
+      save.disabled = true;
+      void run(async () => {
+        const created = await withEdgeSpaceCheck(confirmEdgeSpaces => api('/credentials', {
+          label: label.input.value, origins: credentialOrigins(sites.input.value), username: username.input.value, password: password.input.value,
+          ...(totp.input.value.trim() ? { totp: totp.input.value } : {}), policy: { bots: chosen.bots, approval: chosen.approval }, ...(confirmEdgeSpaces ? { confirmEdgeSpaces } : {}),
+        }, 'POST'));
+        if (created === undefined) return false;
+        // The values leave the page once they are kept.
+        password.input.value = ''; totp.input.value = '';
+        return created;
+      }, '存下了。密码不会再显示，忘了就去网站重置。').finally(() => { if (save.isConnected) save.disabled = false; });
+    });
+    details.append(form);
+    return details;
+  };
+  const editForm = (credential: CredentialRow): HTMLElement => {
+    const form = document.createElement('form');
+    form.className = 'memory-form credential-form';
+    form.autocomplete = 'off';
+    const label = credentialInput('名字', 'text', { name: 'label', required: true, value: credential.label });
+    const sites = credentialInput('网站', 'text', { name: 'origins', required: true, value: credential.origins.join(' ') });
+    const policy = credentialPolicyFields(credential.policy);
+    const save = element('button', '保存') as HTMLButtonElement; save.type = 'submit';
+    const cancel = element('button', '取消', 'quiet-button') as HTMLButtonElement; cancel.type = 'button';
+    cancel.addEventListener('click', () => { opened = undefined; void load(); });
+    form.append(label.wrap, sites.wrap, element('small', '改了网站，之前的「允许」都作废，存下的登录态也清掉。', 'muted'), ...policy.nodes, save, cancel);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const chosen = policy.read();
+      void run(() => api(`/credentials/${encodeURIComponent(credential.id)}`, { label: label.input.value, origins: credentialOrigins(sites.input.value), policy: { bots: chosen.bots, approval: chosen.approval } }, 'PUT').then(result => { opened = undefined; return result; }), '改好了。');
+    });
+    return form;
+  };
+  const passwordForm = (credential: CredentialRow): HTMLElement => {
+    const form = document.createElement('form');
+    form.className = 'memory-form credential-form';
+    form.autocomplete = 'off';
+    const username = credentialInput('新用户名（不换就空着）', 'text', { name: 'username' });
+    const password = credentialInput('新密码（不换就空着）', 'password', { name: 'password', autocomplete: 'new-password' });
+    const totp = credentialInput(credential.hasTotp ? '新的两步验证密钥（不换就空着）' : '两步验证密钥（可不填）', 'password', { name: 'totp' });
+    const dropTotp = element('label', '', 'memory-check');
+    const dropCheck = document.createElement('input'); dropCheck.type = 'checkbox';
+    dropTotp.append(dropCheck, document.createTextNode(' 去掉两步验证密钥'));
+    const save = element('button', '换') as HTMLButtonElement; save.type = 'submit';
+    const cancel = element('button', '取消', 'quiet-button') as HTMLButtonElement; cancel.type = 'button';
+    cancel.addEventListener('click', () => { opened = undefined; void load(); });
+    form.append(username.wrap, password.wrap, totp.wrap, ...(credential.hasTotp ? [dropTotp] : []), element('small', '换了用户名或密码，存下的登录态会清掉，下次重新登录。', 'muted'), save, cancel);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const body: Record<string, unknown> = {};
+      if (username.input.value.trim()) body.username = username.input.value;
+      if (password.input.value) body.password = password.input.value;
+      if (dropCheck.checked) body.totp = null; else if (totp.input.value.trim()) body.totp = totp.input.value;
+      if (!Object.keys(body).length) { note.textContent = '什么都没填，没换。'; return; }
+      void run(async () => {
+        const changed = await withEdgeSpaceCheck(confirmEdgeSpaces => api(`/credentials/${encodeURIComponent(credential.id)}`, { ...body, ...(confirmEdgeSpaces ? { confirmEdgeSpaces } : {}) }, 'PUT'));
+        if (changed === undefined) return false;
+        password.input.value = ''; totp.input.value = '';
+        opened = undefined;
+        return changed;
+      }, '换好了。');
+    });
+    return form;
+  };
+  const grantsBox = (credential: CredentialRow): HTMLElement => {
+    const box = element('div', '', 'credential-detail');
+    box.append(element('small', '读取允许记录…', 'muted'));
+    void api<{ grants?: CredentialGrantRow[] }>(`/credentials/${encodeURIComponent(credential.id)}/grants`).then(answer => {
+      const live = (answer.grants ?? []).filter(grant => !grant.revokedAt);
+      box.replaceChildren();
+      if (!live.length) { box.append(element('small', credential.policy.approval === 'auto' ? '设成了不问，用不着允许。' : '还没有允许：Bot 第一次用时会问你。', 'muted')); return; }
+      for (const grant of live) {
+        const line = element('div', '', 'credential-grant');
+        line.dataset.grant = grant.id;
+        const what = grant.scope === 'lasting' ? `${credentialBotName(grant.botId)} 以后都能用` : `${credentialBotName(grant.botId)} 只在一个 Run 里能用`;
+        line.append(element('span', `${what}（${credentialWhen(grant.grantedAt)} 允许）`));
+        const revoke = element('button', '撤回', 'quiet-button') as HTMLButtonElement; revoke.type = 'button';
+        revoke.addEventListener('click', () => { void run(() => api(`/credentials/${encodeURIComponent(credential.id)}/grants/${encodeURIComponent(grant.id)}`, undefined, 'DELETE'), `撤回了：${credentialBotName(grant.botId)} 下次用会再问你。`); });
+        line.append(revoke);
+        box.append(line);
+      }
+    }, error => { box.replaceChildren(element('small', errorMessage(error), 'muted')); });
+    return box;
+  };
+  const usesBox = (credential: CredentialRow): HTMLElement => {
+    const box = element('div', '', 'credential-detail');
+    box.append(element('small', '读取使用记录…', 'muted'));
+    void api<{ uses?: CredentialUseRow[] }>(`/credentials/${encodeURIComponent(credential.id)}/uses?limit=30`).then(answer => {
+      const uses = answer.uses ?? [];
+      box.replaceChildren();
+      if (!uses.length) { box.append(element('small', '还没有记录。', 'muted')); return; }
+      const list = element('ol', '', 'credential-uses');
+      for (const use of uses) {
+        const who = use.botId ? credentialBotName(use.botId) : use.actor.startsWith('bot:') ? credentialBotName(use.actor.slice(4)) : '你';
+        // Clearing the saved login is kept as an `update` with that reason (older code still reads it); say what was done.
+        const cleared = use.action === 'update' && use.reason === '清掉了登录态';
+        const what = cleared ? '清掉了登录态' : `${CREDENTIAL_ACTION[use.action] ?? use.action}${use.field ? CREDENTIAL_FIELD[use.field] ?? '' : ''}`;
+        const where = use.origin ? `（${credentialSites([use.origin])}）` : '';
+        const why = use.reason && !cleared ? `：${use.reason}` : '';
+        list.append(element('li', `${credentialWhen(use.at)} ${who}${what}${where}${why}`, use.outcome === 'ok' ? '' : 'credential-use-denied'));
+      }
+      box.append(list);
+    }, error => { box.replaceChildren(element('small', errorMessage(error), 'muted')); });
+    return box;
+  };
+  const draw = (credentials: CredentialRow[]): void => {
+    host.replaceChildren(addForm());
+    const list = element('div', '', 'member-list');
+    if (!credentials.length) list.append(element('p', '还没有存登录。', 'muted'));
+    for (const credential of credentials) {
+      const item = element('div', '', 'member-row credential-row');
+      item.dataset.credential = credential.id;
+      const title = element('strong', credential.label);
+      const tags = element('span', '', 'member-tags');
+      if (credential.status !== 'active') tags.append(memberTag(CREDENTIAL_STATUS[credential.status] ?? credential.status, 'pending'));
+      if (credential.rotateSuggested) tags.append(memberTag('建议换密码', 'pending'));
+      if (credential.hasTotp) tags.append(memberTag('有两步验证'));
+      if (credential.policy.approval !== 'first_use') tags.append(memberTag(credential.policy.approval === 'auto' ? '不问' : '每个 Run 都问'));
+      if (credential.policy.bots.length) tags.append(memberTag(`只给 ${credential.policy.bots.map(credentialBotName).join('、')}`));
+      title.append(tags);
+      const facts = [credentialSites(credential.origins), credential.usernameHint ? `用户名 ${credential.usernameHint}` : '', credential.lastUsedAt ? `上次用：${credentialWhen(credential.lastUsedAt)}` : '还没用过'].filter(Boolean).join(' · ');
+      item.append(title, element('small', facts));
+      const actions = element('div', '', 'member-actions');
+      const toggle = (part: NonNullable<typeof opened>['part'], text: string) => {
+        const button = element('button', text, 'quiet-button') as HTMLButtonElement; button.type = 'button';
+        button.setAttribute('aria-expanded', String(opened?.id === credential.id && opened.part === part));
+        button.addEventListener('click', () => { opened = opened?.id === credential.id && opened.part === part ? undefined : { id: credential.id, part }; draw(credentials); });
+        return button;
+      };
+      const frozen = credential.status === 'frozen';
+      const clear = element('button', '清掉登录态', 'quiet-button') as HTMLButtonElement; clear.type = 'button';
+      clear.title = '删掉存下的 cookie，下次用密码重新登录';
+      clear.addEventListener('click', () => { void run(() => api(`/credentials/${encodeURIComponent(credential.id)}/session`, undefined, 'DELETE'), `清掉了「${credential.label}」的登录态，下次重新登录。`); });
+      const remove = element('button', '删除', 'quiet-button') as HTMLButtonElement; remove.type = 'button';
+      remove.addEventListener('click', () => {
+        if (!window.confirm(`删除「${credential.label}」？存下的密码、登录态和允许一起删掉，删了找不回来。正在用它的 Run 下一步就停。`)) return;
+        void run(() => api(`/credentials/${encodeURIComponent(credential.id)}`, undefined, 'DELETE'), `删了「${credential.label}」。`);
+      });
+      actions.append(...(frozen ? [] : [toggle('edit', '改'), toggle('password', '换密码')]), toggle('grants', '允许记录'), toggle('uses', '最近使用'), ...(frozen ? [] : [clear]), remove);
+      item.append(actions);
+      if (opened?.id === credential.id) item.append(opened.part === 'edit' ? editForm(credential) : opened.part === 'password' ? passwordForm(credential) : opened.part === 'grants' ? grantsBox(credential) : usesBox(credential));
+      list.append(item);
+    }
+    host.append(list, note);
+  };
+  host.replaceChildren(element('p', '正在读取…', 'muted'));
+  void load();
+}
+function loadCredentials(): void {
+  const host = $('credentials-panel');
+  if (host) renderCredentialsPanel(host);
+}
 // Settings is split into tabs; the last one chosen is kept in this browser.
-type SettingsTab = 'account' | 'memory' | 'members' | 'permissions' | 'advanced';
-const SETTINGS_TABS: readonly SettingsTab[] = ['account', 'memory', 'members', 'permissions', 'advanced'];
+type SettingsTab = 'account' | 'memory' | 'logins' | 'members' | 'permissions' | 'advanced';
+const SETTINGS_TABS: readonly SettingsTab[] = ['account', 'memory', 'logins', 'members', 'permissions', 'advanced'];
 function isSettingsTab(value: string | null | undefined): value is SettingsTab { return SETTINGS_TABS.includes(value as SettingsTab); }
 let settingsTab: SettingsTab = isSettingsTab(localStorage.getItem('aeeis.settings-tab')) ? localStorage.getItem('aeeis.settings-tab') as SettingsTab : 'account';
 /** Show one Settings tab. With `load`, re-read what that tab lists, as the old index links did. */
@@ -1839,6 +2096,7 @@ function showSettingsTab(tab: SettingsTab, options?: { load?: boolean; focus?: b
   });
   if (!options?.load) return;
   if (tab === 'memory') loadMyMemory();
+  if (tab === 'logins') loadCredentials();
   if (tab === 'members') void loadMembers();
   if (tab === 'permissions') { void loadActionPolicy(); void loadWorkGrants(); }
 }
@@ -1861,6 +2119,7 @@ document.querySelectorAll<HTMLButtonElement>('[data-settings-tab-button]').forEa
   });
 });
 showSettingsTab(settingsTab);
+if (settingsTab === 'logins') loadCredentials();
 let commandPaletteOpen = false;
 let commandPaletteReturnFocus: HTMLElement | null = null;
 function setCommandPalette(open: boolean, restoreFocus = true): void {
@@ -2093,7 +2352,7 @@ function clearToken(): void {
   try { localStorage.removeItem(TOKEN_KEY); } catch { /* storage may be unavailable */ }
   try { sessionStorage.removeItem(TOKEN_KEY); } catch { /* storage may be unavailable */ }
 }
-class ApiError extends Error { constructor(message: string, readonly status: number, readonly retrySameRequest = false) { super(message); } }
+class ApiError extends Error { constructor(message: string, readonly status: number, readonly retrySameRequest = false, readonly code?: string) { super(message); } }
 async function api<T>(path: string, body?: unknown, method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', idempotencyKey?: string): Promise<T> {
   // Nothing is asked of the server before this page knows how it signs in, or while the sign-in screen is up.
   if (!readOnlyShare && (!(await signInChecked()) || signInRequired())) throw new ApiError('Sign-in required', 401);
@@ -2106,9 +2365,9 @@ async function api<T>(path: string, body?: unknown, method?: 'GET' | 'POST' | 'P
   });
   const raw = await response.text();
   if (!readOnlyShare && token !== getToken()) throw new Error('身份已更改，请重新连接');
-  let value: (T & { error?: string; retrySameRequest?: unknown }) | undefined;
+  let value: (T & { error?: string; retrySameRequest?: unknown; code?: unknown }) | undefined;
   if (raw.trim()) {
-    try { value = JSON.parse(raw) as T & { error?: string; retrySameRequest?: unknown }; }
+    try { value = JSON.parse(raw) as T & { error?: string; retrySameRequest?: unknown; code?: unknown }; }
     catch {
       if (!response.ok) {
         const fallback = raw.replace(/\s+/g, ' ').trim();
@@ -2116,7 +2375,7 @@ async function api<T>(path: string, body?: unknown, method?: 'GET' | 'POST' | 'P
       }
     }
   }
-  if (!response.ok) throw new ApiError(value?.error ?? `运行服务请求失败（HTTP ${response.status}）`, response.status, value?.retrySameRequest === true);
+  if (!response.ok) throw new ApiError(value?.error ?? `运行服务请求失败（HTTP ${response.status}）`, response.status, value?.retrySameRequest === true, typeof value?.code === 'string' ? value.code : undefined);
   return (value ?? {}) as T;
 }
 let authRequired = false;

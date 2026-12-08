@@ -710,11 +710,11 @@ describe('single-entry conversation workbench', () => {
     }
     expect(doc().querySelectorAll('[data-computer-tab="goals"], [data-computer-tab="govern"]')).toHaveLength(0);
     const setup = doc().querySelector<HTMLElement>('#gb-computer .gb-pane[data-pane="setup"]')!;
-    expect([...setup.querySelectorAll('[data-settings-tab-button]')].map(button => button.textContent)).toEqual(['账号', '我的记忆', '成员', '权限', '高级']);
+    expect([...setup.querySelectorAll('[data-settings-tab-button]')].map(button => button.textContent)).toEqual(['账号', '我的记忆', '密码与登录', '成员', '权限', '高级']);
     // Every section sits in one tab; the developer tools are all under 高级.
     const tabOf = (id: string) => el(id).closest<HTMLElement>('[data-settings-tab]')?.dataset.settingsTab;
-    expect(Object.fromEntries(['settings-access', 'settings-notify', 'settings-memory', 'settings-members', 'settings-actions', 'settings-grants', 'new-run-panel', 'run-options', 'goals-panel', 'reminders-panel', 'rsi-panel', 'collaboration-panel'].map(id => [id, tabOf(id)]))).toEqual({
-      'settings-access': 'account', 'settings-notify': 'account', 'settings-memory': 'memory', 'settings-members': 'members', 'settings-actions': 'permissions', 'settings-grants': 'permissions',
+    expect(Object.fromEntries(['settings-access', 'settings-notify', 'settings-memory', 'settings-logins', 'settings-members', 'settings-actions', 'settings-grants', 'new-run-panel', 'run-options', 'goals-panel', 'reminders-panel', 'rsi-panel', 'collaboration-panel'].map(id => [id, tabOf(id)]))).toEqual({
+      'settings-access': 'account', 'settings-notify': 'account', 'settings-memory': 'memory', 'settings-logins': 'logins', 'settings-members': 'members', 'settings-actions': 'permissions', 'settings-grants': 'permissions',
       'new-run-panel': 'advanced', 'run-options': 'advanced', 'goals-panel': 'advanced', 'reminders-panel': 'advanced', 'rsi-panel': 'advanced', 'collaboration-panel': 'advanced',
     });
     // One tab at a time, 账号 first.
