@@ -113,7 +113,7 @@ class Page:
         if FAIL_ON == 'click': raise PlaywrightError(MESSAGE)
     def title(self): return 'Account'
     def query_selector(self, s): return object()
-    def inner_text(self, s): return 'Hello\\n  Sign in'
+    def inner_text(self, s, timeout=None): return 'Hello\\n  Sign in'
 class Browser:
     def new_page(self, **k): return Page()
     def close(self): pass

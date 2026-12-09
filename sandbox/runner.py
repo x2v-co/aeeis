@@ -190,10 +190,11 @@ def browse(args, timeout):
                     elif step['action'] == 'wait':
                         page.wait_for_selector(step['selector']) if step.get('selector') else page.wait_for_timeout(min(step.get('ms', 500), 10000))
             except PlaywrightError as error:
+                # A short look only: the step already used its time, and a page still loading must not hold the call longer.
                 try:
-                    where = page_note(page.url, page.title(), page.inner_text('body')[:PAGE_NOTE_TEXT * 2] if page.query_selector('body') else '')
+                    where = page_note(page.url, page.title(), page.inner_text('body', timeout=2000)[:PAGE_NOTE_TEXT * 2])
                 except PlaywrightError:
-                    where = None
+                    where = page_note(page.url, '', '')
                 first = str(error).split('\n')[0]
                 # A closed browser or a refused connection is not a wrong step: those stay fatal.
                 wrong_step = not re.search(r'has been closed|Target closed|crashed|net::ERR_', first, re.IGNORECASE)
