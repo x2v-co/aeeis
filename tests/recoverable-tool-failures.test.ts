@@ -123,8 +123,8 @@ describe('recoverable tool failures', () => {
     expect((await fixture.repo.get(fixture.id)).steps[0]!.observations[0]!.result).toMatchObject({ error: { recoverable: true } });
   });
 
-  it('hands back browser arguments that did not fit the tool, word for word as the Run that hit it got them', async () => {
-    const error = 'Invalid tool arguments: : Unrecognized key: "input"; : url is required unless session names a saved login';
+  it('hands back browser arguments that did not fit the tool, as the Run that hit it got them', async () => {
+    const error = 'Invalid tool arguments: Unrecognized key: "input"; url is required unless session names a saved login';
     const fixture = await setup({ output: { error }, errorCode: 'invalid_input', receipt: browserMiss, toolId: 'browser' });
     expect(await fixture.engine.advance(fixture.id)).toBe('running');
     expect((await fixture.repo.get(fixture.id)).steps[0]!.observations[0]!.result).toMatchObject({ error: { recoverable: true, message: error } });

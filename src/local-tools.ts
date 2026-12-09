@@ -543,7 +543,7 @@ export class LocalToolGateway implements ToolGateway {
       // Arguments that do not fit the tool's schema: nothing ran, so the model may correct them (engine's recoverable limits apply).
       const wrongArguments = error instanceof z.ZodError && !journalStarted;
       const result = this.result(request, error instanceof ToolError || error instanceof SandboxError ? error.outcome : journalStarted ? 'unknown' : 'failed', {
-        error: error instanceof z.ZodError ? 'Invalid tool arguments: ' + error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ') : error instanceof Error ? error.message : 'Local tool failed',
+        error: error instanceof z.ZodError ? 'Invalid tool arguments: ' + error.issues.map(issue => issue.path.length ? `${issue.path.join('.')}: ${issue.message}` : issue.message).join('; ') : error instanceof Error ? error.message : 'Local tool failed',
         ...(error instanceof ToolError && error.output ? { details: error.output } : {}),
       }, startedAt, wrongArguments ? 'invalid_input' : undefined);
       if (journalStarted) await this.saveResult(request, result);
