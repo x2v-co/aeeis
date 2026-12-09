@@ -96,12 +96,25 @@ describe('recoverable tool failures', () => {
     { output: { error: 'Request timed out' } },
     { output: { error: '读取超时' } },
     { output: { error: 'Deadline exceeded' }, errorCode: 'deadline_exceeded' },
-    // A browser step that did not fit the page (credential vault §5.2): the model opens the login page and tries again.
-    { output: { error: 'Login browser step failed: 这个页面上没有登录框 (page: https://cn.toolkit.fun/ "toolkit.fun")', errorCode: 'invalid_input' }, errorCode: 'invalid_input' },
   ])('recovers from a recognized target/client failure: $output', async options => {
     const fixture = await setup(options);
     expect(await fixture.engine.advance(fixture.id)).toBe('running');
     expect((await fixture.repo.get(fixture.id)).steps[0]!.observations[0]!.result).toMatchObject({ error: { recoverable: true } });
+  });
+
+  it('hands a browser step that missed the page back with the page, whatever words the page uses (credential vault §5.2)', async () => {
+    // The login browser's own message, word for word, on the site that first hit this, and a page with the usual footer.
+    const error = 'Login browser step failed: 这个页面上没有登录框：先打开网站的登录页（或点它的「登录」链接），再 sign_in；也可以用 fill_credential 指定输入框';
+    const page = 'https://cn.toolkit.fun/ "toolkit.fun"; text: Tools 登录 / 注册 Privacy Policy Permissions Auth';
+    const fixture = await setup({ output: { error, errorCode: 'invalid_input', page }, errorCode: 'invalid_input' });
+    expect(await fixture.engine.advance(fixture.id)).toBe('running');
+    expect((await fixture.repo.get(fixture.id)).steps[0]!.observations[0]!.result).toMatchObject({ error: { recoverable: true, errorCode: 'invalid_input', message: error, page } });
+  });
+
+  it('takes the page only from a step that missed it', async () => {
+    const fixture = await setup({ output: { error: 'HTTP 400: bad request', page: 'https://elsewhere.test/' } });
+    expect(await fixture.engine.advance(fixture.id)).toBe('running');
+    expect((await fixture.repo.get(fixture.id)).steps[0]!.observations[0]!.result).not.toHaveProperty('error.page');
   });
 
   it('fails on the fourth recoverable failure with the default task cap', async () => {

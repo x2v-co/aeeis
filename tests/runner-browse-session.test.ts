@@ -29,7 +29,7 @@ async function forwarder(answer: (body: any) => { status: number; body: unknown 
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, seen };
 }
 
-function browse(forwarderUrl: string, args: unknown): Promise<{ ok: true; result: any } | { ok: false; error: string; status: string; details: unknown; code: string | null }> {
+function browse(forwarderUrl: string, args: unknown): Promise<{ ok: true; result: any } | { ok: false; error: string; status: string; details: unknown; code: string | null; page: string | null }> {
   const root = mkdtempSync(join(tmpdir(), 'aeeis-runner-'));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const code = `import json, sys
@@ -43,7 +43,7 @@ try:
     if shot: shot['content'] = (runner.ROOT / shot['path']).read_bytes().decode()
     print(json.dumps({'ok': True, 'result': result}))
 except runner.ToolError as error:
-    print(json.dumps({'ok': False, 'error': str(error), 'status': error.status, 'details': error.details, 'code': error.code}))`;
+    print(json.dumps({'ok': False, 'error': str(error), 'status': error.status, 'details': error.details, 'code': error.code, 'page': error.page}))`;
   return new Promise((resolve, reject) => {
     // The forwarder must be reached directly, even with a proxy set for everything else.
     const child = spawn('python3', ['-I', '-c', code], { env: { ...process.env, AEEIS_CREDENTIAL_FORWARDER: forwarderUrl, HTTP_PROXY: 'http://127.0.0.1:9', http_proxy: 'http://127.0.0.1:9' } });
@@ -81,9 +81,10 @@ describe('runner.py browse with a saved login', () => {
     const f = await forwarder(body => ({ status: 200, body: body.url ? { error: '这个页面上没有登录框', retry: true, url: 'https://cn.toolkit.fun/?code=abc#top', title: 'toolkit.fun', text: 'Tools\n\n  登录 / 注册   More' } : { error: '不能再用这条凭据了：revoked', reason: 'revoked' } }));
     const misfit = await browse(f.url, { session: SESSION, url: 'https://cn.toolkit.fun/', steps: [{ action: 'sign_in' }] });
     expect(misfit).toMatchObject({ ok: false, status: 'failed', code: 'invalid_input' });
-    expect((misfit as { error: string }).error).toBe('Login browser step failed: 这个页面上没有登录框 (page: https://cn.toolkit.fun/ "toolkit.fun"; text: Tools 登录 / 注册 More)');
+    // The page goes beside the message, not in it, without the address's query and fragment.
+    expect(misfit).toMatchObject({ error: 'Login browser step failed: 这个页面上没有登录框', page: 'https://cn.toolkit.fun/ "toolkit.fun"; text: Tools 登录 / 注册 More' });
     const refused = await browse(f.url, { session: SESSION, steps: [{ action: 'sign_in' }] });
-    expect(refused).toMatchObject({ ok: false, status: 'failed', code: null });
+    expect(refused).toMatchObject({ ok: false, status: 'failed', code: null, page: null });
   });
 
   it('fails plainly when the forwarder is not there', async () => {
@@ -96,8 +97,7 @@ describe('runner.py browse with a saved login', () => {
 /** The plain browser hands back only a step that did not fit the page; opening the page, a crash or a refused connection stays fatal. */
 function plainBrowse(failOn: 'goto' | 'click', message: string) {
   const root = mkdtempSync(join(tmpdir(), 'aeeis-runner-'));
-  const fake = mkdtempSync(join(tmpdir(), 'aeeis-playwright-'));
-  cleanup.push(() => { rmSync(root, { recursive: true, force: true }); rmSync(fake, { recursive: true, force: true }); });
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const code = `import json, sys, types
 from pathlib import Path
 sys.path.insert(0, ${JSON.stringify(RUNNER_DIR)})
@@ -131,8 +131,8 @@ try:
     runner.browse({'url': 'https://site.test/', 'steps': [{'action': 'click', 'selector': '#go'}]}, 30)
     print(json.dumps({'ok': True}))
 except runner.ToolError as error:
-    print(json.dumps({'ok': False, 'error': str(error), 'code': error.code}))`;
-  return new Promise<{ ok: boolean; error?: string; code?: string | null }>((resolve, reject) => {
+    print(json.dumps({'ok': False, 'error': str(error), 'code': error.code, 'page': error.page}))`;
+  return new Promise<{ ok: boolean; error?: string; code?: string | null; page?: string | null }>((resolve, reject) => {
     const child = spawn('python3', ['-I', '-c', code], { env: { ...process.env, HTTPS_PROXY: '' } });
     let out = '', err = '';
     child.stdout.on('data', chunk => { out += chunk; });
@@ -144,13 +144,14 @@ except runner.ToolError as error:
 describe('runner.py plain browse failures', () => {
   it('hands back a step that missed, with the page text and without the query', async () => {
     const answer = await plainBrowse('click', 'Timeout 30000ms exceeded waiting for #go');
-    expect(answer).toEqual({ ok: false, code: 'invalid_input',
-      error: 'Browser step failed: Timeout 30000ms exceeded waiting for #go (page: https://site.test/account "Account"; text: Hello Sign in)' });
+    expect(answer).toEqual({ ok: false, code: 'invalid_input', error: 'Browser step failed: Timeout 30000ms exceeded waiting for #go',
+      page: 'https://site.test/account "Account"; text: Hello Sign in' });
   });
 
   it('keeps a page that would not open, a refused connection or a closed browser fatal', async () => {
     expect(await plainBrowse('goto', 'net::ERR_TUNNEL_CONNECTION_FAILED at https://site.test/')).toMatchObject({ ok: false, code: null });
     expect(await plainBrowse('click', 'net::ERR_TUNNEL_CONNECTION_FAILED at https://other.test/')).toMatchObject({ ok: false, code: null });
     expect(await plainBrowse('click', 'Target page, context or browser has been closed')).toMatchObject({ ok: false, code: null });
+    expect(await plainBrowse('click', 'Target crashed')).toMatchObject({ ok: false, code: null });
   });
 });

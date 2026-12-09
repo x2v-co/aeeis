@@ -1,5 +1,5 @@
 /** Normalize the error payloads used by REST, MCP and custom tool gateways. */
-export function toolFailureDetails(output: unknown, receiptErrorCode?: string): { message: string; errorCode: string; httpStatus?: number } {
+export function toolFailureDetails(output: unknown, receiptErrorCode?: string): { message: string; errorCode: string; httpStatus?: number; page?: string } {
   const record = output && typeof output === 'object' ? output as Record<string, unknown> : {};
   const error = record.error && typeof record.error === 'object' ? record.error as Record<string, unknown> : {};
   const message = [error.message, record.error, record.message, output].find(value => typeof value === 'string' && value.trim()) as string | undefined;
@@ -10,7 +10,9 @@ export function toolFailureDetails(output: unknown, receiptErrorCode?: string): 
   const matched = /(?:^|[_-])http[\s_:-]*([45]\d{2})\b/i.exec(errorCode ?? '')
     ?? /\b(?:HTTP(?:\s+(?:status(?:\s+code)?|error))?|status\s+code)[\s_:：=-]*([45]\d{2})\b/i.exec(message ?? '');
   const httpStatus = status ?? (matched ? Number(matched[1]) : undefined);
-  return { message: (message ?? 'External tool execution failed').slice(0, 2000),
+  // The page a browser step missed (local-tools.ts sets invalid_input only for those): handed to the model, never judged below.
+  const page = receiptErrorCode === 'invalid_input' && typeof record.page === 'string' && record.page ? record.page.slice(0, 1600) : undefined;
+  return { ...(page === undefined ? {} : { page }), message: (message ?? 'External tool execution failed').slice(0, 2000),
     errorCode: (errorCode ?? (httpStatus ? `http_${httpStatus}` : /timeout|timed[ _-]?out|超时/i.test(message ?? '') ? 'timeout' : 'tool_failed')).slice(0, 100),
     ...(httpStatus === undefined ? {} : { httpStatus }) };
 }

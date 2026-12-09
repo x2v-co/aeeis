@@ -23,9 +23,9 @@ MAX_OUTPUT = 48000
 class ToolError(Exception):
     """code: 'invalid_input' when the call itself was wrong for the page (a step that did not fit), which AEEIS hands
     back to the model to try again; anything else fails the step."""
-    def __init__(self, message, status='failed', details=None, code=None):
+    def __init__(self, message, status='failed', details=None, code=None, page=None):
         super().__init__(message)
-        self.status, self.details, self.code = status, details, code
+        self.status, self.details, self.code, self.page = status, details, code, page
 
 
 def sha(data):
@@ -105,13 +105,14 @@ CREDENTIAL_FORWARDER = os.environ.get('AEEIS_CREDENTIAL_FORWARDER', 'http://aeei
 
 
 def page_note(url, title, text):
-    """The page a failed step was on, inside the error message: a recoverable failure hands the Bot only the message.
+    """The page a failed step was on, for the Bot to choose its next step. It travels beside the error message, never in it:
+    AEEIS judges the message by its words, and a page's own words (a "Privacy Policy" link) must not decide that.
     The address loses its query and fragment (they can hold sign-in codes); the text is a short excerpt."""
     if not url:
         return ''
     address = str(url).split('#', 1)[0].split('?', 1)[0][:200]
     excerpt = ' '.join(str(text or '').split())[:PAGE_NOTE_TEXT]
-    return f" (page: {address} \"{str(title or '')[:100]}\"" + (f"; text: {excerpt}" if excerpt else '') + ')'
+    return f"{address} \"{str(title or '')[:100]}\"" + (f"; text: {excerpt}" if excerpt else '')
 
 
 PAGE_NOTE_TEXT = 1200
@@ -139,9 +140,8 @@ def browse_session(args, timeout):
         raise ToolError(f'The credential forwarder is unreachable: {str(error)[:200]}')
     if 'result' not in answer:
         details = {k: answer[k] for k in ('url', 'title', 'text', 'hidden') if k in answer}
-        where = page_note(answer.get('url'), answer.get('title'), answer.get('text'))
-        raise ToolError('Login browser step failed: ' + str(answer.get('error', 'no result'))[:300] + where, 'failed', details or None,
-            'invalid_input' if answer.get('retry') is True else None)
+        raise ToolError('Login browser step failed: ' + str(answer.get('error', 'no result'))[:300], 'failed', details or None,
+            'invalid_input' if answer.get('retry') is True else None, page_note(answer.get('url'), answer.get('title'), answer.get('text')) or None)
     result = dict(answer['result'])
     shot = result.pop('screenshot', None)
     if shot and args.get('screenshot', True):
@@ -193,11 +193,11 @@ def browse(args, timeout):
                 try:
                     where = page_note(page.url, page.title(), page.inner_text('body')[:PAGE_NOTE_TEXT * 2] if page.query_selector('body') else '')
                 except PlaywrightError:
-                    where = ''
+                    where = None
                 first = str(error).split('\n')[0]
                 # A closed browser or a refused connection is not a wrong step: those stay fatal.
-                wrong_step = not re.search(r'has been closed|Target closed|net::ERR_', first)
-                raise ToolError('Browser step failed: ' + first[:300] + where, 'failed', {'console': console, 'networkErrors': failures}, 'invalid_input' if wrong_step else None)
+                wrong_step = not re.search(r'has been closed|Target closed|crashed|net::ERR_', first, re.IGNORECASE)
+                raise ToolError('Browser step failed: ' + first[:300], 'failed', {'console': console, 'networkErrors': failures}, 'invalid_input' if wrong_step else None, where or None)
             result = {'url': page.url, 'title': page.title()[:300], 'status': response.status if response else None,
                 'text': page.inner_text('body')[:4000] if page.query_selector('body') else '', 'console': console, 'networkErrors': failures}
             result['layout'] = page.evaluate('({ viewportWidth: window.innerWidth, pageWidth: document.documentElement.scrollWidth })')
