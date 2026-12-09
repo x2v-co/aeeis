@@ -2,9 +2,14 @@
  * (integrations.ts remoteReceiptSchema), so the engine may trust it. */
 export const LOCAL_TOOLS_PROVIDER = 'aeeis-local-tools';
 
-/** A call to AEEIS's own browser that the model can correct: a step that did not fit the page, or arguments that did not
- * fit the tool so nothing ran (local-tools.ts sets invalid_input only for those). Trusted whatever words the message
- * holds: the Bot's selector or the page may say "policy" or "token". */
+/** A call to one of AEEIS's own tools that the model can correct: arguments that did not fit the tool so nothing ran, or
+ * a browser step that did not fit the page (local-tools.ts sets invalid_input only for those). Trusted whatever words the
+ * message holds: an argument's name, the Bot's selector or the page may say "policy", "budget" or "token". */
+export function isLocalToolMiss(receipt: { provider?: string | undefined; errorCode?: string | undefined }): boolean {
+  return receipt.provider === LOCAL_TOOLS_PROVIDER && receipt.errorCode === 'invalid_input';
+}
+
+/** Such a miss from AEEIS's own browser: only it may carry the page it was on. */
 export function isBrowserStepMiss(receipt: { provider?: string | undefined; operation?: string | undefined; errorCode?: string | undefined }): boolean {
   return receipt.provider === LOCAL_TOOLS_PROVIDER && receipt.operation === 'browser' && receipt.errorCode === 'invalid_input';
 }

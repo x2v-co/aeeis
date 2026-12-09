@@ -123,9 +123,16 @@ describe('recoverable tool failures', () => {
     expect((await fixture.repo.get(fixture.id)).steps[0]!.observations[0]!.result).toMatchObject({ error: { recoverable: true } });
   });
 
-  it('hands back browser arguments that did not fit the tool, as the Run that hit it got them', async () => {
+  it('hands back browser arguments that did not fit the tool (the call run_e0576b18 made, in this message format)', async () => {
     const error = 'Invalid tool arguments: Unrecognized key: "input"; url is required unless session names a saved login';
     const fixture = await setup({ output: { error }, errorCode: 'invalid_input', receipt: browserMiss, toolId: 'browser' });
+    expect(await fixture.engine.advance(fixture.id)).toBe('running');
+    expect((await fixture.repo.get(fixture.id)).steps[0]!.observations[0]!.result).toMatchObject({ error: { recoverable: true, message: error } });
+  });
+
+  it('hands back any local tool’s arguments that did not fit, whatever names the Bot used', async () => {
+    const error = 'Invalid tool arguments: Unrecognized key: "budget"';
+    const fixture = await setup({ output: { error }, errorCode: 'invalid_input', receipt: { provider: 'aeeis-local-tools' } });
     expect(await fixture.engine.advance(fixture.id)).toBe('running');
     expect((await fixture.repo.get(fixture.id)).steps[0]!.observations[0]!.result).toMatchObject({ error: { recoverable: true, message: error } });
   });

@@ -26,7 +26,7 @@ import { ModelAccountRefused, ModelOutcomeUnknown, ModelTimeout, ModelResponseIn
 import { BotBackgroundError, composeBotBackground } from '../bot-background.js';
 import { NotFound, type RunRepository } from './repository.js';
 import { receiptSchema } from '../integrations.js';
-import { LOCAL_TOOLS_PROVIDER, isBrowserStepMiss, isRecoverableToolFailure, toolFailureDetails } from '../tool-failures.js';
+import { LOCAL_TOOLS_PROVIDER, isBrowserStepMiss, isLocalToolMiss, isRecoverableToolFailure, toolFailureDetails } from '../tool-failures.js';
 import type { VerifyInput } from '../executor.js';
 import { REPO_PUSH_TOOL, REPO_PUSH_VERSION } from '../repo-connector.js';
 import type { AcceptanceCheck, Publication } from './contracts.js';
@@ -3899,11 +3899,12 @@ export class AgentEngine {
         return;
       }
       const paused = current.status === 'paused';
-      const browserStepMiss = result.status === 'failed' && isBrowserStepMiss(settledReceipt);
+      const localToolMiss = result.status === 'failed' && isLocalToolMiss(settledReceipt);
+      const browserStepMiss = localToolMiss && isBrowserStepMiss(settledReceipt);
       const failure = result.status === 'failed' ? toolFailureDetails(result.output, settledReceipt.errorCode, browserStepMiss) : undefined;
       // Events survive replanning/restarts, so neither can reset these allowances.
       const recoverableFailures = current.events.filter(event => event.type === 'tool.failed_recoverable');
-      const recoverable = failure && authorization?.decision === 'authorized' && !budgetError && (browserStepMiss || isRecoverableToolFailure(failure))
+      const recoverable = failure && authorization?.decision === 'authorized' && !budgetError && (localToolMiss || isRecoverableToolFailure(failure))
         && recoverableFailures.filter(event => event.data.taskId === pending.taskId).length < this.maxRecoverableToolFailures
         && recoverableFailures.length < this.maxRunRecoverableToolFailures;
       const observation = recoverable ? { error: { recoverable: true, ...failure }, receiptId: settledReceipt.receiptId }
