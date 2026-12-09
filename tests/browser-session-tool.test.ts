@@ -90,6 +90,18 @@ describe('browser with a saved login', () => {
     expect(execute).not.toHaveBeenCalled();
   });
 
+  it('hands back arguments that do not fit the tool, since nothing ran; a refused page stays a plain failure', async () => {
+    await load(proxied);
+    const execute = vi.spyOn(DockerSandbox.prototype, 'execute');
+    // What the model sent in the Run that first hit this (run_e0576b18): the browser's input wrapped as web-fetch's.
+    const wrong = await call({ input: '1' });
+    expect(wrong).toMatchObject({ status: 'failed', receipt: { errorCode: 'invalid_input' } });
+    expect((wrong.output as { error: string }).error).toContain('Invalid tool arguments');
+    // A url off the allowlist is the Run's policy, not a wrong argument.
+    expect((await call({ url: 'https://github.com/login' }, 2)).receipt.errorCode).toBe('tool_failed');
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it('marks a step that did not fit the page as the model’s to correct, and nothing else', async () => {
     await load(proxied);
     gateway.issueRunPass = async () => 'aeeis-pass.1.claims.sig';
