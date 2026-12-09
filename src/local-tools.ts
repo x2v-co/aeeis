@@ -497,7 +497,8 @@ export class LocalToolGateway implements ToolGateway {
     if (record.requestHash !== this.requestHash(request)) throw new ToolError('Idempotency key conflicts with an earlier invocation');
     return record;
   }
-  private result(request: ToolInvocation, status: ToolResult['status'], output: unknown, startedAt = new Date().toISOString()): ToolResult {
+  /** errorCode: set by the caller only for arguments that failed validation before anything ran (invalid_input). */
+  private result(request: ToolInvocation, status: ToolResult['status'], output: unknown, startedAt = new Date().toISOString(), errorCode?: 'invalid_input'): ToolResult {
     const receiptId = `receipt_${randomUUID()}`;
     return { status, output, outputRefs: status === 'completed' ? [receiptId] : [], receipt: {
       schemaVersion: 'receipt/1', receiptId, provider: LOCAL_TOOLS_PROVIDER, operation: request.toolId,
@@ -505,7 +506,7 @@ export class LocalToolGateway implements ToolGateway {
       capabilitiesUsed: request.toolId === REPO_PUSH_TOOL ? REPO_PUSH_CAPABILITIES : this.config.tools.includes(request.toolId as typeof names[number]) ? this.capabilities(request.toolId) : [],
       startedAt, completedAt: new Date().toISOString(), status,
       cost: { tokens: 0, money: 0, currency: 'USD' },
-      ...(status === 'completed' ? {} : { errorCode: status === 'unknown' ? 'execution_unknown' : failedCode(request.toolId, output) }),
+      ...(status === 'completed' ? {} : { errorCode: status === 'unknown' ? 'execution_unknown' : errorCode ?? failedCode(request.toolId, output) }),
     } };
   }
   private async execute(request: ToolInvocation, sandbox: DockerSandbox, sharedWorkspace?: string, principal?: string): Promise<ToolResult> {
@@ -539,10 +540,12 @@ export class LocalToolGateway implements ToolGateway {
       await this.saveResult(request, result);
       return result;
     } catch (error) {
+      // Arguments that do not fit the tool's schema: nothing ran, so the model may correct them (engine's recoverable limits apply).
+      const wrongArguments = error instanceof z.ZodError && !journalStarted;
       const result = this.result(request, error instanceof ToolError || error instanceof SandboxError ? error.outcome : journalStarted ? 'unknown' : 'failed', {
-        error: error instanceof z.ZodError ? 'Invalid tool arguments: ' + error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ') : error instanceof Error ? error.message : 'Local tool failed',
+        error: error instanceof z.ZodError ? 'Invalid tool arguments: ' + error.issues.map(issue => issue.path.length ? `${issue.path.join('.')}: ${issue.message}` : issue.message).join('; ') : error instanceof Error ? error.message : 'Local tool failed',
         ...(error instanceof ToolError && error.output ? { details: error.output } : {}),
-      }, startedAt);
+      }, startedAt, wrongArguments ? 'invalid_input' : undefined);
       if (journalStarted) await this.saveResult(request, result);
       return result;
     }

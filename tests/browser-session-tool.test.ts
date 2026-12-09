@@ -90,6 +90,18 @@ describe('browser with a saved login', () => {
     expect(execute).not.toHaveBeenCalled();
   });
 
+  it('hands back arguments that do not fit the tool, since nothing ran; a refused page stays a plain failure', async () => {
+    await load(proxied);
+    const execute = vi.spyOn(DockerSandbox.prototype, 'execute');
+    // What the model sent in the Run that first hit this (run_e0576b18): the browser's input wrapped as web-fetch's.
+    const wrong = await call({ input: '1' });
+    expect(wrong).toMatchObject({ status: 'failed', receipt: { errorCode: 'invalid_input' } });
+    expect((wrong.output as { error: string }).error).toContain('Invalid tool arguments');
+    // A url off the allowlist is the Run's policy, not a wrong argument.
+    expect((await call({ url: 'https://github.com/login' }, 2)).receipt.errorCode).toBe('tool_failed');
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it('marks a step that did not fit the page as the model’s to correct, and nothing else', async () => {
     await load(proxied);
     gateway.issueRunPass = async () => 'aeeis-pass.1.claims.sig';
@@ -101,5 +113,24 @@ describe('browser with a saved login', () => {
     // Only the browser's own code counts, and only this one.
     execute.mockResolvedValueOnce({ status: 'failed', output: { error: 'x', errorCode: 'rate_limited' }, files: null } as any);
     expect((await call({ session, steps: [] }, 3)).receipt.errorCode).toBe('tool_failed');
+  });
+});
+
+describe('arguments that do not fit any local tool', () => {
+  it('come back as the model’s to correct, with a readable message, for every tool and not only the browser', async () => {
+    const filename = join(root, 'tools.json');
+    await writeFile(filename, JSON.stringify({ schemaVersion: 'local-tools/1', workspaceRoot: join(root, 'work'), stateDirectory: join(root, 'state'), tools: ['read', 'shell', 'python', 'browser'], defaultAllowedTools: [], webHosts: [], sandbox: {} }));
+    gateway = await LocalToolGateway.load(filename);
+    const execute = vi.spyOn(DockerSandbox.prototype, 'execute');
+    const invoke = (toolId: string, input: unknown, n: number) => gateway.invoke({ toolId, toolVersion: '3', taskId: 'work', input, purpose: 'Check', capabilityGrant: `run:${runId}:${toolId}`, idempotencyKey: `${runId}:work:${n}`, timeoutMs: 30_000 } as any);
+    for (const [n, [toolId, input]] of ([['shell', { cmd: 'ls' }], ['python', {}], ['read', { path: 1 }]] as const).entries()) {
+      const result = await invoke(toolId, input, n);
+      expect(result, toolId).toMatchObject({ status: 'failed', receipt: { errorCode: 'invalid_input' } });
+      expect((result.output as { error: string }).error).toMatch(/^Invalid tool arguments: [^:]/);
+    }
+    // Errors on the whole input read without an empty path in front of them.
+    const browser = await invoke('browser', { input: '1' }, 9);
+    expect((browser.output as { error: string }).error).toBe('Invalid tool arguments: Unrecognized key: "input"; url is required unless session names a saved login');
+    expect(execute).not.toHaveBeenCalled();
   });
 });
