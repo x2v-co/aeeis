@@ -163,6 +163,9 @@ for line in sys.stdin:
         import time; time.sleep(60)
     elif "garbage" in m["url"]:
         sys.stdout.write("not json\\n"); sys.stdout.flush()
+    elif "noform" in m["url"]:
+        ask({"need": "check"})
+        say({"error": "这个页面上没有登录框", "retry": True, "url": m["url"]})
     else:
         check = ask({"need": "check"})
         if not check.get("ok"):
@@ -288,6 +291,18 @@ describe('host.py (§5.1, §5.3)', () => {
     await post(port, '/browse', { session: credential, url: 'https://github.com/', steps: [] }, { 'x-aeeis-run-pass': pass });
     expect(calls.filter(call => call.path === 'open')).toHaveLength(2);
   });
+
+  it('passes on a step the Bot may correct, but not once the owner revoked the login mid-browse (§5.2, §5.3)', async () => {
+    let allowed = true;
+    const { port, signer } = await harness(() => allowed);
+    const pass = signer.sign(subject());
+    const misfit = await post(port, '/browse', { session: credential, url: 'https://github.com/noform', steps: [{ action: 'sign_in' }] }, { 'x-aeeis-run-pass': pass });
+    expect(misfit).toEqual({ status: 200, body: { error: '这个页面上没有登录框', retry: true, url: 'https://github.com/noform' } });
+    allowed = false;
+    const revoked = await post(port, '/browse', { session: credential, url: 'https://github.com/noform', steps: [{ action: 'sign_in' }] }, { 'x-aeeis-run-pass': pass });
+    expect(revoked.body).toMatchObject({ error: '这个页面上没有登录框', revoked: true });
+    expect(revoked.body).not.toHaveProperty('retry');
+  });
 });
 
 describe('what the login browser sends back (§5.4, §8)', () => {
@@ -337,6 +352,68 @@ login_browser.PROTOCOL_OUT.write(json.dumps({'arrived': arrived['url'], 'reports
     expect(out.failed.viewError).toContain('Execution context was destroyed');
     // A navigation finishing while the page settles: the address names the page the title and text came from.
     expect(out.arrived).toBe('https://site.test/after');
+  });
+});
+
+describe('the login browser says which failed steps the Bot may correct (§5.2)', () => {
+  it('marks a page with no login form, a missing box and a browser error for retry, never a refusal from the vault, nor anything after a password went in', () => {
+    const out = py(`
+import login_browser
+class PlaywrightError(Exception): pass
+checks = []
+def ask(m):
+    if m['need'] == 'check': return checks.pop(0) if checks else {'ok': True}
+    if m['need'] == 'fill': return {'value': 'not-a-real-secret'}
+    return {'ok': True}
+login_browser.ask = ask
+class Box:
+    def evaluate(self, script): return {'tag': 'INPUT', 'type': 'password', 'editable': True}
+    def is_visible(self): return True
+    def fill(self, value): pass
+class Page:
+    url = 'https://site.test/'
+    def query_selector_all(self, s): return []
+    def query_selector(self, s): return Box() if s == '#real-pw' else None
+    def wait_for_load_state(self, *a, **k): pass
+    def wait_for_timeout(self, ms): pass
+    def title(self): return 'Home'
+    def inner_text(self, s): return 'Welcome'
+    def click(self, s): raise PlaywrightError('Timeout 30000ms exceeded waiting for ' + s)
+    @property
+    def main_frame(self): return self
+    @property
+    def frames(self): return [self]
+b = login_browser.LoginBrowser()
+b.page = Page()
+b.credential = {'origins': ['https://site.test'], 'blockedPaths': [], 'hasTotp': False}
+b.restored = False
+class Context:
+    def cookies(self): return []
+b.context = Context()
+def run(steps):
+    b.blocked = {}
+    b.password_typed = False
+    return b._browse({'steps': steps}, steps, None, {}, None, PlaywrightError)
+no_form = run([{'action': 'sign_in'}])
+no_box = run([{'action': 'fill_credential', 'field': 'password', 'selector': '#pw'}])
+error = run([{'action': 'click', 'selector': '#login'}])
+unknown = run([{'action': 'dance'}])
+checks.append({'ok': False, 'reason': 'revoked'})
+revoked = run([{'action': 'sign_in'}])
+after_password = run([{'action': 'fill_credential', 'field': 'password', 'selector': '#real-pw'}, {'action': 'click', 'selector': '#login'}])
+missing_after_password = run([{'action': 'fill_credential', 'field': 'password', 'selector': '#real-pw'}, {'action': 'fill_credential', 'field': 'totp', 'selector': '#code'}])
+login_browser.PROTOCOL_OUT.write(json.dumps({k: {'error': v['error'], 'retry': v.get('retry')} for k, v in
+    {'no_form': no_form, 'no_box': no_box, 'error': error, 'unknown': unknown, 'revoked': revoked,
+     'after_password': after_password, 'missing_after_password': missing_after_password}.items()}))
+`, null);
+    expect(out.no_form).toEqual({ error: expect.stringContaining('先打开网站的登录页'), retry: true });
+    expect(out.no_box).toEqual({ error: '找不到输入框：#pw', retry: true });
+    expect(out.error).toEqual({ error: expect.stringContaining('浏览器这一步没做成：Timeout'), retry: true });
+    expect(out.unknown.retry).toBe(true);
+    expect(out.revoked).toEqual({ error: '不能再用这条凭据了：revoked', retry: null });
+    // Once a password was typed, another try would type it again: those failures end the step for good.
+    expect(out.after_password).toEqual({ error: expect.stringContaining('浏览器这一步没做成：Timeout'), retry: null });
+    expect(out.missing_after_password).toEqual({ error: '找不到输入框：#code', retry: null });
   });
 });
 

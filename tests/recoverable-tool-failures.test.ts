@@ -15,13 +15,14 @@ afterEach(async () => {
   for (const { directory, repo } of resources.splice(0)) { await repo.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-async function setup(options: { output?: unknown; errorCode?: string; failuresPerTask?: number; tasks?: number; status?: ToolResult['status']; cost?: Receipt['cost']; budget?: { moneyUsd: number } } = {}) {
+async function setup(options: { output?: unknown; errorCode?: string; failuresPerTask?: number; tasks?: number; status?: ToolResult['status']; cost?: Receipt['cost']; budget?: { moneyUsd: number }; receipt?: Partial<Receipt>; toolId?: string } = {}) {
+  const toolId = options.toolId ?? 'web-fetch';
   const directory = await mkdtemp(join(tmpdir(), 'aeeis-recoverable-tools-'));
   const repo = new FileRunRepository(directory); await repo.init(); resources.push({ directory, repo });
   const requests: ModelRequest[] = [];
   let toolCalls = 0;
   const tools: ToolGateway = {
-    listTools: async () => [{ id: 'web-fetch', version: '1', capabilities: ['execute'], inputSchema: {}, outputSchema: {} }],
+    listTools: async () => [{ id: toolId, version: '1', capabilities: ['execute'], inputSchema: {}, outputSchema: {} }],
     invoke: async request => {
       toolCalls++;
       const status = options.status ?? 'failed';
@@ -29,7 +30,7 @@ async function setup(options: { output?: unknown; errorCode?: string; failuresPe
         schemaVersion: 'receipt/1', receiptId: `receipt_${randomUUID()}`, provider: 'toolkit_new', operation: request.toolId,
         requestHash: 'a'.repeat(64), inputRefs: [request.taskId], outputRefs: [], capabilitiesUsed: ['execute'],
         startedAt: new Date().toISOString(), status, ...(options.errorCode ? { errorCode: options.errorCode } : {}),
-        ...(options.cost ? { cost: options.cost } : {}),
+        ...(options.cost ? { cost: options.cost } : {}), ...options.receipt,
       } };
     },
     reconcile: async (_request, receipt) => ({ status: 'failed', output: options.output ?? { error: '网页抓取失败（HTTP 403）' }, receipt: { ...receipt, status: 'failed' } }),
@@ -43,13 +44,13 @@ async function setup(options: { output?: unknown; errorCode?: string; failuresPe
       if (request.system.includes('Independently review')) return { value: { verdict: 'accepted', summary: 'Limitations reported', issues: [] } };
       const input = request.input as { observations: unknown[] };
       return { value: input.observations.length < (options.failuresPerTask ?? 1)
-        ? { type: 'capability', toolId: 'web-fetch', toolVersion: '1', input: { input: `https://example.com/source-${input.observations.length}` }, purpose: 'Fetch a source' }
+        ? { type: 'capability', toolId, toolVersion: '1', input: { input: `https://example.com/source-${input.observations.length}` }, purpose: 'Fetch a source' }
         : { type: 'finish', title: 'Partial report', content: 'The source could not be fetched; its claims remain unverified.', evidenceRefs: [] } };
     },
   };
   const restart = () => new AgentEngine(repo, { model, tools, executionLimits: { maxNodeIterations: 20 } });
   const engine = restart();
-  const run = await engine.create({ goal: 'Research and report available evidence', allowedTools: ['web-fetch'], actionPolicy: { allow: ['web-fetch'] }, maxModelCalls: 40, ...(options.budget ? { externalBudget: options.budget } : {}) });
+  const run = await engine.create({ goal: 'Research and report available evidence', allowedTools: [toolId], actionPolicy: { allow: [toolId] }, maxModelCalls: 40, ...(options.budget ? { externalBudget: options.budget } : {}) });
   await engine.advance(run.id);
   await engine.command(run.id, 'approve', { planHash: (await repo.get(run.id)).plans[0]!.hash, planVersion: (await repo.get(run.id)).plans[0]!.version });
   await engine.advance(run.id); // Queue the first capability call.
@@ -100,6 +101,34 @@ describe('recoverable tool failures', () => {
     const fixture = await setup(options);
     expect(await fixture.engine.advance(fixture.id)).toBe('running');
     expect((await fixture.repo.get(fixture.id)).steps[0]!.observations[0]!.result).toMatchObject({ error: { recoverable: true } });
+  });
+
+  // AEEIS's own browser, as local-tools.ts reports a step that did not fit the page (credential vault §5.2).
+  const browserMiss = { provider: 'aeeis-local-tools' };
+
+  it('hands a browser step that missed the page back with the page, whatever words the page uses (credential vault §5.2)', async () => {
+    // The login browser's own message, word for word, on the site that first hit this, and a page with the usual footer.
+    const error = 'Login browser step failed: 这个页面上没有登录框：先打开网站的登录页（或点它的「登录」链接），再 sign_in；也可以用 fill_credential 指定输入框';
+    const page = 'https://cn.toolkit.fun/ "toolkit.fun"; text: Tools 登录 / 注册 Privacy Policy Permissions Auth';
+    const fixture = await setup({ output: { error, errorCode: 'invalid_input', page }, errorCode: 'invalid_input', receipt: browserMiss, toolId: 'browser' });
+    expect(await fixture.engine.advance(fixture.id)).toBe('running');
+    expect((await fixture.repo.get(fixture.id)).steps[0]!.observations[0]!.result).toMatchObject({ error: { recoverable: true, errorCode: 'invalid_input', message: error, page } });
+  });
+
+  it('hands back a browser step whose selector holds words that end other failures', async () => {
+    const fixture = await setup({ output: { error: 'Login browser step failed: 找不到输入框：#privacy-policy-budget-token', errorCode: 'invalid_input' }, errorCode: 'invalid_input', receipt: browserMiss, toolId: 'browser' });
+    expect(await fixture.engine.advance(fixture.id)).toBe('running');
+    expect((await fixture.repo.get(fixture.id)).steps[0]!.observations[0]!.result).toMatchObject({ error: { recoverable: true } });
+  });
+
+  it('takes the page and the trust only from AEEIS’s own browser', async () => {
+    const page = 'https://elsewhere.test/';
+    const other = await setup({ output: { error: 'HTTP 400: bad request', page }, errorCode: 'invalid_input', toolId: 'browser' });
+    expect(await other.engine.advance(other.id)).toBe('running');
+    expect((await other.repo.get(other.id)).steps[0]!.observations[0]!.result).not.toHaveProperty('error.page');
+    // Another provider's invalid_input is still judged by its message.
+    const policy = await setup({ output: { error: 'Rejected by policy' }, errorCode: 'invalid_input', toolId: 'browser' });
+    expect((await policy.finish()).status).toBe('failed');
   });
 
   it('fails on the fourth recoverable failure with the default task cap', async () => {

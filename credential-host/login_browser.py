@@ -38,9 +38,12 @@ sys.stdout = sys.stderr
 
 
 class Refused(Exception):
-    def __init__(self, message, reason=None):
+    """retry: the step itself was wrong for this page (no such box, no login form), so the Bot may try another step.
+    Without it the refusal is the vault's or the owner's (a check failed, a value was not given, a page is blocked)."""
+    def __init__(self, message, reason=None, retry=False):
         super().__init__(message)
         self.reason = reason or message
+        self.retry = retry
 
 
 def send(message):
@@ -121,6 +124,7 @@ class LoginBrowser:
         self.filled = []  # element handles typed into, painted over in screenshots
         self.restored = False
         self.before_login = None  # the cookies as they were when a password was first typed
+        self.password_typed = False  # a password went into the page during this browse
         self.blocked = {}  # rule -> refusals this browse; the first is reported at once, the rest in one line at the end
         self.leaks_reported = set()  # (address, action, labels) already recorded, so an unchanged page is not counted twice
 
@@ -203,7 +207,7 @@ class LoginBrowser:
         """Checks 3 and 4, then the value from the API, typed straight into the input."""
         handle, frame = self._find(selector)
         if handle is None:
-            raise Refused(f'找不到输入框：{selector[:200]}')
+            raise Refused(f'找不到输入框：{selector[:200]}', retry=True)
         attrs = handle.evaluate(ATTRS_SCRIPT)
         attrs['visible'] = handle.is_visible()
         reason = vault_checks.check_origins(self.page.url, frame.url, self.credential['origins']) or vault_checks.check_field(field, attrs)
@@ -212,6 +216,9 @@ class LoginBrowser:
             raise Refused('没填：' + reason, reason)
         if field == 'password' and self.before_login is None:
             self.before_login = self.context.cookies()
+        if field == 'password':
+            # From here on a retry would type the password again: that spends the hourly fills and can lock the account.
+            self.password_typed = True
         answer = ask({'need': 'fill', 'field': field, 'origin': self.page.url})
         if 'value' not in answer:
             raise Refused('没填：' + answer.get('reason', '密码库拒绝了'), answer.get('reason'))
@@ -232,7 +239,7 @@ class LoginBrowser:
         password = self.password_box()
         user = next((s for s in user_selectors if (h := self.page.query_selector(s)) and h.is_visible()), None)
         if not password and not user:
-            raise Refused('找不到登录框；改用 fill_credential 指定输入框')
+            raise Refused('这个页面上没有登录框：先打开网站的登录页（或点它的「登录」链接），再 sign_in；也可以用 fill_credential 指定输入框', retry=True)
         if user:
             self.fill('username', user)
             if not password:
@@ -258,6 +265,7 @@ class LoginBrowser:
         result = {'restoredSession': False}
         password_from = None
         self.blocked = {}
+        self.password_typed = False
         try:
             return self._browse(message, steps, url, result, password_from, PlaywrightError)
         finally:
@@ -303,7 +311,7 @@ class LoginBrowser:
                     password_from = password_from or self.page.url
                     self.sign_in()
                 else:
-                    raise Refused(f'登录浏览器不认识这一步：{str(action)[:40]}')
+                    raise Refused(f'登录浏览器不认识这一步：{str(action)[:40]}', retry=True)
             try:
                 self.page.wait_for_load_state('load', timeout=10000)
             except PlaywrightError:
@@ -311,9 +319,11 @@ class LoginBrowser:
             if password_from:
                 result['loggedIn'] = self.save_if_logged_in(password_from)
         except Refused as refused:
-            return {'error': str(refused)[:500], 'reason': refused.reason[:300], **self.view(False)}
+            retry = refused.retry and not self.password_typed
+            return {'error': str(refused)[:500], 'reason': refused.reason[:300], **({'retry': True} if retry else {}), **self.view(False)}
         except PlaywrightError as error:
-            return {'error': '浏览器这一步没做成：' + self.table.redact(str(error).split('\n')[0][:300])[0], **self.view(False)}
+            retry = not self.password_typed
+            return {'error': '浏览器这一步没做成：' + self.table.redact(str(error).split('\n')[0][:300])[0], **({'retry': True} if retry else {}), **self.view(False)}
         result.update(self.view(message.get('screenshot', True)))
         return {'result': result}
 

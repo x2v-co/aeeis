@@ -89,4 +89,17 @@ describe('browser with a saved login', () => {
     expect(finished).toMatchObject({ status: 'failed', output: { error: 'This Run has finished' } });
     expect(execute).not.toHaveBeenCalled();
   });
+
+  it('marks a step that did not fit the page as the model’s to correct, and nothing else', async () => {
+    await load(proxied);
+    gateway.issueRunPass = async () => 'aeeis-pass.1.claims.sig';
+    const execute = vi.spyOn(DockerSandbox.prototype, 'execute');
+    execute.mockResolvedValueOnce({ status: 'failed', output: { error: 'Login browser step failed: 这个页面上没有登录框', errorCode: 'invalid_input' }, files: null } as any);
+    expect((await call({ session, url: 'https://github.com/', steps: [{ action: 'sign_in' }] })).receipt.errorCode).toBe('invalid_input');
+    execute.mockResolvedValueOnce({ status: 'failed', output: { error: 'Login browser step failed: 不能再用这条凭据了' }, files: null } as any);
+    expect((await call({ session, steps: [{ action: 'sign_in' }] }, 2)).receipt.errorCode).toBe('tool_failed');
+    // Only the browser's own code counts, and only this one.
+    execute.mockResolvedValueOnce({ status: 'failed', output: { error: 'x', errorCode: 'rate_limited' }, files: null } as any);
+    expect((await call({ session, steps: [] }, 3)).receipt.errorCode).toBe('tool_failed');
+  });
 });

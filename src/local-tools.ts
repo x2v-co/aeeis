@@ -10,6 +10,7 @@ import { z } from 'zod';
 import { CREDENTIAL_ID } from './runtime/run-credentials.js';
 import { digestProtocol } from './protocol.js';
 import { PreviewProxy } from './preview-proxy.js';
+import { LOCAL_TOOLS_PROVIDER } from './tool-failures.js';
 import type { MachineInterrupt, MachineInterruptResult, Receipt, ToolCallContext, ToolDescriptor, ToolGateway, ToolInvocation, ToolResult } from './integrations.js';
 
 const hostId = z.string().regex(/^[a-z][a-z0-9-]{0,30}$/, 'Use a short lowercase host name such as instabox or vps-sg');
@@ -35,6 +36,11 @@ const assignSchema = z.object({
 const names = ['read', 'write', 'diff', 'glob', 'grep', 'python', 'shell', 'process', 'browser', 'web-fetch'] as const;
 /** Tools that run code in the Run container: what they can reach is whatever the container's network allows. */
 const runsCode = (id: string) => ['python', 'shell', 'process', 'browser'].includes(id);
+/** A browser step that did not fit the page (no such element, no login form) is the model's to fix, so the engine hands it
+ * back as a recoverable failure (its own per-task and per-Run limits apply). Nothing else the container says changes the code. */
+function failedCode(toolId: string, output: unknown): string {
+  return toolId === 'browser' && (output as { errorCode?: unknown } | null)?.errorCode === 'invalid_input' ? 'invalid_input' : 'tool_failed';
+}
 export const localToolsConfigSchema = z.object({
   schemaVersion: z.literal('local-tools/1'),
   workspaceRoot: z.string().min(1),
@@ -105,7 +111,7 @@ const descriptions: Record<typeof names[number], string> = {
   python: 'Run Python 3.12 in this Run persistent Linux container. Installed packages and files persist between calls and AEEIS restarts. Network follows sandbox policy. Put final deliverable files under artifacts/ to export them to the host. No host files or credentials are mounted.',
   shell: 'Execute Bash in /workspace inside this Run persistent Linux container. Can use git, apt, pip, install dependencies and run system commands. Container root is available; no host mounts or Docker socket. Put deliverables in artifacts/. Use process start for persistent services. Foreground timeout stops ALL processes in this Run but preserves its files.',
   process: 'Manage background commands in this Run container: start, list, logs (last 24 KB per stream), stop, ports (host loopback mappings). Use returned processId. Services persist between tool calls and AEEIS restarts, until Run completion, idle expiry, timeout or explicit stop. Listen on 0.0.0.0 inside the container to use configured published ports. preview returns a private link to a running dev server, for the configured preview ports; share it with the people reviewing the work.',
-  browser: 'Open a page in headless Chromium inside this Run container, optionally click, type, press keys or wait, then return the title, HTTP status, visible text, console errors and failed requests. A screenshot is saved under artifacts/screenshots/ and its path and SHA-256 are returned. Use http://127.0.0.1:<port> for a dev server started with process start. Each call opens a fresh page. With "session": "<id from credentials.list>", the steps run instead in that saved login\'s own browser, which stays open for this Run between calls (url optional), restores a saved login, and accepts {"action":"sign_in"} or {"action":"fill_credential","field":"username|password|totp","selector":"..."}: the values are typed for you and hidden in what comes back.',
+  browser: 'Open a page in headless Chromium inside this Run container, optionally click, type, press keys or wait, then return the title, HTTP status, visible text, console errors and failed requests. A screenshot is saved under artifacts/screenshots/ and its path and SHA-256 are returned. Use http://127.0.0.1:<port> for a dev server started with process start. Each call opens a fresh page. With "session": "<id from credentials.list>", the steps run instead in that saved login\'s own browser, which stays open for this Run between calls (url optional), restores a saved login, and accepts {"action":"sign_in"} or {"action":"fill_credential","field":"username|password|totp","selector":"..."}: the values are typed for you and hidden in what comes back. sign_in needs a page that shows the login form: open the site\'s login page as "url" (or click its login link first). A step that does not fit the page comes back as an error, with the page it was on, that you can correct with another call.',
   'web-fetch': 'Fetch an allowlisted HTTPS URL and return bounded text evidence with source URL, fetch time and content hash. Redirects are rejected.',
 };
 const screenshotName = /^\d{8}T\d{6}-[a-f0-9]{6}\.png$/;
@@ -494,12 +500,12 @@ export class LocalToolGateway implements ToolGateway {
   private result(request: ToolInvocation, status: ToolResult['status'], output: unknown, startedAt = new Date().toISOString()): ToolResult {
     const receiptId = `receipt_${randomUUID()}`;
     return { status, output, outputRefs: status === 'completed' ? [receiptId] : [], receipt: {
-      schemaVersion: 'receipt/1', receiptId, provider: 'aeeis-local-tools', operation: request.toolId,
+      schemaVersion: 'receipt/1', receiptId, provider: LOCAL_TOOLS_PROVIDER, operation: request.toolId,
       requestHash: this.requestHash(request), responseHash: fingerprint(output), inputRefs: [request.taskId], outputRefs: status === 'completed' ? [receiptId] : [],
       capabilitiesUsed: request.toolId === REPO_PUSH_TOOL ? REPO_PUSH_CAPABILITIES : this.config.tools.includes(request.toolId as typeof names[number]) ? this.capabilities(request.toolId) : [],
       startedAt, completedAt: new Date().toISOString(), status,
       cost: { tokens: 0, money: 0, currency: 'USD' },
-      ...(status === 'completed' ? {} : { errorCode: status === 'unknown' ? 'execution_unknown' : 'tool_failed' }),
+      ...(status === 'completed' ? {} : { errorCode: status === 'unknown' ? 'execution_unknown' : failedCode(request.toolId, output) }),
     } };
   }
   private async execute(request: ToolInvocation, sandbox: DockerSandbox, sharedWorkspace?: string, principal?: string): Promise<ToolResult> {

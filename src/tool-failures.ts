@@ -1,5 +1,15 @@
+/** The provider name on receipts of this host's own sandbox tools. Remote gateways refuse receipts that claim it
+ * (integrations.ts remoteReceiptSchema), so the engine may trust it. */
+export const LOCAL_TOOLS_PROVIDER = 'aeeis-local-tools';
+
+/** A step of AEEIS's own browser that did not fit the page (local-tools.ts sets invalid_input only for those). It is the
+ * model's to correct whatever words the message holds: the Bot's selector or the page may say "policy" or "token". */
+export function isBrowserStepMiss(receipt: { provider?: string | undefined; operation?: string | undefined; errorCode?: string | undefined }): boolean {
+  return receipt.provider === LOCAL_TOOLS_PROVIDER && receipt.operation === 'browser' && receipt.errorCode === 'invalid_input';
+}
+
 /** Normalize the error payloads used by REST, MCP and custom tool gateways. */
-export function toolFailureDetails(output: unknown, receiptErrorCode?: string): { message: string; errorCode: string; httpStatus?: number } {
+export function toolFailureDetails(output: unknown, receiptErrorCode?: string, browserStepMiss = false): { message: string; errorCode: string; httpStatus?: number; page?: string } {
   const record = output && typeof output === 'object' ? output as Record<string, unknown> : {};
   const error = record.error && typeof record.error === 'object' ? record.error as Record<string, unknown> : {};
   const message = [error.message, record.error, record.message, output].find(value => typeof value === 'string' && value.trim()) as string | undefined;
@@ -10,7 +20,9 @@ export function toolFailureDetails(output: unknown, receiptErrorCode?: string): 
   const matched = /(?:^|[_-])http[\s_:-]*([45]\d{2})\b/i.exec(errorCode ?? '')
     ?? /\b(?:HTTP(?:\s+(?:status(?:\s+code)?|error))?|status\s+code)[\s_:：=-]*([45]\d{2})\b/i.exec(message ?? '');
   const httpStatus = status ?? (matched ? Number(matched[1]) : undefined);
-  return { message: (message ?? 'External tool execution failed').slice(0, 2000),
+  // The page a browser step missed, for the model to choose its next step; no other tool's output is taken as one.
+  const page = browserStepMiss && typeof record.page === 'string' && record.page ? record.page.slice(0, 1600) : undefined;
+  return { ...(page === undefined ? {} : { page }), message: (message ?? 'External tool execution failed').slice(0, 2000),
     errorCode: (errorCode ?? (httpStatus ? `http_${httpStatus}` : /timeout|timed[ _-]?out|超时/i.test(message ?? '') ? 'timeout' : 'tool_failed')).slice(0, 100),
     ...(httpStatus === undefined ? {} : { httpStatus }) };
 }
