@@ -10,6 +10,7 @@ import { z } from 'zod';
 import { CREDENTIAL_ID } from './runtime/run-credentials.js';
 import { digestProtocol } from './protocol.js';
 import { PreviewProxy } from './preview-proxy.js';
+import { LOCAL_TOOLS_PROVIDER } from './tool-failures.js';
 import type { MachineInterrupt, MachineInterruptResult, Receipt, ToolCallContext, ToolDescriptor, ToolGateway, ToolInvocation, ToolResult } from './integrations.js';
 
 const hostId = z.string().regex(/^[a-z][a-z0-9-]{0,30}$/, 'Use a short lowercase host name such as instabox or vps-sg');
@@ -499,7 +500,7 @@ export class LocalToolGateway implements ToolGateway {
   private result(request: ToolInvocation, status: ToolResult['status'], output: unknown, startedAt = new Date().toISOString()): ToolResult {
     const receiptId = `receipt_${randomUUID()}`;
     return { status, output, outputRefs: status === 'completed' ? [receiptId] : [], receipt: {
-      schemaVersion: 'receipt/1', receiptId, provider: 'aeeis-local-tools', operation: request.toolId,
+      schemaVersion: 'receipt/1', receiptId, provider: LOCAL_TOOLS_PROVIDER, operation: request.toolId,
       requestHash: this.requestHash(request), responseHash: fingerprint(output), inputRefs: [request.taskId], outputRefs: status === 'completed' ? [receiptId] : [],
       capabilitiesUsed: request.toolId === REPO_PUSH_TOOL ? REPO_PUSH_CAPABILITIES : this.config.tools.includes(request.toolId as typeof names[number]) ? this.capabilities(request.toolId) : [],
       startedAt, completedAt: new Date().toISOString(), status,

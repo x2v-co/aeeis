@@ -5,7 +5,7 @@ import { execFile as execFileCallback } from 'node:child_process';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { validateHealthEndpoint, type DependencyHealth } from './dependency-health.js';
-import { toolFailureDetails } from './tool-failures.js';
+import { LOCAL_TOOLS_PROVIDER, toolFailureDetails } from './tool-failures.js';
 const execFile = promisify(execFileCallback);
 
 export const receiptSchema = z.object({
@@ -27,6 +27,10 @@ export const receiptSchema = z.object({
     settledAt: z.string().datetime({ offset: true }), manifestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   }).strict().optional(),
 }).strict();
+/** A receipt as a remote gateway sends it. Only this host's own tools may name themselves the local provider: the engine
+ * trusts that name (a browser step that missed the page is handed back to the model without judging its message). */
+export const remoteReceiptSchema = receiptSchema.refine(receipt => receipt.provider !== LOCAL_TOOLS_PROVIDER, { message: `A remote receipt cannot claim provider ${LOCAL_TOOLS_PROVIDER}`, path: ['provider'] });
+
 export type Receipt = z.infer<typeof receiptSchema>;
 
 export type MachineInterrupt = 'freeze' | 'thaw' | 'halt';
@@ -114,7 +118,7 @@ export class ToolkitMcpGateway implements ToolGateway {
       const args = typeof request.input === 'object' && request.input && !Array.isArray(request.input) ? request.input as Record<string, unknown> : { input: typeof request.input === 'string' ? request.input : JSON.stringify(request.input) };
       const result = await this.rpc('tools/call', { name: request.toolId, arguments: args }, request.timeoutMs, { 'idempotency-key': request.idempotencyKey });
       const parsed = z.object({ content: z.array(z.unknown()).optional(), structuredContent: z.unknown().optional(), isError: z.boolean().optional(), receipt: z.unknown().optional() }).passthrough().parse(result);
-      const receipt = receiptSchema.safeParse(parsed.receipt).success ? parsed.receipt as Receipt : receiptSchema.parse({ schemaVersion: 'receipt/1', receiptId: 'receipt_' + randomUUID(), provider: 'toolkit_mcp', operation: request.toolId, requestHash, responseHash: digest(result), inputRefs: [request.taskId], outputRefs: [], capabilitiesUsed: ['execute'], startedAt: started.toISOString(), completedAt: new Date().toISOString(), status: parsed.isError ? 'failed' : 'completed' });
+      const receipt = remoteReceiptSchema.safeParse(parsed.receipt).success ? parsed.receipt as Receipt : receiptSchema.parse({ schemaVersion: 'receipt/1', receiptId: 'receipt_' + randomUUID(), provider: 'toolkit_mcp', operation: request.toolId, requestHash, responseHash: digest(result), inputRefs: [request.taskId], outputRefs: [], capabilitiesUsed: ['execute'], startedAt: started.toISOString(), completedAt: new Date().toISOString(), status: parsed.isError ? 'failed' : 'completed' });
       const textOutput = parsed.content?.filter((item): item is { type: 'text'; text: string } => Boolean(item && typeof item === 'object' && (item as any).type === 'text' && typeof (item as any).text === 'string')).map(item => item.text).join('\n');
       return { status: parsed.isError ? 'failed' : 'completed', ...(parsed.structuredContent !== undefined ? { output: parsed.structuredContent } : { output: textOutput ?? null }), receipt };
     } catch (error) {
@@ -278,7 +282,7 @@ export class ConfiguredHttpToolGateway implements ToolGateway {
     try {
       const response = await fetch(this.invokeUrl, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(request.timeoutMs), headers: { 'content-type': 'application/json', ...(this.token ? { authorization: 'Bearer ' + this.token } : {}) }, body: JSON.stringify({ schemaVersion: 'tool-invocation/1', ...request }) });
       if (!response.ok) throw new Error('Tool gateway returned HTTP ' + response.status);
-      const parsed = z.object({ schemaVersion: z.literal('tool-result/1'), status: z.enum(['completed', 'failed', 'unknown']), output: z.unknown().optional(), outputRefs: z.array(z.string()).optional(), receipt: receiptSchema }).strict().parse(await response.json());
+      const parsed = z.object({ schemaVersion: z.literal('tool-result/1'), status: z.enum(['completed', 'failed', 'unknown']), output: z.unknown().optional(), outputRefs: z.array(z.string()).optional(), receipt: remoteReceiptSchema }).strict().parse(await response.json());
       return { status: parsed.status, receipt: parsed.receipt, ...(parsed.output === undefined ? {} : { output: parsed.output }), ...(parsed.outputRefs === undefined ? {} : { outputRefs: parsed.outputRefs }) };
     } catch (error) {
       const receipt = receiptSchema.parse({ schemaVersion: 'receipt/1', receiptId: 'receipt_' + randomUUID(), provider: 'tool-gateway', operation: request.toolId, requestHash, inputRefs: [request.taskId], outputRefs: [], capabilitiesUsed: [], startedAt: started.toISOString(), completedAt: new Date().toISOString(), status: 'unknown', errorCode: error instanceof Error ? 'transport_or_protocol' : 'unknown' });
@@ -289,7 +293,7 @@ export class ConfiguredHttpToolGateway implements ToolGateway {
     if (!this.reconcileUrl) throw new Error('Toolkit reconciliation endpoint is not configured');
     const response = await fetch(this.reconcileUrl, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(request.timeoutMs), headers: { 'content-type': 'application/json', ...(this.token ? { authorization: 'Bearer ' + this.token } : {}) }, body: JSON.stringify({ schemaVersion: 'tool-reconcile/1', request, receipt }) });
     if (!response.ok) throw new Error('Tool reconciliation returned HTTP ' + response.status);
-    const parsed = z.object({ schemaVersion: z.literal('tool-result/1'), status: z.enum(['completed', 'failed', 'unknown']), output: z.unknown().optional(), outputRefs: z.array(z.string()).optional(), receipt: receiptSchema }).strict().parse(await response.json());
+    const parsed = z.object({ schemaVersion: z.literal('tool-result/1'), status: z.enum(['completed', 'failed', 'unknown']), output: z.unknown().optional(), outputRefs: z.array(z.string()).optional(), receipt: remoteReceiptSchema }).strict().parse(await response.json());
     return { status: parsed.status, receipt: parsed.receipt, ...(parsed.output === undefined ? {} : { output: parsed.output }), ...(parsed.outputRefs === undefined ? {} : { outputRefs: parsed.outputRefs }) };
   }
 }
@@ -545,7 +549,7 @@ export class ToolkitRegistryGateway implements ToolGateway {
       body: JSON.stringify({ schemaVersion: 'tool-reconcile/1', request, receipt }),
     });
     if (!response.ok) throw new Error('Toolkit reconciliation returned HTTP ' + response.status);
-    const parsed = z.object({ schemaVersion: z.literal('tool-result/1'), status: z.enum(['completed', 'failed', 'unknown']), output: z.unknown().optional(), outputRefs: z.array(z.string()).optional(), receipt: receiptSchema }).strict().parse(await response.json());
+    const parsed = z.object({ schemaVersion: z.literal('tool-result/1'), status: z.enum(['completed', 'failed', 'unknown']), output: z.unknown().optional(), outputRefs: z.array(z.string()).optional(), receipt: remoteReceiptSchema }).strict().parse(await response.json());
     return { status: parsed.status, receipt: parsed.receipt, ...(parsed.output === undefined ? {} : { output: parsed.output }), ...(parsed.outputRefs === undefined ? {} : { outputRefs: parsed.outputRefs }) };
   }
 }

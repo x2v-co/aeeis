@@ -1,10 +1,14 @@
-/** Normalize the error payloads used by REST, MCP and custom tool gateways. */
+/** The provider name on receipts of this host's own sandbox tools. Remote gateways refuse receipts that claim it
+ * (integrations.ts remoteReceiptSchema), so the engine may trust it. */
+export const LOCAL_TOOLS_PROVIDER = 'aeeis-local-tools';
+
 /** A step of AEEIS's own browser that did not fit the page (local-tools.ts sets invalid_input only for those). It is the
  * model's to correct whatever words the message holds: the Bot's selector or the page may say "policy" or "token". */
 export function isBrowserStepMiss(receipt: { provider?: string | undefined; operation?: string | undefined; errorCode?: string | undefined }): boolean {
-  return receipt.provider === 'aeeis-local-tools' && receipt.operation === 'browser' && receipt.errorCode === 'invalid_input';
+  return receipt.provider === LOCAL_TOOLS_PROVIDER && receipt.operation === 'browser' && receipt.errorCode === 'invalid_input';
 }
 
+/** Normalize the error payloads used by REST, MCP and custom tool gateways. */
 export function toolFailureDetails(output: unknown, receiptErrorCode?: string, browserStepMiss = false): { message: string; errorCode: string; httpStatus?: number; page?: string } {
   const record = output && typeof output === 'object' ? output as Record<string, unknown> : {};
   const error = record.error && typeof record.error === 'object' ? record.error as Record<string, unknown> : {};

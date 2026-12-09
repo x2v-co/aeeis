@@ -26,7 +26,7 @@ import { ModelAccountRefused, ModelOutcomeUnknown, ModelTimeout, ModelResponseIn
 import { BotBackgroundError, composeBotBackground } from '../bot-background.js';
 import { NotFound, type RunRepository } from './repository.js';
 import { receiptSchema } from '../integrations.js';
-import { isBrowserStepMiss, isRecoverableToolFailure, toolFailureDetails } from '../tool-failures.js';
+import { LOCAL_TOOLS_PROVIDER, isBrowserStepMiss, isRecoverableToolFailure, toolFailureDetails } from '../tool-failures.js';
 import type { VerifyInput } from '../executor.js';
 import { REPO_PUSH_TOOL, REPO_PUSH_VERSION } from '../repo-connector.js';
 import type { AcceptanceCheck, Publication } from './contracts.js';
@@ -235,7 +235,7 @@ function workGrantSettleable(run: AgentRun): boolean {
 function workGrantSpend(run: AgentRun): { tokens?: number; moneyUsd?: number } {
   const model = deriveModelUsage(run), external = deriveExternalUsage(run);
   // This host's own sandbox tools spend no tokens or money, so their receipts carry no cost; that is not missing usage.
-  const local = (run.toolReceipts ?? []).filter(receipt => receipt.provider === 'aeeis-local-tools');
+  const local = (run.toolReceipts ?? []).filter(receipt => receipt.provider === LOCAL_TOOLS_PROVIDER);
   const cost = (receipt: (typeof local)[number]) => (receipt.cost && typeof receipt.cost === 'object' ? receipt.cost as Record<string, unknown> : {});
   const unknownTokens = external.unreportedTokenCalls - local.filter(receipt => !validExternalTokens(cost(receipt).tokens)).length;
   const unknownMoney = external.unreportedMoneyCalls - local.filter(receipt => !validExternalMoneyUsd(receipt.cost)).length;
