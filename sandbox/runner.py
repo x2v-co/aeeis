@@ -5,6 +5,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import selectors
 import signal
@@ -103,6 +104,19 @@ def command_env():
 CREDENTIAL_FORWARDER = os.environ.get('AEEIS_CREDENTIAL_FORWARDER', 'http://aeeis-proxy:3130')
 
 
+def page_note(url, title, text):
+    """The page a failed step was on, inside the error message: a recoverable failure hands the Bot only the message.
+    The address loses its query and fragment (they can hold sign-in codes); the text is a short excerpt."""
+    if not url:
+        return ''
+    address = str(url).split('#', 1)[0].split('?', 1)[0][:200]
+    excerpt = ' '.join(str(text or '').split())[:PAGE_NOTE_TEXT]
+    return f" (page: {address} \"{str(title or '')[:100]}\"" + (f"; text: {excerpt}" if excerpt else '') + ')'
+
+
+PAGE_NOTE_TEXT = 1200
+
+
 def browse_session(args, timeout):
     import urllib.error
     import urllib.request
@@ -125,7 +139,7 @@ def browse_session(args, timeout):
         raise ToolError(f'The credential forwarder is unreachable: {str(error)[:200]}')
     if 'result' not in answer:
         details = {k: answer[k] for k in ('url', 'title', 'text', 'hidden') if k in answer}
-        where = f" (page: {str(answer.get('url', ''))[:200]} \"{str(answer.get('title', ''))[:100]}\")" if answer.get('url') else ''
+        where = page_note(answer.get('url'), answer.get('title'), answer.get('text'))
         raise ToolError('Login browser step failed: ' + str(answer.get('error', 'no result'))[:300] + where, 'failed', details or None,
             'invalid_input' if answer.get('retry') is True else None)
     result = dict(answer['result'])
@@ -162,6 +176,10 @@ def browse(args, timeout):
             page.on('response', lambda response: failures.append({'url': response.url[:300], 'status': response.status}) if response.status >= 400 and len(failures) < 50 else None)
             try:
                 response = page.goto(args['url'], wait_until='load', timeout=deadline_ms)
+            except PlaywrightError as error:
+                # Opening the page is not the Bot's to fix by another step: a refused host or a crashed browser stays fatal.
+                raise ToolError('Browser step failed: ' + str(error).split('\n')[0][:300], 'failed', {'console': console, 'networkErrors': failures})
+            try:
                 for step in args.get('steps', []):
                     if step['action'] == 'click':
                         page.click(step['selector'])
@@ -172,7 +190,14 @@ def browse(args, timeout):
                     elif step['action'] == 'wait':
                         page.wait_for_selector(step['selector']) if step.get('selector') else page.wait_for_timeout(min(step.get('ms', 500), 10000))
             except PlaywrightError as error:
-                raise ToolError('Browser step failed: ' + str(error).split('\n')[0][:300], 'failed', {'console': console, 'networkErrors': failures}, 'invalid_input')
+                try:
+                    where = page_note(page.url, page.title(), page.inner_text('body')[:PAGE_NOTE_TEXT * 2] if page.query_selector('body') else '')
+                except PlaywrightError:
+                    where = ''
+                first = str(error).split('\n')[0]
+                # A closed browser or a refused connection is not a wrong step: those stay fatal.
+                wrong_step = not re.search(r'has been closed|Target closed|net::ERR_', first)
+                raise ToolError('Browser step failed: ' + first[:300] + where, 'failed', {'console': console, 'networkErrors': failures}, 'invalid_input' if wrong_step else None)
             result = {'url': page.url, 'title': page.title()[:300], 'status': response.status if response else None,
                 'text': page.inner_text('body')[:4000] if page.query_selector('body') else '', 'console': console, 'networkErrors': failures}
             result['layout'] = page.evaluate('({ viewportWidth: window.innerWidth, pageWidth: document.documentElement.scrollWidth })')

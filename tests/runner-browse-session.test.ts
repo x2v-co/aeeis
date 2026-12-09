@@ -78,10 +78,10 @@ describe('runner.py browse with a saved login', () => {
   });
 
   it('hands back a step that did not fit the page as the model’s to correct, naming the page; a refusal stays plain', async () => {
-    const f = await forwarder(body => ({ status: 200, body: body.url ? { error: '这个页面上没有登录框', retry: true, url: 'https://cn.toolkit.fun/', title: 'toolkit.fun' } : { error: '不能再用这条凭据了：revoked', reason: 'revoked' } }));
+    const f = await forwarder(body => ({ status: 200, body: body.url ? { error: '这个页面上没有登录框', retry: true, url: 'https://cn.toolkit.fun/?code=abc#top', title: 'toolkit.fun', text: 'Tools\n\n  登录 / 注册   More' } : { error: '不能再用这条凭据了：revoked', reason: 'revoked' } }));
     const misfit = await browse(f.url, { session: SESSION, url: 'https://cn.toolkit.fun/', steps: [{ action: 'sign_in' }] });
     expect(misfit).toMatchObject({ ok: false, status: 'failed', code: 'invalid_input' });
-    expect((misfit as { error: string }).error).toBe('Login browser step failed: 这个页面上没有登录框 (page: https://cn.toolkit.fun/ "toolkit.fun")');
+    expect((misfit as { error: string }).error).toBe('Login browser step failed: 这个页面上没有登录框 (page: https://cn.toolkit.fun/ "toolkit.fun"; text: Tools 登录 / 注册 More)');
     const refused = await browse(f.url, { session: SESSION, steps: [{ action: 'sign_in' }] });
     expect(refused).toMatchObject({ ok: false, status: 'failed', code: null });
   });
@@ -90,5 +90,67 @@ describe('runner.py browse with a saved login', () => {
     const answer = await browse('http://127.0.0.1:9', { session: SESSION });
     expect(answer).toMatchObject({ ok: false, status: 'failed' });
     expect((answer as { error: string }).error).toContain('credential forwarder is unreachable');
+  });
+});
+
+/** The plain browser hands back only a step that did not fit the page; opening the page, a crash or a refused connection stays fatal. */
+function plainBrowse(failOn: 'goto' | 'click', message: string) {
+  const root = mkdtempSync(join(tmpdir(), 'aeeis-runner-'));
+  const fake = mkdtempSync(join(tmpdir(), 'aeeis-playwright-'));
+  cleanup.push(() => { rmSync(root, { recursive: true, force: true }); rmSync(fake, { recursive: true, force: true }); });
+  const code = `import json, sys, types
+from pathlib import Path
+sys.path.insert(0, ${JSON.stringify(RUNNER_DIR)})
+class PlaywrightError(Exception): pass
+FAIL_ON, MESSAGE = ${JSON.stringify(failOn)}, ${JSON.stringify(message)}
+class Page:
+    url = 'https://site.test/account?token=secret#x'
+    def set_default_timeout(self, ms): pass
+    def on(self, *a): pass
+    def goto(self, *a, **k):
+        if FAIL_ON == 'goto': raise PlaywrightError(MESSAGE)
+    def click(self, s):
+        if FAIL_ON == 'click': raise PlaywrightError(MESSAGE)
+    def title(self): return 'Account'
+    def query_selector(self, s): return object()
+    def inner_text(self, s): return 'Hello\\n  Sign in'
+class Browser:
+    def new_page(self, **k): return Page()
+    def close(self): pass
+class PW:
+    chromium = types.SimpleNamespace(launch=lambda **k: Browser())
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+api = types.ModuleType('playwright.sync_api')
+api.sync_playwright, api.Error = PW, PlaywrightError
+sys.modules['playwright'] = types.ModuleType('playwright')
+sys.modules['playwright.sync_api'] = api
+import runner
+runner.ROOT = Path(${JSON.stringify(root)})
+try:
+    runner.browse({'url': 'https://site.test/', 'steps': [{'action': 'click', 'selector': '#go'}]}, 30)
+    print(json.dumps({'ok': True}))
+except runner.ToolError as error:
+    print(json.dumps({'ok': False, 'error': str(error), 'code': error.code}))`;
+  return new Promise<{ ok: boolean; error?: string; code?: string | null }>((resolve, reject) => {
+    const child = spawn('python3', ['-I', '-c', code], { env: { ...process.env, HTTPS_PROXY: '' } });
+    let out = '', err = '';
+    child.stdout.on('data', chunk => { out += chunk; });
+    child.stderr.on('data', chunk => { err += chunk; });
+    child.on('close', status => status === 0 ? resolve(JSON.parse(out)) : reject(new Error(err)));
+  });
+}
+
+describe('runner.py plain browse failures', () => {
+  it('hands back a step that missed, with the page text and without the query', async () => {
+    const answer = await plainBrowse('click', 'Timeout 30000ms exceeded waiting for #go');
+    expect(answer).toEqual({ ok: false, code: 'invalid_input',
+      error: 'Browser step failed: Timeout 30000ms exceeded waiting for #go (page: https://site.test/account "Account"; text: Hello Sign in)' });
+  });
+
+  it('keeps a page that would not open, a refused connection or a closed browser fatal', async () => {
+    expect(await plainBrowse('goto', 'net::ERR_TUNNEL_CONNECTION_FAILED at https://site.test/')).toMatchObject({ ok: false, code: null });
+    expect(await plainBrowse('click', 'net::ERR_TUNNEL_CONNECTION_FAILED at https://other.test/')).toMatchObject({ ok: false, code: null });
+    expect(await plainBrowse('click', 'Target page, context or browser has been closed')).toMatchObject({ ok: false, code: null });
   });
 });

@@ -124,6 +124,7 @@ class LoginBrowser:
         self.filled = []  # element handles typed into, painted over in screenshots
         self.restored = False
         self.before_login = None  # the cookies as they were when a password was first typed
+        self.password_typed = False  # a password went into the page during this browse
         self.blocked = {}  # rule -> refusals this browse; the first is reported at once, the rest in one line at the end
         self.leaks_reported = set()  # (address, action, labels) already recorded, so an unchanged page is not counted twice
 
@@ -215,6 +216,9 @@ class LoginBrowser:
             raise Refused('没填：' + reason, reason)
         if field == 'password' and self.before_login is None:
             self.before_login = self.context.cookies()
+        if field == 'password':
+            # From here on a retry would type the password again: that spends the hourly fills and can lock the account.
+            self.password_typed = True
         answer = ask({'need': 'fill', 'field': field, 'origin': self.page.url})
         if 'value' not in answer:
             raise Refused('没填：' + answer.get('reason', '密码库拒绝了'), answer.get('reason'))
@@ -261,6 +265,7 @@ class LoginBrowser:
         result = {'restoredSession': False}
         password_from = None
         self.blocked = {}
+        self.password_typed = False
         try:
             return self._browse(message, steps, url, result, password_from, PlaywrightError)
         finally:
@@ -314,9 +319,11 @@ class LoginBrowser:
             if password_from:
                 result['loggedIn'] = self.save_if_logged_in(password_from)
         except Refused as refused:
-            return {'error': str(refused)[:500], 'reason': refused.reason[:300], **({'retry': True} if refused.retry else {}), **self.view(False)}
+            retry = refused.retry and not self.password_typed
+            return {'error': str(refused)[:500], 'reason': refused.reason[:300], **({'retry': True} if retry else {}), **self.view(False)}
         except PlaywrightError as error:
-            return {'error': '浏览器这一步没做成：' + self.table.redact(str(error).split('\n')[0][:300])[0], 'retry': True, **self.view(False)}
+            retry = not self.password_typed
+            return {'error': '浏览器这一步没做成：' + self.table.redact(str(error).split('\n')[0][:300])[0], **({'retry': True} if retry else {}), **self.view(False)}
         result.update(self.view(message.get('screenshot', True)))
         return {'result': result}
 

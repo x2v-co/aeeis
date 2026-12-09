@@ -34,12 +34,12 @@ const assignSchema = z.object({
 }).strict();
 const names = ['read', 'write', 'diff', 'glob', 'grep', 'python', 'shell', 'process', 'browser', 'web-fetch'] as const;
 /** Tools that run code in the Run container: what they can reach is whatever the container's network allows. */
+const runsCode = (id: string) => ['python', 'shell', 'process', 'browser'].includes(id);
 /** A browser step that did not fit the page (no such element, no login form) is the model's to fix, so the engine hands it
  * back as a recoverable failure (its own per-task and per-Run limits apply). Nothing else the container says changes the code. */
 function failedCode(toolId: string, output: unknown): string {
   return toolId === 'browser' && (output as { errorCode?: unknown } | null)?.errorCode === 'invalid_input' ? 'invalid_input' : 'tool_failed';
 }
-const runsCode = (id: string) => ['python', 'shell', 'process', 'browser'].includes(id);
 export const localToolsConfigSchema = z.object({
   schemaVersion: z.literal('local-tools/1'),
   workspaceRoot: z.string().min(1),
