@@ -96,6 +96,8 @@ describe('recoverable tool failures', () => {
     { output: { error: 'Request timed out' } },
     { output: { error: '读取超时' } },
     { output: { error: 'Deadline exceeded' }, errorCode: 'deadline_exceeded' },
+    // A browser step that did not fit the page (credential vault §5.2): the model opens the login page and tries again.
+    { output: { error: 'Login browser step failed: 这个页面上没有登录框 (page: https://cn.toolkit.fun/ "toolkit.fun")', errorCode: 'invalid_input' }, errorCode: 'invalid_input' },
   ])('recovers from a recognized target/client failure: $output', async options => {
     const fixture = await setup(options);
     expect(await fixture.engine.advance(fixture.id)).toBe('running');

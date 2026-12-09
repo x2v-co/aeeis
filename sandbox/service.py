@@ -143,7 +143,7 @@ class Handler(socketserver.StreamRequestHandler):
                         response['output'] = runner.perform(message['tool'], message['input'], min(message['timeoutMs'] / 1000, 600))
                     response['status'] = 'completed'
                 except runner.ToolError as error:
-                    response.update(status=error.status, output={'error': str(error), **({'details': error.details} if error.details else {})})
+                    response.update(status=error.status, output={'error': str(error), **({'errorCode': error.code} if error.code else {}), **({'details': error.details} if error.details else {})})
                 except Exception as error:
                     response.update(status='failed', output={'error': str(error)[:1000]})
                 # A failed export does not pretend the command itself never executed. Starting a session changes

@@ -20,9 +20,11 @@ MAX_OUTPUT = 48000
 
 
 class ToolError(Exception):
-    def __init__(self, message, status='failed', details=None):
+    """code: 'invalid_input' when the call itself was wrong for the page (a step that did not fit), which AEEIS hands
+    back to the model to try again; anything else fails the step."""
+    def __init__(self, message, status='failed', details=None, code=None):
         super().__init__(message)
-        self.status, self.details = status, details
+        self.status, self.details, self.code = status, details, code
 
 
 def sha(data):
@@ -123,7 +125,9 @@ def browse_session(args, timeout):
         raise ToolError(f'The credential forwarder is unreachable: {str(error)[:200]}')
     if 'result' not in answer:
         details = {k: answer[k] for k in ('url', 'title', 'text', 'hidden') if k in answer}
-        raise ToolError('Login browser step failed: ' + str(answer.get('error', 'no result'))[:300], 'failed', details or None)
+        where = f" (page: {str(answer.get('url', ''))[:200]} \"{str(answer.get('title', ''))[:100]}\")" if answer.get('url') else ''
+        raise ToolError('Login browser step failed: ' + str(answer.get('error', 'no result'))[:300] + where, 'failed', details or None,
+            'invalid_input' if answer.get('retry') is True else None)
     result = dict(answer['result'])
     shot = result.pop('screenshot', None)
     if shot and args.get('screenshot', True):
@@ -168,7 +172,7 @@ def browse(args, timeout):
                     elif step['action'] == 'wait':
                         page.wait_for_selector(step['selector']) if step.get('selector') else page.wait_for_timeout(min(step.get('ms', 500), 10000))
             except PlaywrightError as error:
-                raise ToolError('Browser step failed: ' + str(error).split('\n')[0][:300], 'failed', {'console': console, 'networkErrors': failures})
+                raise ToolError('Browser step failed: ' + str(error).split('\n')[0][:300], 'failed', {'console': console, 'networkErrors': failures}, 'invalid_input')
             result = {'url': page.url, 'title': page.title()[:300], 'status': response.status if response else None,
                 'text': page.inner_text('body')[:4000] if page.query_selector('body') else '', 'console': console, 'networkErrors': failures}
             result['layout'] = page.evaluate('({ viewportWidth: window.innerWidth, pageWidth: document.documentElement.scrollWidth })')

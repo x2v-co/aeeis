@@ -29,7 +29,7 @@ async function forwarder(answer: (body: any) => { status: number; body: unknown 
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, seen };
 }
 
-function browse(forwarderUrl: string, args: unknown): Promise<{ ok: true; result: any } | { ok: false; error: string; status: string; details: unknown }> {
+function browse(forwarderUrl: string, args: unknown): Promise<{ ok: true; result: any } | { ok: false; error: string; status: string; details: unknown; code: string | null }> {
   const root = mkdtempSync(join(tmpdir(), 'aeeis-runner-'));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const code = `import json, sys
@@ -43,7 +43,7 @@ try:
     if shot: shot['content'] = (runner.ROOT / shot['path']).read_bytes().decode()
     print(json.dumps({'ok': True, 'result': result}))
 except runner.ToolError as error:
-    print(json.dumps({'ok': False, 'error': str(error), 'status': error.status, 'details': error.details}))`;
+    print(json.dumps({'ok': False, 'error': str(error), 'status': error.status, 'details': error.details, 'code': error.code}))`;
   return new Promise((resolve, reject) => {
     // The forwarder must be reached directly, even with a proxy set for everything else.
     const child = spawn('python3', ['-I', '-c', code], { env: { ...process.env, AEEIS_CREDENTIAL_FORWARDER: forwarderUrl, HTTP_PROXY: 'http://127.0.0.1:9', http_proxy: 'http://127.0.0.1:9' } });
@@ -75,6 +75,15 @@ describe('runner.py browse with a saved login', () => {
     const f = await forwarder(() => ({ status: 200, body: { error: 'No element matches #password', url: 'https://github.com/login', title: 'Sign in', hidden: 1 } }));
     const answer = await browse(f.url, { session: SESSION, steps: [{ action: 'fill_credential', field: 'password', selector: '#password' }] });
     expect(answer).toMatchObject({ ok: false, status: 'failed', details: { url: 'https://github.com/login', title: 'Sign in', hidden: 1 } });
+  });
+
+  it('hands back a step that did not fit the page as the model’s to correct, naming the page; a refusal stays plain', async () => {
+    const f = await forwarder(body => ({ status: 200, body: body.url ? { error: '这个页面上没有登录框', retry: true, url: 'https://cn.toolkit.fun/', title: 'toolkit.fun' } : { error: '不能再用这条凭据了：revoked', reason: 'revoked' } }));
+    const misfit = await browse(f.url, { session: SESSION, url: 'https://cn.toolkit.fun/', steps: [{ action: 'sign_in' }] });
+    expect(misfit).toMatchObject({ ok: false, status: 'failed', code: 'invalid_input' });
+    expect((misfit as { error: string }).error).toBe('Login browser step failed: 这个页面上没有登录框 (page: https://cn.toolkit.fun/ "toolkit.fun")');
+    const refused = await browse(f.url, { session: SESSION, steps: [{ action: 'sign_in' }] });
+    expect(refused).toMatchObject({ ok: false, status: 'failed', code: null });
   });
 
   it('fails plainly when the forwarder is not there', async () => {

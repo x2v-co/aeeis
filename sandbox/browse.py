@@ -10,5 +10,5 @@ spec.loader.exec_module(runner)
 try:
     print(json.dumps(runner.browse(json.loads(sys.argv[1]), 60), ensure_ascii=False))
 except runner.ToolError as error:
-    print(json.dumps({'error': str(error), 'details': error.details}, ensure_ascii=False))
+    print(json.dumps({'error': str(error), **({'errorCode': error.code} if error.code else {}), 'details': error.details}, ensure_ascii=False))
     sys.exit(1)

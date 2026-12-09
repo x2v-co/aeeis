@@ -38,9 +38,12 @@ sys.stdout = sys.stderr
 
 
 class Refused(Exception):
-    def __init__(self, message, reason=None):
+    """retry: the step itself was wrong for this page (no such box, no login form), so the Bot may try another step.
+    Without it the refusal is the vault's or the owner's (a check failed, a value was not given, a page is blocked)."""
+    def __init__(self, message, reason=None, retry=False):
         super().__init__(message)
         self.reason = reason or message
+        self.retry = retry
 
 
 def send(message):
@@ -203,7 +206,7 @@ class LoginBrowser:
         """Checks 3 and 4, then the value from the API, typed straight into the input."""
         handle, frame = self._find(selector)
         if handle is None:
-            raise Refused(f'找不到输入框：{selector[:200]}')
+            raise Refused(f'找不到输入框：{selector[:200]}', retry=True)
         attrs = handle.evaluate(ATTRS_SCRIPT)
         attrs['visible'] = handle.is_visible()
         reason = vault_checks.check_origins(self.page.url, frame.url, self.credential['origins']) or vault_checks.check_field(field, attrs)
@@ -232,7 +235,7 @@ class LoginBrowser:
         password = self.password_box()
         user = next((s for s in user_selectors if (h := self.page.query_selector(s)) and h.is_visible()), None)
         if not password and not user:
-            raise Refused('找不到登录框；改用 fill_credential 指定输入框')
+            raise Refused('这个页面上没有登录框：先打开网站的登录页（或点它的「登录」链接），再 sign_in；也可以用 fill_credential 指定输入框', retry=True)
         if user:
             self.fill('username', user)
             if not password:
@@ -303,7 +306,7 @@ class LoginBrowser:
                     password_from = password_from or self.page.url
                     self.sign_in()
                 else:
-                    raise Refused(f'登录浏览器不认识这一步：{str(action)[:40]}')
+                    raise Refused(f'登录浏览器不认识这一步：{str(action)[:40]}', retry=True)
             try:
                 self.page.wait_for_load_state('load', timeout=10000)
             except PlaywrightError:
@@ -311,9 +314,9 @@ class LoginBrowser:
             if password_from:
                 result['loggedIn'] = self.save_if_logged_in(password_from)
         except Refused as refused:
-            return {'error': str(refused)[:500], 'reason': refused.reason[:300], **self.view(False)}
+            return {'error': str(refused)[:500], 'reason': refused.reason[:300], **({'retry': True} if refused.retry else {}), **self.view(False)}
         except PlaywrightError as error:
-            return {'error': '浏览器这一步没做成：' + self.table.redact(str(error).split('\n')[0][:300])[0], **self.view(False)}
+            return {'error': '浏览器这一步没做成：' + self.table.redact(str(error).split('\n')[0][:300])[0], 'retry': True, **self.view(False)}
         result.update(self.view(message.get('screenshot', True)))
         return {'result': result}
 
