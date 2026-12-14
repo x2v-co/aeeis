@@ -411,9 +411,22 @@ class LoginBrowser:
         return {'result': result}
 
     def check_still_signed_in(self):
-        """A login box on the credential's own site means the site ended the login (or never kept it)."""
-        if self.signed_in and vault_checks.origin_of(self.page.url) in self.credential['origins'] and self.password_box():
+        """The credential's own site showing a login form (a username box with the password box) or a plain 登录 link
+        means it ended the login. A password box alone does not: signed-in pages have them too (修改密码, confirm to delete)."""
+        if not self.signed_in or vault_checks.origin_of(self.page.url) not in self.credential['origins']:
+            return
+        password, user = self.login_boxes()
+        if (password and user) or self.plain_login_link():
             self.signed_in = False
+
+    def plain_login_link(self):
+        for handle in self.page.query_selector_all('a, button, [role=button]'):
+            try:
+                if handle.is_visible() and PLAIN_LOGIN_LINK.match(' '.join((handle.inner_text() or '').split())):
+                    return True
+            except Exception:
+                continue
+        return False
 
     def save_if_logged_in(self, start_url):
         cookies = self.context.cookies()

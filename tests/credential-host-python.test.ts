@@ -449,11 +449,11 @@ class Page:
         self.links, self.slow_password = [Link(self, *link) for link in links], slow_password
     def query_selector(self, s):
         if s == 'body': return object()
-        if self.state == 'form' and 'password' in s: return Box('password')
+        if self.state in ('form', 'change-password') and 'password' in s: return Box('password')
         if self.state in ('form', 'user-first') and s.startswith('input[type=email]'): return Box('email')
         return None
     def query_selector_all(self, s):
-        if s == 'input[type=password]': return [Box('password')] if self.state == 'form' else []
+        if s == 'input[type=password]': return [Box('password')] if self.state in ('form', 'change-password') else []
         if s == 'a, button, [role=button]' and self.state == 'home': return self.links
         return []
     def press(self, s, key):
@@ -493,7 +493,10 @@ site = browser([('退出登录', None, 'out'), ('Sign in with Google', None, 'el
 out['first'] = browse(site)
 out['again'] = browse(site)
 out['clicked'], out['fills'] = site.page.clicked, list(fills)
-# The site ends the login: a login box on its own page again.
+# A signed-in page with a password box of its own is still signed in.
+site.page.state, site.page.url = 'change-password', 'https://site.test/settings/password'
+out['changePassword'] = browse(site)['result']['signedIn']
+# The site ends the login: a login form on its own page again.
 site.page.state, site.page.url = 'form', 'https://site.test/login'
 out['ended'] = browse(site)['result']['signedIn']
 fills.clear()
@@ -519,6 +522,7 @@ login_browser.PROTOCOL_OUT.write(json.dumps(out))
     expect(out.first.result).toMatchObject({ signedIn: true, loggedIn: true, url: 'https://site.test/dashboard' });
     // Signed in once is enough: the next call neither types again nor says otherwise, until the site ends the login.
     expect(out.again.result).toMatchObject({ signedIn: true });
+    expect(out.changePassword).toBe(true);
     expect(out.ended).toBe(false);
     // No login form to be found: the page comes back with why, and it is tried once, not on every call.
     expect(out.bareClicked).toEqual([]);
