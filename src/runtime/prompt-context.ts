@@ -82,7 +82,7 @@ function observationMetadata(observation: Step['observations'][number]) {
 
 export const EARLIER_RESULT_EXCERPT_CHARS = 1500;
 // What identifies a result goes before its long fields, or a long page text would cut off its url and title.
-const EXCERPT_HEAD_KEYS = ['url', 'finalUrl', 'title', 'status', 'httpStatus', 'errorCode', 'message', 'page', 'loggedIn', 'restoredSession'];
+const EXCERPT_HEAD_KEYS = ['url', 'finalUrl', 'title', 'status', 'httpStatus', 'errorCode', 'message', 'page', 'signedIn', 'signInError', 'loggedIn', 'restoredSession'];
 function excerptText(body: unknown): string {
   if (typeof body === 'string') return body;
   const object = record(body);
