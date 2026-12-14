@@ -80,6 +80,37 @@ function observationMetadata(observation: Step['observations'][number]) {
     ? { page: result.page, ...(typeof result.sourceContentHash === 'string' ? { sourceContentHash: result.sourceContentHash } : {}) } : {};
 }
 
+export const EARLIER_RESULT_EXCERPT_CHARS = 1500;
+export const EARLIER_RESULTS_PROMPT_CHARS = 8000;
+
+/**
+ * A receipt alone is an ID, timing and hashes. A later task that sees only that reads it as "the tool returned
+ * nothing" and reports the evidence missing. Attach a bounded excerpt of what another task's call returned
+ * (only calls that were authorized and recorded as that task's observation), newest first within a budget.
+ */
+export function receiptsWithEarlierResults<T extends { receiptId: string }>(receipts: T[], steps: Pick<Step, 'taskId' | 'observations'>[], taskId: string): Array<T & { fromTask?: string; resultExcerpt?: string; resultExcerptTruncated?: boolean }> {
+  const results = new Map<string, { fromTask: string; text: string }>();
+  for (const step of steps) {
+    if (step.taskId === taskId) continue; // This task's own results are already in its observations.
+    for (const observation of step.observations) {
+      const result = record(observation.result);
+      if (typeof result?.receiptId !== 'string') continue;
+      const body = 'output' in result ? result.output : result.error;
+      if (body !== undefined) results.set(result.receiptId, { fromTask: step.taskId, text: typeof body === 'string' ? body : serialized(body) });
+    }
+  }
+  let remaining = EARLIER_RESULTS_PROMPT_CHARS;
+  const output: Array<T & { fromTask?: string; resultExcerpt?: string; resultExcerptTruncated?: boolean }> = [...receipts];
+  for (let index = receipts.length - 1; index >= 0 && remaining > 0; index--) {
+    const found = results.get(receipts[index]!.receiptId);
+    if (!found) continue;
+    const excerpt = found.text.slice(0, Math.min(EARLIER_RESULT_EXCERPT_CHARS, remaining));
+    remaining -= excerpt.length;
+    output[index] = { ...receipts[index]!, fromTask: found.fromTask, resultExcerpt: excerpt, ...(excerpt.length < found.text.length ? { resultExcerptTruncated: true } : {}) };
+  }
+  return output;
+}
+
 /** Keep the newest bounded result and compact older large results without changing durable observations. */
 export function boundedObservations(observations: Step['observations'], refs: (value: unknown) => string[], budget = OBSERVATION_PROMPT_CHARS): Step['observations'] {
   const omittedReference = (omitted: Step['observations']) => ({ tool: 'context.compacted', argument: 'observations',

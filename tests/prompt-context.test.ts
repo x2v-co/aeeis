@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { boundedExecutorInput, boundedObservations, EXECUTOR_PROMPT_CHARS, OBSERVATION_PROMPT_CHARS, webEvidenceDigest } from '../src/runtime/prompt-context.js';
+import { boundedExecutorInput, boundedObservations, EARLIER_RESULT_EXCERPT_CHARS, EARLIER_RESULTS_PROMPT_CHARS, EXECUTOR_PROMPT_CHARS, OBSERVATION_PROMPT_CHARS, receiptsWithEarlierResults, webEvidenceDigest } from '../src/runtime/prompt-context.js';
 import { digest } from '../src/runtime/engine.js';
 import { decisionSchema } from '../src/runtime/contracts.js';
 import { queryCsvSource } from '../src/runtime/csv-query.js';
@@ -200,5 +200,30 @@ describe('executor context budget', () => {
 
   it.each([{ offset: -1 }, { offset: 0.5 }, { limit: 0 }, { limit: 101 }, { characterOffset: -1 }])('rejects invalid source pagination %j', page => {
     expect(() => decisionSchema.parse({ type: 'tool', tool: 'sources.read', argument: 'source.csv', ...page })).toThrow();
+  });
+});
+
+describe('results of other tasks beside their receipts', () => {
+  const page = { status: 200, url: 'https://cn.toolkit.fun/', title: 'toolkit.fun', text: '登录 / 注册\n把 PDF、Word 一键转为 Markdown' };
+  const steps = [
+    { taskId: 'open_page', observations: [{ tool: 'browser', argument: '{}', result: { output: page, outputRefs: ['r1'], receiptId: 'r1' } }] },
+    { taskId: 'sign_in', observations: [{ tool: 'browser', argument: '{}', result: { error: { recoverable: true, message: 'no login form', page: 'https://cn.toolkit.fun/login' }, receiptId: 'r2' } }] },
+    { taskId: 'report', observations: [{ tool: 'browser', argument: '{}', result: { output: 'own', receiptId: 'r3' } }] },
+  ];
+  it('shows what another task’s call returned, its error too, and leaves this task’s own and unrecorded receipts bare', () => {
+    const receipts = receiptsWithEarlierResults([{ receiptId: 'r1' }, { receiptId: 'r2' }, { receiptId: 'r3' }, { receiptId: 'isolated_or_unrecorded' }], steps, 'report');
+    expect(receipts[0]).toMatchObject({ receiptId: 'r1', fromTask: 'open_page' });
+    expect(JSON.parse(receipts[0]!.resultExcerpt!)).toEqual(page);
+    expect(receipts[1]).toMatchObject({ fromTask: 'sign_in', resultExcerpt: expect.stringContaining('no login form') });
+    expect(receipts[2]).toEqual({ receiptId: 'r3' });
+    expect(receipts[3]).toEqual({ receiptId: 'isolated_or_unrecorded' });
+  });
+  it('caps each excerpt and the total, keeping the newest calls', () => {
+    const many = Array.from({ length: 10 }, (_, i) => ({ taskId: `t${i}`, observations: [{ tool: 'browser', argument: '{}', result: { output: 'x'.repeat(5000), receiptId: `r${i}` } }] }));
+    const receipts = receiptsWithEarlierResults(many.map((_, i) => ({ receiptId: `r${i}` })), many, 'report');
+    expect(receipts.every(receipt => (receipt.resultExcerpt?.length ?? 0) <= EARLIER_RESULT_EXCERPT_CHARS)).toBe(true);
+    expect(receipts.reduce((sum, receipt) => sum + (receipt.resultExcerpt?.length ?? 0), 0)).toBeLessThanOrEqual(EARLIER_RESULTS_PROMPT_CHARS);
+    expect(receipts.at(-1)).toMatchObject({ resultExcerptTruncated: true });
+    expect(receipts[0]!.resultExcerpt).toBeUndefined();
   });
 });
