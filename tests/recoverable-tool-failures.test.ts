@@ -150,6 +150,13 @@ describe('recoverable tool failures', () => {
     expect(second.system).toContain('the result of this task\'s own call is in observations');
   });
 
+  it('hands back a page the sandbox’s network rules refuse, so the model can use a saved login instead', async () => {
+    const error = "cn.toolkit.fun is not in the sandbox's allowed hosts; open it with a saved login (session) if one is set up for it";
+    const fixture = await setup({ output: { error }, errorCode: 'invalid_input', receipt: browserMiss, toolId: 'browser' });
+    expect(await fixture.engine.advance(fixture.id)).toBe('running');
+    expect((await fixture.repo.get(fixture.id)).steps[0]!.observations[0]!.result).toMatchObject({ error: { recoverable: true, message: error } });
+  });
+
   it('takes the page and the trust only from AEEIS’s own browser', async () => {
     const page = 'https://elsewhere.test/';
     const other = await setup({ output: { error: 'HTTP 400: bad request', page }, errorCode: 'invalid_input', toolId: 'browser' });
