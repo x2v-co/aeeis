@@ -438,7 +438,8 @@ class Box:
     def is_visible(self): return True
     def fill(self, value): pass
 class Link:
-    def __init__(self, page, text, href, to): self.page, self.text, self.href, self.to = page, text, href, to
+    def __init__(self, page, text, href, to, at=None): self.page, self.text, self.href, self.to, self.at = page, text, href, to, at
+    def bounding_box(self): return {'x': self.at[0], 'y': self.at[1], 'width': 60, 'height': 20} if self.at else None
     def is_visible(self): return True
     def inner_text(self): return self.text
     def evaluate(self, script): return self.href
@@ -492,17 +493,21 @@ class NoticePage(Page):
     # cn.toolkit.fun: an announcement shows up after load and covers the header's 登录 / 注册; its own 登录查看权益 opens
     # the form, and Enter in the password box does not send it (its 继续 → button does).
     dialog = True
-    def __init__(self):
+    def __init__(self, dialog_button='登录查看权益', slow_site=False):
         super().__init__([])
-        self.looks, self.sent = 0, 0
+        self.looks, self.sent, self.dialog_button, self.slow_site, self.entered = 0, 0, dialog_button, slow_site, False
     def query_selector_all(self, s):
         if s == 'a, button, [role=button]' and self.state == 'home':
             self.looks += 1
-            return [Covered(self, '登录 / 注册', 'https://site.test/#', 'home')] + ([Link(self, '登录查看权益', None, 'form')] if self.looks > 1 else [])
+            return [Covered(self, '登录 / 注册', 'https://site.test/#', 'home', (900, 20))] + ([Link(self, self.dialog_button, None, 'form', (500, 400))] if self.looks > 1 else [])
         if s == 'button, input[type=submit], [role=button]': return [SendButton(self)]
         return super().query_selector_all(s)
     def press(self, s, key, really=False):
+        # A slow site: Enter did send the form, the answer comes while the network settles.
         if really: super().press(s, key)
+        elif self.slow_site and 'password' in s: self.entered = True
+    def wait_for_load_state(self, state=None, **k):
+        if state == 'networkidle' and self.entered: super().press('input[type=password]', 'Enter')
 def browser(links, page=None, **k):
     b = login_browser.LoginBrowser()
     b.page = page or Page(links, **k)
@@ -547,6 +552,19 @@ fills.clear()
 notice = browser([], page=NoticePage())
 out['notice'] = browse(notice)['result']
 out['noticeClicked'], out['noticeFills'], out['noticeSent'] = notice.page.clicked, list(fills), notice.page.sent
+# The dialog's own button reads just like the covered header link: it is somewhere else, so it is tried.
+same = browser([], page=NoticePage(dialog_button='登录 / 注册'))
+out['same'] = browse(same)['result']['signedIn']
+out['sameClicked'] = same.page.clicked
+# A slow site: the box is still up right after Enter, but the login was on its way; no second send.
+slow_site = browser([], page=NoticePage(slow_site=True))
+out['slowSite'] = browse(slow_site)['result']['signedIn']
+out['slowSiteSent'] = slow_site.page.sent
+# Looking for the form keeps to its share of the call's time, however many links there are.
+login_browser.LOGIN_LINK_BUDGET_MS = 0
+late = browser([('登录', None, 'home'), ('Log in', None, 'home')])
+out['late'] = browse(late)['result']
+out['lateClicked'] = late.page.clicked
 login_browser.PROTOCOL_OUT.write(json.dumps(out))
 `, null);
     expect(out.clicked).toEqual(['登录 / 注册']);
@@ -570,6 +588,12 @@ login_browser.PROTOCOL_OUT.write(json.dumps(out))
     expect(out.noticeFills).toEqual(['username', 'password']);
     expect(out.noticeSent).toBe(1);
     expect(out.notice).toMatchObject({ signedIn: true, loggedIn: true, url: 'https://site.test/dashboard' });
+    expect(out.sameClicked).toEqual(['登录 / 注册', '登录 / 注册']);
+    expect(out.same).toBe(true);
+    expect(out.slowSiteSent).toBe(0);
+    expect(out.slowSite).toBe(true);
+    expect(out.lateClicked).toEqual([]);
+    expect(out.late).toMatchObject({ signedIn: false, signInError: expect.stringContaining('没有登录框') });
     expect(out.dead).toMatchObject({ signedIn: false, signInError: expect.stringContaining('没有登录框') });
     expect(out.slow.result).toMatchObject({ signedIn: false, url: 'https://site.test/', signInError: expect.stringContaining('自动登录没做成：Timeout') });
     expect(out.slowWent).toEqual(['https://site.test/']);
