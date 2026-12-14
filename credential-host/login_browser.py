@@ -45,7 +45,14 @@ LOGIN_FORM_WAIT_MS = 5000
 # gets this much of it, whatever the number of links, so the sign-in itself and the page still fit.
 LOGIN_LINK_BUDGET_MS = 20000
 SETTLE_MS = 1500  # announcements and cookie banners that cover the page usually show up within this
-SEND_WAIT_MS = 5000  # how long a login request may still be on its way before the form's own button is clicked
+# How long a sent login form may take to go away (cn.toolkit.fun runs a bot check before it answers) before it is
+# judged, and again after its own button was clicked. Both fit in a browser call's 60 s with the form search.
+SEND_WAIT_MS = 8000
+# The whole sign-in (finding the form, a username-first page, the site's answer, its own button) keeps to this, so a
+# browser call (60 s, less the sandbox's margin) still has room to open the page and send it back.
+SIGN_IN_BUDGET_MS = 40000
+# Cookies every visit changes (analytics, bot checks): they say nothing about a login.
+NOT_LOGIN_COOKIE = re.compile(r'^(_ga|_gid|_gat|_gcl|_fbp|_fbc|__cf|cf_|_cfuvid|hm_|_clck|_clsk|_hj|__utm|_uet|_tt_|ttwid|_ym)', re.I)
 # The button that sends a login form, for forms that Enter does not send ("继续 →", "登录", "Sign in").
 SUBMIT_BUTTON = re.compile(r'^(继续|登录|登入|下一步|确定|log\s*-?\s*in|sign\s*-?\s*in|continue|next|submit)\b', re.I)
 TEXT_LIMIT = 4000
@@ -143,6 +150,8 @@ class LoginBrowser:
         self.restored = False
         self.signed_in = False  # this browser is signed in: a saved login restored, or a sign-in that worked
         self.auto_sign_in_tried = False  # signed in by itself once; again only when the model asks (fills are counted)
+        self.pending_login = None  # where a password went in when the login did not look done yet: looked at again next call
+        self.sign_in_deadline = None  # time.monotonic() by which the current sign-in must be done
         self.before_login = None  # the cookies as they were when a password was first typed
         self.password_typed = False  # a password went into the page during this browse
         self.blocked = {}  # rule -> refusals this browse; the first is reported at once, the rest in one line at the end
@@ -175,6 +184,7 @@ class LoginBrowser:
         self.restored = bool(session)
         self.signed_in = False
         self.auto_sign_in_tried = False
+        self.pending_login = None
         self.context.route('**/*', self._route)
         self.page = self.context.new_page()
         self.page.set_default_timeout(STEP_TIMEOUT_MS)
@@ -298,7 +308,7 @@ class LoginBrowser:
         The links are looked for again after every try: a dialog that showed up late (cn.toolkit.fun's announcement)
         covers the header's 登录 link, so that click is refused, and the dialog often has a login button of its own.
         All of it within LOGIN_LINK_BUDGET_MS."""
-        deadline = time.monotonic() + LOGIN_LINK_BUDGET_MS / 1000
+        deadline = min(time.monotonic() + LOGIN_LINK_BUDGET_MS / 1000, self.sign_in_deadline or float('inf'))
 
         def left(most):
             return int(max(0, min(most, (deadline - time.monotonic()) * 1000)))
@@ -330,15 +340,36 @@ class LoginBrowser:
                 return False
         return False
 
-    def send_form(self):
-        """Enter did not send the form: click its own button, once. Not while the login request may still be on its
-        way (the box stays up while a slow site answers), and not when the site already cleared the password."""
-        if not self.password_box():
-            return
+    def left(self, most):
+        """Milliseconds a sign-in wait may take: at most `most`, and no more than the sign-in has left (at least 1)."""
+        if self.sign_in_deadline is None:
+            return most
+        return int(max(1, min(most, (self.sign_in_deadline - time.monotonic()) * 1000)))
+
+    def login_cookies_on_site(self):
+        """Cookies on the credential's own hosts that changed since the password went in, leaving out the ones every
+        visit changes. Evidence of a login when judging one long after it was sent."""
+        hosts = {vault_checks.urlsplit(origin).hostname for origin in self.credential['origins']}
+        changed = vault_checks.login_cookies(self.before_login or [], self.context.cookies())
+        def on_site(domain):
+            domain = str(domain or '').lstrip('.').lower()
+            return any(host == domain or host.endswith('.' + domain) for host in hosts)
+        return [c for c in changed if on_site(c.get('domain')) and not NOT_LOGIN_COOKIE.match(str(c.get('name', '')))]
+
+    def form_gone(self, timeout_ms):
+        """Wait until no password box shows: the site took the login (or moved on). False if it is still there."""
         try:
-            self.page.wait_for_load_state('networkidle', timeout=SEND_WAIT_MS)
+            self.page.wait_for_selector('input[type=password]:visible', state='hidden', timeout=timeout_ms)
         except Exception:
             pass
+        return self.password_box() is None
+
+    def send_form(self):
+        """After Enter: wait for the site's answer, and only if the form is still there with the password in it (Enter
+        did not send it) click its own button, once, and wait again. A slow site keeps the box up while it answers, so
+        judging at once would send the password twice or call a working login a failure."""
+        if self.form_gone(self.left(SEND_WAIT_MS)):
+            return
         password = self.password_box()
         if not password:
             return
@@ -359,14 +390,22 @@ class LoginBrowser:
             try:
                 text = ' '.join((handle.inner_text() or handle.get_attribute('value') or '').split())
                 if handle.is_visible() and SUBMIT_BUTTON.match(text) and not NOT_LOGIN_LINK.search(text):
-                    handle.click(timeout=LOGIN_FORM_WAIT_MS)
-                    self.page.wait_for_load_state('load')
+                    handle.click(timeout=self.left(LOGIN_FORM_WAIT_MS))
+                    self.form_gone(self.left(SEND_WAIT_MS))
                     return
             except Exception:
                 continue
 
     def sign_in(self):
-        """Finds the boxes by autocomplete and type (section 5.2). Two-page logins: username, Enter, then password."""
+        """Finds the boxes by autocomplete and type (section 5.2). Two-page logins: username, Enter, then password.
+        All of it within SIGN_IN_BUDGET_MS."""
+        self.sign_in_deadline = time.monotonic() + SIGN_IN_BUDGET_MS / 1000
+        try:
+            self._sign_in()
+        finally:
+            self.sign_in_deadline = None
+
+    def _sign_in(self):
         password, user = self.login_boxes()
         if not password and not user and self.open_login_form():
             password, user = self.login_boxes()
@@ -376,7 +415,7 @@ class LoginBrowser:
             self.fill('username', user)
             if not password:
                 self.page.press(user, 'Enter')
-                self.page.wait_for_selector('input[type=password]', state='visible', timeout=10000)
+                self.page.wait_for_selector('input[type=password]', state='visible', timeout=self.left(10000))
         self.fill('password', 'input[type=password]:visible')
         self.page.press('input[type=password]:visible', 'Enter')
         self.page.wait_for_load_state('load')
@@ -427,6 +466,14 @@ class LoginBrowser:
                     result['restoredSession'] = True
                     self.signed_in = True
             on_site = vault_checks.origin_of(self.page.url) in self.credential['origins']
+            if self.pending_login and on_site and not self.signed_in:
+                # A login sent in an earlier call that the site finished after that call ended (cn.toolkit.fun: a bot
+                # check, then a redirect to /workbench). No password box on the site now: judge it again.
+                # Stronger evidence than right after sending: by now the page has usually moved and analytics cookies
+                # changed whatever happened, so the site's own 登录 link must be gone and a cookie of its own changed.
+                if not self.password_box() and not self.plain_login_link() and self.login_cookies_on_site():
+                    result['loggedIn'] = self.save_if_logged_in(self.pending_login)
+                self.pending_login = None
             self.check_still_signed_in()
             # Opening a saved login is asking to be signed in: do it here instead of counting on the model to add the
             # step (run_908aa7db opened the home page, saw 登录 / 注册 and took that for done).
@@ -462,6 +509,10 @@ class LoginBrowser:
                         password_from = self.page.url
                     self.fill(step.get('field'), step['selector'])
                 elif action == 'sign_in':
+                    if self.signed_in and not any(self.login_boxes()):
+                        # Already signed in and no login form here: clicking the site's login links now would only
+                        # move the page (cn.toolkit.fun's 登录查看权益 jumps to /workbench).
+                        continue
                     password_from = password_from or self.page.url
                     self.sign_in()
                 else:
@@ -472,6 +523,8 @@ class LoginBrowser:
                 pass
             if password_from:
                 result['loggedIn'] = self.save_if_logged_in(password_from)
+                # Not done yet after a password went in: the next call looks again before anything is typed.
+                self.pending_login = password_from if not result['loggedIn'] and self.password_typed else None
             self.check_still_signed_in()
             result['signedIn'] = self.signed_in
         except Refused as refused:

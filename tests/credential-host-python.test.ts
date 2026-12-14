@@ -506,8 +506,9 @@ class NoticePage(Page):
         # A slow site: Enter did send the form, the answer comes while the network settles.
         if really: super().press(s, key)
         elif self.slow_site and 'password' in s: self.entered = True
-    def wait_for_load_state(self, state=None, **k):
-        if state == 'networkidle' and self.entered: super().press('input[type=password]', 'Enter')
+    def wait_for_selector(self, s, **k):
+        # The site's answer arrives while the browser waits for the form to go away.
+        if k.get('state') == 'hidden' and self.entered: super().press('input[type=password]', 'Enter')
 def browser(links, page=None, **k):
     b = login_browser.LoginBrowser()
     b.page = page or Page(links, **k)
@@ -560,6 +561,30 @@ out['sameClicked'] = same.page.clicked
 slow_site = browser([], page=NoticePage(slow_site=True))
 out['slowSite'] = browse(slow_site)['result']['signedIn']
 out['slowSiteSent'] = slow_site.page.sent
+# cn.toolkit.fun, run_e03d7b41: the login is still being checked when the call ends; the site finishes it afterwards
+# and moves to /workbench. The next call sees no login form, judges it again and keeps it, without typing again.
+class LatePage(Page):
+    def press(self, s, key): pass
+fills.clear()
+late_login = browser([('登录 / 注册', 'https://site.test/login', 'form')], page=LatePage([('登录 / 注册', 'https://site.test/login', 'form')]))
+out['lateLoginFirst'] = browse(late_login)['result']
+late_login.page.state, late_login.page.url, late_login.page.cookies = 'done', 'https://site.test/workbench', [{'name': 'sid', 'value': 'v', 'domain': 'site.test', 'path': '/'}]
+out['lateLoginNext'] = browse(late_login)['result']
+out['lateLoginFills'] = list(fills)
+# Signed in already and no form on the page: a sign_in the model asks for changes nothing.
+clicks_before = len(late_login.page.clicked)
+out['signInAgain'] = browse(late_login, [{'action': 'sign_in'}])['result']['signedIn']
+out['signInAgainClicks'], out['signInAgainFills'] = len(late_login.page.clicked) - clicks_before, list(fills)
+# A login that did not work, judged on the next call: the page moved and an analytics cookie changed, but the site's
+# 登录 link is still there, or no cookie of its own changed. Neither is a login.
+def failed_then(state, url, cookies):
+    b = browser([], page=LatePage([('登录 / 注册', 'https://site.test/login', 'form')]))
+    browse(b)
+    b.page.state, b.page.url, b.page.cookies = state, url, cookies
+    return browse(b)['result']
+ga = [{'name': '_ga', 'value': 'GA1.1.2', 'domain': '.site.test', 'path': '/'}]
+out['stillLink'] = failed_then('home', 'https://site.test/pricing', ga + [{'name': 'sid', 'value': 'v', 'domain': 'site.test', 'path': '/'}])
+out['onlyAnalytics'] = failed_then('done', 'https://site.test/pricing', ga)
 # Looking for the form keeps to its share of the call's time, however many links there are.
 login_browser.LOGIN_LINK_BUDGET_MS = 0
 late = browser([('登录', None, 'home'), ('Log in', None, 'home')])
@@ -592,6 +617,16 @@ login_browser.PROTOCOL_OUT.write(json.dumps(out))
     expect(out.same).toBe(true);
     expect(out.slowSiteSent).toBe(0);
     expect(out.slowSite).toBe(true);
+    expect(out.lateLoginFirst).toMatchObject({ signedIn: false, loggedIn: false });
+    expect(out.lateLoginNext).toMatchObject({ signedIn: true, loggedIn: true, url: 'https://site.test/workbench' });
+    expect(out.lateLoginFills).toEqual(['username', 'password']);
+    expect(out.signInAgain).toBe(true);
+    expect(out.signInAgainClicks).toBe(0);
+    expect(out.signInAgainFills).toEqual(['username', 'password']);
+    expect(out.stillLink).toMatchObject({ signedIn: false });
+    expect(out.stillLink.loggedIn).toBeUndefined();
+    expect(out.onlyAnalytics).toMatchObject({ signedIn: false });
+    expect(out.onlyAnalytics.loggedIn).toBeUndefined();
     expect(out.lateClicked).toEqual([]);
     expect(out.late).toMatchObject({ signedIn: false, signInError: expect.stringContaining('没有登录框') });
     expect(out.dead).toMatchObject({ signedIn: false, signInError: expect.stringContaining('没有登录框') });
