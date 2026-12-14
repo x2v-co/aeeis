@@ -81,6 +81,16 @@ function observationMetadata(observation: Step['observations'][number]) {
 }
 
 export const EARLIER_RESULT_EXCERPT_CHARS = 1500;
+// What identifies a result goes before its long fields, or a long page text would cut off its url and title.
+const EXCERPT_HEAD_KEYS = ['url', 'finalUrl', 'title', 'status', 'httpStatus', 'errorCode', 'message', 'page', 'loggedIn', 'restoredSession'];
+function excerptText(body: unknown): string {
+  if (typeof body === 'string') return body;
+  const object = record(body);
+  if (!object) return serialized(body);
+  const head = EXCERPT_HEAD_KEYS.filter(key => key in object);
+  const rest = Object.keys(object).filter(key => !head.includes(key)).sort((a, b) => a.localeCompare(b));
+  return JSON.stringify(Object.fromEntries([...head, ...rest].map(key => [key, canonical(object[key])]))) ?? 'null';
+}
 export const EARLIER_RESULTS_PROMPT_CHARS = 8000;
 
 /**
@@ -96,7 +106,7 @@ export function receiptsWithEarlierResults<T extends { receiptId: string }>(rece
       const result = record(observation.result);
       if (typeof result?.receiptId !== 'string') continue;
       const body = 'output' in result ? result.output : result.error;
-      if (body !== undefined) results.set(result.receiptId, { fromTask: step.taskId, text: typeof body === 'string' ? body : serialized(body) });
+      if (body !== undefined) results.set(result.receiptId, { fromTask: step.taskId, text: excerptText(body) });
     }
   }
   let remaining = EARLIER_RESULTS_PROMPT_CHARS;
@@ -147,6 +157,18 @@ export function boundedObservations(observations: Step['observations'], refs: (v
 /** Preserve authorization/protocol fields. Reduce optional evidence payloads, then reject an oversized fixed core. */
 export function boundedExecutorInput(system: string, input: Record<string, unknown>): Record<string, unknown> {
   const output = { ...input };
+  // Excerpts of other tasks' results are the least needed part: drop them, oldest first, before any dependency or observation.
+  const receipts = output.toolReceipts;
+  if (system.length + size(output) > EXECUTOR_PROMPT_CHARS && Array.isArray(receipts)) {
+    const projected = [...receipts]; output.toolReceipts = projected;
+    for (const [index, value] of receipts.entries()) {
+      if (system.length + size(output) <= EXECUTOR_PROMPT_CHARS) break;
+      const receipt = record(value);
+      if (!receipt || !('resultExcerpt' in receipt)) continue;
+      const { fromTask: _fromTask, resultExcerpt: _excerpt, resultExcerptTruncated: _truncated, ...bare } = receipt;
+      projected[index] = bare;
+    }
+  }
   for (const key of ['dependencies', 'observations', 'presentedSources', 'toolReceipts', 'answers']) {
     if (system.length + size(output) <= EXECUTOR_PROMPT_CHARS) break;
     const items = output[key];

@@ -218,6 +218,24 @@ describe('results of other tasks beside their receipts', () => {
     expect(receipts[2]).toEqual({ receiptId: 'r3' });
     expect(receipts[3]).toEqual({ receiptId: 'isolated_or_unrecorded' });
   });
+  it('puts a long page’s url and title ahead of its text', () => {
+    const long = { ...page, text: 'x'.repeat(5000) };
+    const [receipt] = receiptsWithEarlierResults([{ receiptId: 'r1' }], [{ taskId: 'open_page', observations: [{ tool: 'browser', argument: '{}', result: { output: long, receiptId: 'r1' } }] }], 'report');
+    expect(receipt!.resultExcerpt!.startsWith('{"url":"https://cn.toolkit.fun/","title":"toolkit.fun","status":200,"text":"xxx')).toBe(true);
+    expect(receipt).toMatchObject({ resultExcerptTruncated: true });
+  });
+  it('drops excerpts before trimming any dependency when the prompt is too long', () => {
+    const receipts = receiptsWithEarlierResults(Array.from({ length: 6 }, (_, i) => ({ receiptId: `r${i}` })),
+      Array.from({ length: 6 }, (_, i) => ({ taskId: `t${i}`, observations: [{ tool: 'browser', argument: '{}', result: { output: 'y'.repeat(1500), receiptId: `r${i}` } }] })), 'report');
+    const dependency = { id: 'artifact_1', taskId: 't0', content: 'z'.repeat(20_000), evidenceRefs: [] };
+    const input = { fixed: 'x'.repeat(EXECUTOR_PROMPT_CHARS - 20_000 - 6000), dependencies: [dependency], toolReceipts: receipts };
+    const bounded = boundedExecutorInput('system', input);
+    expect(bounded.dependencies).toEqual([dependency]);
+    const kept = bounded.toolReceipts as typeof receipts;
+    expect(kept.map(receipt => receipt.receiptId)).toEqual(receipts.map(receipt => receipt.receiptId));
+    expect(kept[0]!.resultExcerpt).toBeUndefined();
+    expect(kept.at(-1)!.resultExcerpt).toBe('y'.repeat(1500));
+  });
   it('caps each excerpt and the total, keeping the newest calls', () => {
     const many = Array.from({ length: 10 }, (_, i) => ({ taskId: `t${i}`, observations: [{ tool: 'browser', argument: '{}', result: { output: 'x'.repeat(5000), receiptId: `r${i}` } }] }));
     const receipts = receiptsWithEarlierResults(many.map((_, i) => ({ receiptId: `r${i}` })), many, 'report');
