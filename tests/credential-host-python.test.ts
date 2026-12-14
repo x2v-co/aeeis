@@ -431,8 +431,10 @@ def ask(m):
     return {'ok': True}
 login_browser.ask = ask
 class Box:
-    def __init__(self, kind): self.kind = kind
+    def __init__(self, kind, page=None): self.kind, self.page = kind, page
     def evaluate(self, script): return {'tag': 'INPUT', 'type': self.kind, 'editable': True}
+    def evaluate_handle(self, script): return self
+    def as_element(self): return self.page if self.page and getattr(self.page, 'dialog', False) else None
     def is_visible(self): return True
     def fill(self, value): pass
 class Link:
@@ -453,7 +455,7 @@ class Page:
         if self.state in ('form', 'user-first') and s.startswith('input[type=email]'): return Box('email')
         return None
     def query_selector_all(self, s):
-        if s == 'input[type=password]': return [Box('password')] if self.state in ('form', 'change-password') else []
+        if s == 'input[type=password]': return [Box('password', self)] if self.state in ('form', 'change-password') else []
         if s == 'a, button, [role=button]' and self.state == 'home': return self.links
         return []
     def press(self, s, key):
@@ -475,9 +477,35 @@ class Context:
     def __init__(self, page): self.page = page
     def cookies(self): return list(self.page.cookies)
     def storage_state(self): return {'cookies': list(self.page.cookies)}
-def browser(links, **k):
+class Covered(Link):
+    def click(self, **k):
+        self.page.clicked.append(self.text)
+        raise PlaywrightError('<div class="notice-mask"></div> intercepts pointer events')
+class SendButton:
+    def __init__(self, page): self.page = page
+    def inner_text(self): return '继续 →'
+    def is_visible(self): return True
+    def click(self, **k):
+        self.page.sent += 1
+        self.page.press('input[type=password]', 'Enter', really=True)
+class NoticePage(Page):
+    # cn.toolkit.fun: an announcement shows up after load and covers the header's 登录 / 注册; its own 登录查看权益 opens
+    # the form, and Enter in the password box does not send it (its 继续 → button does).
+    dialog = True
+    def __init__(self):
+        super().__init__([])
+        self.looks, self.sent = 0, 0
+    def query_selector_all(self, s):
+        if s == 'a, button, [role=button]' and self.state == 'home':
+            self.looks += 1
+            return [Covered(self, '登录 / 注册', 'https://site.test/#', 'home')] + ([Link(self, '登录查看权益', None, 'form')] if self.looks > 1 else [])
+        if s == 'button, input[type=submit], [role=button]': return [SendButton(self)]
+        return super().query_selector_all(s)
+    def press(self, s, key, really=False):
+        if really: super().press(s, key)
+def browser(links, page=None, **k):
     b = login_browser.LoginBrowser()
-    b.page = Page(links, **k)
+    b.page = page or Page(links, **k)
     b.context = Context(b.page)
     b.credential = {'origins': ['https://site.test'], 'blockedPaths': [], 'hasTotp': False}
     b.restored = False
@@ -515,6 +543,10 @@ fills.clear()
 slow = browser([('登录', 'https://site.test/login', 'user-first')], slow_password=True)
 out['slow'] = browse(slow, [{'action': 'wait', 'ms': 10}])
 out['slowWent'], out['slowFills'] = slow.page.went, list(fills)
+fills.clear()
+notice = browser([], page=NoticePage())
+out['notice'] = browse(notice)['result']
+out['noticeClicked'], out['noticeFills'], out['noticeSent'] = notice.page.clicked, list(fills), notice.page.sent
 login_browser.PROTOCOL_OUT.write(json.dumps(out))
 `, null);
     expect(out.clicked).toEqual(['登录 / 注册']);
@@ -531,7 +563,13 @@ login_browser.PROTOCOL_OUT.write(json.dumps(out))
     expect(out.noneAgain.result.signInError).toBeUndefined();
     expect(out.noneAgain.result.signedIn).toBe(false);
     expect(out.asked).toEqual({ error: expect.stringContaining('没有登录框'), retry: true });
-    expect(out.deadClicked).toEqual(['登录', 'Log in']);
+    expect(out.deadClicked).toEqual(['登录', 'Log in', 'Sign in']);
+    // A dialog that shows up late covers the header link: the links are looked for again and its own button is tried,
+    // and a form that Enter does not send is sent with its own button, once.
+    expect(out.noticeClicked).toEqual(['登录 / 注册', '登录查看权益']);
+    expect(out.noticeFills).toEqual(['username', 'password']);
+    expect(out.noticeSent).toBe(1);
+    expect(out.notice).toMatchObject({ signedIn: true, loggedIn: true, url: 'https://site.test/dashboard' });
     expect(out.dead).toMatchObject({ signedIn: false, signInError: expect.stringContaining('没有登录框') });
     expect(out.slow.result).toMatchObject({ signedIn: false, url: 'https://site.test/', signInError: expect.stringContaining('自动登录没做成：Timeout') });
     expect(out.slowWent).toEqual(['https://site.test/']);

@@ -39,8 +39,11 @@ NOT_LOGIN_LINK = re.compile(r'退出|注销|登出|log\s*-?\s*out|sign\s*-?\s*ou
 # The plain ones first: "登录", "登录 / 注册", "Sign in".
 PLAIN_LOGIN_LINK = re.compile(r'^(登录|登入|log\s*-?\s*in|sign\s*-?\s*in)(\s*/\s*(注册|sign\s*-?\s*up|register))?$|^(注册|sign\s*-?\s*up|register)\s*/\s*(登录|log\s*-?\s*in|sign\s*-?\s*in)$', re.I)
 LOGIN_LINK_MAX_CHARS = 24
-LOGIN_LINK_TRIES = 2  # each try can wait LOGIN_FORM_WAIT_MS twice; the whole browse call has a time limit
+LOGIN_LINK_TRIES = 3  # each try can wait LOGIN_FORM_WAIT_MS up to three times; the whole browse call has a time limit
 LOGIN_FORM_WAIT_MS = 5000
+SETTLE_MS = 1500  # announcements and cookie banners that cover the page usually show up within this
+# The button that sends a login form, for forms that Enter does not send ("继续 →", "登录", "Sign in").
+SUBMIT_BUTTON = re.compile(r'^(继续|登录|登入|下一步|确定|log\s*-?\s*in|sign\s*-?\s*in|continue|next|submit)\b', re.I)
 TEXT_LIMIT = 4000
 MAX_STEPS = 30
 PROTOCOL_OUT = sys.stdout
@@ -254,28 +257,38 @@ class LoginBrowser:
         user = next((s for s in self.USER_SELECTORS if (h := self.page.query_selector(s)) and h.is_visible()), None)
         return self.password_box(), user
 
-    def login_links(self):
-        """The page's visible login links and buttons, plain ones first, at most LOGIN_LINK_TRIES of them."""
+    def login_links(self, tried=()):
+        """The page's visible login links and buttons, plain ones first, leaving out the texts already tried."""
         found = []
         for order, handle in enumerate(self.page.query_selector_all('a, button, [role=button]')):
             try:
                 if not handle.is_visible():
                     continue
                 text = ' '.join((handle.inner_text() or '').split())
-                if not text or len(text) > LOGIN_LINK_MAX_CHARS or not LOGIN_LINK.search(text) or NOT_LOGIN_LINK.search(text):
+                if text in tried or not text or len(text) > LOGIN_LINK_MAX_CHARS or not LOGIN_LINK.search(text) or NOT_LOGIN_LINK.search(text):
                     continue
                 href = handle.evaluate('e => e.tagName === "A" && e.getAttribute("href") ? e.href : null')
                 if href and not href.lower().startswith('javascript:') and vault_checks.origin_of(href) not in self.credential['origins']:
                     continue
             except Exception:
                 continue
-            found.append((0 if PLAIN_LOGIN_LINK.match(text) else 1, order, handle))
-        return [handle for *_, handle in sorted(found, key=lambda item: item[:2])][:LOGIN_LINK_TRIES]
+            found.append((0 if PLAIN_LOGIN_LINK.match(text) else 1, order, text, handle))
+        return [(text, handle) for _, _, text, handle in sorted(found, key=lambda item: item[:2])]
 
     def open_login_form(self):
         """A page without a login form: click the site's own login link or button, the way a person would. Only a link
-        that stays on the credential's sites; the fill checks still decide where a value may go."""
-        for handle in self.login_links():
+        that stays on the credential's sites; the fill checks still decide where a value may go.
+
+        The links are looked for again after every try: a dialog that showed up late (cn.toolkit.fun's announcement)
+        covers the header's 登录 link, so that click is refused, and the dialog often has a login button of its own."""
+        self.page.wait_for_timeout(SETTLE_MS)
+        tried = set()
+        for _ in range(LOGIN_LINK_TRIES):
+            links = self.login_links(tried)
+            if not links:
+                return False
+            text, handle = links[0]
+            tried.add(text)
             before = self.page.url
             try:
                 handle.click(timeout=LOGIN_FORM_WAIT_MS)
@@ -289,9 +302,32 @@ class LoginBrowser:
             if vault_checks.origin_of(self.page.url) in self.credential['origins'] and any(self.login_boxes()):
                 return True
             if self.page.url != before:
-                # The click went to another page: the other handles belong to the one it left.
+                # The click went to another page: what is left to try belongs to the one it left.
                 return False
         return False
+
+    def send_form(self):
+        """Enter did not send the form (the password box is still there): click its own button, once."""
+        self.page.wait_for_timeout(SETTLE_MS)
+        password = self.password_box()
+        if not password:
+            return
+        # Only the password box's own form or dialog: never a header link that also says 登录.
+        try:
+            box = password.evaluate_handle('e => e.closest("form, dialog, [role=dialog], [aria-modal=true]")').as_element()
+        except Exception:
+            box = None
+        if box is None:
+            return
+        for handle in box.query_selector_all('button, input[type=submit], [role=button]'):
+            try:
+                text = ' '.join((handle.inner_text() or handle.get_attribute('value') or '').split())
+                if handle.is_visible() and SUBMIT_BUTTON.match(text) and not NOT_LOGIN_LINK.search(text):
+                    handle.click(timeout=LOGIN_FORM_WAIT_MS)
+                    self.page.wait_for_load_state('load')
+                    return
+            except Exception:
+                continue
 
     def sign_in(self):
         """Finds the boxes by autocomplete and type (section 5.2). Two-page logins: username, Enter, then password."""
@@ -308,6 +344,7 @@ class LoginBrowser:
         self.fill('password', 'input[type=password]:visible')
         self.page.press('input[type=password]:visible', 'Enter')
         self.page.wait_for_load_state('load')
+        self.send_form()
         if self.credential.get('hasTotp'):
             code = self.page.query_selector('input[autocomplete~=one-time-code], input[inputmode=numeric]')
             if code and code.is_visible():
