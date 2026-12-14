@@ -587,7 +587,7 @@ export class LocalToolGateway implements ToolGateway {
   }
   private async webFetch(value: unknown, timeoutMs: number): Promise<unknown> {
     const input = schemas['web-fetch'].parse(value), url = new URL(input.input);
-    if (url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443') || !this.config.webHosts.includes(url.hostname)) throw new RefusedTarget('URL is outside the configured HTTPS host allowlist');
+    if (url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443') || !this.config.webHosts.includes(url.hostname)) throw new RefusedTarget('URL is outside the configured HTTPS host allowlist; for another site, use the browser tool with a saved login (session) if one is set up for it');
     const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
     if (!response.ok) { await response.body?.cancel(); throw new ToolError(`HTTP ${response.status}`); }
     const reader = response.body?.getReader();

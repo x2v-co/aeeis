@@ -138,6 +138,7 @@ describe('arguments that do not fit any local tool', () => {
     const fetch = vi.spyOn(globalThis, 'fetch');
     const offList = await gateway.invoke({ toolId: 'web-fetch', toolVersion: '1', taskId: 'work', input: { input: 'https://cn.toolkit.fun/' }, purpose: 'Check', capabilityGrant: `run:${runId}:web-fetch`, idempotencyKey: `${runId}:work:10`, timeoutMs: 30_000 } as any);
     expect(offList).toMatchObject({ status: 'failed', receipt: { errorCode: 'invalid_input' } });
+    expect((offList.output as { error: string }).error).toContain('use the browser tool with a saved login (session)');
     expect(fetch).not.toHaveBeenCalled();
     expect(execute).not.toHaveBeenCalled();
   });
