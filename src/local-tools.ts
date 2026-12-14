@@ -121,6 +121,9 @@ const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === 
 class ToolError extends Error {
   constructor(message: string, readonly outcome: 'failed' | 'unknown' = 'failed', readonly output?: unknown) { super(message); }
 }
+/** A target the Run's network rules refuse, checked before anything is fetched. The rule still holds; the model may
+ * pick another target or a saved login (invalid_input, under the engine's recoverable limits). */
+class RefusedTarget extends ToolError {}
 
 /** The user a Run belongs to. */
 export interface RunPrincipal { owner: string; tenantId?: string | undefined }
@@ -497,7 +500,7 @@ export class LocalToolGateway implements ToolGateway {
     if (record.requestHash !== this.requestHash(request)) throw new ToolError('Idempotency key conflicts with an earlier invocation');
     return record;
   }
-  /** errorCode: set by the caller only for arguments that failed validation before anything ran (invalid_input). */
+  /** errorCode: set by the caller only for arguments or targets refused before anything ran (invalid_input). */
   private result(request: ToolInvocation, status: ToolResult['status'], output: unknown, startedAt = new Date().toISOString(), errorCode?: 'invalid_input'): ToolResult {
     const receiptId = `receipt_${randomUUID()}`;
     return { status, output, outputRefs: status === 'completed' ? [receiptId] : [], receipt: {
@@ -540,8 +543,9 @@ export class LocalToolGateway implements ToolGateway {
       await this.saveResult(request, result);
       return result;
     } catch (error) {
-      // Arguments that do not fit the tool's schema: nothing ran, so the model may correct them (engine's recoverable limits apply).
-      const wrongArguments = error instanceof z.ZodError && !journalStarted;
+      // Arguments that do not fit the tool's schema, or a target the network rules refuse: nothing ran or was fetched,
+      // so the model may correct them (engine's recoverable limits apply).
+      const wrongArguments = (error instanceof z.ZodError && !journalStarted) || error instanceof RefusedTarget;
       const result = this.result(request, error instanceof ToolError || error instanceof SandboxError ? error.outcome : journalStarted ? 'unknown' : 'failed', {
         error: error instanceof z.ZodError ? 'Invalid tool arguments: ' + error.issues.map(issue => issue.path.length ? `${issue.path.join('.')}: ${issue.message}` : issue.message).join('; ') : error instanceof Error ? error.message : 'Local tool failed',
         ...(error instanceof ToolError && error.output ? { details: error.output } : {}),
@@ -575,15 +579,15 @@ export class LocalToolGateway implements ToolGateway {
   /** The page itself is checked here for a clear error; the proxy (or no network) is what actually enforces it. */
   private checkBrowserUrl(value: string) {
     const url = new URL(value), { network, egressHosts } = this.config.sandbox;
-    if (url.username || url.password) throw new ToolError('URLs with credentials are not allowed');
+    if (url.username || url.password) throw new RefusedTarget('URLs with credentials are not allowed');
     if (['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) || network === 'bridge') return;
     const host = url.hostname.toLowerCase();
     const allowed = network === 'proxied' && egressHosts.some(rule => rule.startsWith('*.') ? host.endsWith(rule.slice(1)) : host === rule);
-    if (!allowed) throw new ToolError(network === 'none' ? 'The container has no network; open a local port such as http://127.0.0.1:3000' : `${host} is not in the sandbox's allowed hosts`);
+    if (!allowed) throw new RefusedTarget(network === 'none' ? 'The container has no network; open a local port such as http://127.0.0.1:3000' : `${host} is not in the sandbox's allowed hosts; open it with a saved login (session) if one is set up for it`);
   }
   private async webFetch(value: unknown, timeoutMs: number): Promise<unknown> {
     const input = schemas['web-fetch'].parse(value), url = new URL(input.input);
-    if (url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443') || !this.config.webHosts.includes(url.hostname)) throw new ToolError('URL is outside the configured HTTPS host allowlist');
+    if (url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443') || !this.config.webHosts.includes(url.hostname)) throw new RefusedTarget('URL is outside the configured HTTPS host allowlist; for another site, use the browser tool with a saved login (session) if one is set up for it');
     const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
     if (!response.ok) { await response.body?.cancel(); throw new ToolError(`HTTP ${response.status}`); }
     const reader = response.body?.getReader();
