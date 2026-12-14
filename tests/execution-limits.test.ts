@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.js';
-import { evidenceWritingGuidance, sourceFidelityGuidance, AgentEngine, digest } from '../src/runtime/engine.js';
+import { earlierResultsGuidance, evidenceWritingGuidance, sourceFidelityGuidance, AgentEngine, digest } from '../src/runtime/engine.js';
 import { executionLimitsConfig, runSourceReadUsage, sourceReadUsage, type ExecutionLimits } from '../src/runtime/execution-limits.js';
 import { ModelOutcomeUnknown, type ModelRequest } from '../src/runtime/model.js';
 
@@ -229,7 +229,7 @@ describe('durable execution allowances', () => {
     // The pre-offset builder included the old revision's failed executor call.
     (original.input as any).executionBudget.remainingModelCalls = 3;
     delete (original.input as any).clock; // pre-offset requests predate clock injection
-    original.system = original.system.replace(/\nWhen executionBudget.remainingModelCalls[^\n]*/, '').replace(evidenceWritingGuidance, '').replace(sourceFidelityGuidance, '').replace(/\nFor questions, include missing[^\n]*/, ''); // ...and the newer evidence/question rules
+    original.system = original.system.replace(/\nWhen executionBudget.remainingModelCalls[^\n]*/, '').replace(evidenceWritingGuidance, '').replace(sourceFidelityGuidance, '').replace(earlierResultsGuidance, '').replace(/\nFor questions, include missing[^\n]*/, ''); // ...and the newer evidence/question rules
     const originalHash = digest(original);
     await fixture.repository.mutate(unknown.id, current => {
       for (const plan of current.plans) delete plan.modelCallOffset;
