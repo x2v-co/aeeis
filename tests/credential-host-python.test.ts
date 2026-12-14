@@ -417,6 +417,128 @@ login_browser.PROTOCOL_OUT.write(json.dumps({k: {'error': v['error'], 'retry': v
   });
 });
 
+describe('opening a saved login signs in (§5.2)', () => {
+  // run_908aa7db opened cn.toolkit.fun's home page with its saved login, saw 登录 / 注册 and took that for signed in.
+  it('signs in by itself on the site, clicking its own plain login link and nothing else, and says whether it worked', () => {
+    const out = py(`
+import login_browser
+class PlaywrightError(Exception): pass
+fills = []
+def ask(m):
+    if m['need'] == 'fill':
+        fills.append(m['field'])
+        return {'value': 'not-a-real-secret'}
+    return {'ok': True}
+login_browser.ask = ask
+class Box:
+    def __init__(self, kind): self.kind = kind
+    def evaluate(self, script): return {'tag': 'INPUT', 'type': self.kind, 'editable': True}
+    def is_visible(self): return True
+    def fill(self, value): pass
+class Link:
+    def __init__(self, page, text, href, to): self.page, self.text, self.href, self.to = page, text, href, to
+    def is_visible(self): return True
+    def inner_text(self): return self.text
+    def evaluate(self, script): return self.href
+    def click(self, **k):
+        self.page.clicked.append(self.text)
+        self.page.state, self.page.url = self.to, self.href or self.page.url
+class Page:
+    def __init__(self, links, slow_password=False):
+        self.url, self.state, self.clicked, self.cookies, self.went = 'https://site.test/', 'home', [], [], []
+        self.links, self.slow_password = [Link(self, *link) for link in links], slow_password
+    def query_selector(self, s):
+        if s == 'body': return object()
+        if self.state in ('form', 'change-password') and 'password' in s: return Box('password')
+        if self.state in ('form', 'user-first') and s.startswith('input[type=email]'): return Box('email')
+        return None
+    def query_selector_all(self, s):
+        if s == 'input[type=password]': return [Box('password')] if self.state in ('form', 'change-password') else []
+        if s == 'a, button, [role=button]' and self.state == 'home': return self.links
+        return []
+    def press(self, s, key):
+        if 'password' in s: self.state, self.url, self.cookies = 'done', 'https://site.test/dashboard', [{'name': 'sid', 'value': 'v', 'domain': 'site.test', 'path': '/'}]
+    def goto(self, url, **k):
+        self.went.append(url)
+        self.url, self.state = url, 'home'
+    def wait_for_load_state(self, *a, **k): pass
+    def wait_for_selector(self, s, **k):
+        if self.slow_password and k.get('state') == 'visible': raise PlaywrightError('Timeout 10000ms exceeded waiting for ' + s)
+    def wait_for_timeout(self, ms): pass
+    def title(self): return self.state
+    def inner_text(self, s): return '登录 / 注册' if self.state == 'home' else 'Welcome'
+    @property
+    def main_frame(self): return self
+    @property
+    def frames(self): return [self]
+class Context:
+    def __init__(self, page): self.page = page
+    def cookies(self): return list(self.page.cookies)
+    def storage_state(self): return {'cookies': list(self.page.cookies)}
+def browser(links, **k):
+    b = login_browser.LoginBrowser()
+    b.page = Page(links, **k)
+    b.context = Context(b.page)
+    b.credential = {'origins': ['https://site.test'], 'blockedPaths': [], 'hasTotp': False}
+    b.restored = False
+    return b
+def browse(b, steps=[]):
+    b.blocked = {}
+    b.password_typed = False
+    return b._browse({'steps': steps, 'screenshot': False}, steps, None, {}, None, PlaywrightError)
+out = {}
+# Ahead of the plain link in page order: a log-out, another site's sign-in button (no href), a teaser and a phone login.
+site = browser([('退出登录', None, 'out'), ('Sign in with Google', None, 'elsewhere'), ('登录后查看更多', 'https://site.test/more', 'more'),
+    ('手机号登录', None, 'sms'), ('登录 / 注册', 'https://site.test/login', 'form')])
+out['first'] = browse(site)
+out['again'] = browse(site)
+out['clicked'], out['fills'] = site.page.clicked, list(fills)
+# A signed-in page with a password box of its own is still signed in.
+site.page.state, site.page.url = 'change-password', 'https://site.test/settings/password'
+out['changePassword'] = browse(site)['result']['signedIn']
+# The site ends the login: a login form on its own page again.
+site.page.state, site.page.url = 'form', 'https://site.test/login'
+out['ended'] = browse(site)['result']['signedIn']
+fills.clear()
+bare = browser([('注册', 'https://site.test/signup', 'elsewhere')])
+out['none'] = browse(bare)
+out['noneAgain'] = browse(bare)
+asked = browse(bare, [{'action': 'sign_in'}])
+out['asked'] = {'error': asked.get('error'), 'retry': asked.get('retry')}
+out['bareClicked'], out['bareFills'] = bare.page.clicked, list(fills)
+# Login links that open nothing: only two are tried, the call has a time limit.
+dead = browser([('登录', None, 'home'), ('Log in', None, 'home'), ('Sign in', None, 'home')])
+out['dead'] = browse(dead)['result']
+out['deadClicked'] = dead.page.clicked
+# Username first and the password page never comes: noted, the page asked for comes back, the model's steps run.
+fills.clear()
+slow = browser([('登录', 'https://site.test/login', 'user-first')], slow_password=True)
+out['slow'] = browse(slow, [{'action': 'wait', 'ms': 10}])
+out['slowWent'], out['slowFills'] = slow.page.went, list(fills)
+login_browser.PROTOCOL_OUT.write(json.dumps(out))
+`, null);
+    expect(out.clicked).toEqual(['登录 / 注册']);
+    expect(out.fills).toEqual(['username', 'password']);
+    expect(out.first.result).toMatchObject({ signedIn: true, loggedIn: true, url: 'https://site.test/dashboard' });
+    // Signed in once is enough: the next call neither types again nor says otherwise, until the site ends the login.
+    expect(out.again.result).toMatchObject({ signedIn: true });
+    expect(out.changePassword).toBe(true);
+    expect(out.ended).toBe(false);
+    // No login form to be found: the page comes back with why, and it is tried once, not on every call.
+    expect(out.bareClicked).toEqual([]);
+    expect(out.bareFills).toEqual([]);
+    expect(out.none.result).toMatchObject({ signedIn: false, signInError: expect.stringContaining('没有登录框') });
+    expect(out.noneAgain.result.signInError).toBeUndefined();
+    expect(out.noneAgain.result.signedIn).toBe(false);
+    expect(out.asked).toEqual({ error: expect.stringContaining('没有登录框'), retry: true });
+    expect(out.deadClicked).toEqual(['登录', 'Log in']);
+    expect(out.dead).toMatchObject({ signedIn: false, signInError: expect.stringContaining('没有登录框') });
+    expect(out.slow.result).toMatchObject({ signedIn: false, url: 'https://site.test/', signInError: expect.stringContaining('自动登录没做成：Timeout') });
+    expect(out.slowWent).toEqual(['https://site.test/']);
+    expect(out.slowFills).toEqual(['username']);
+  });
+});
+
 describe('host.py keeps its browsers straight (§5.1, §5.3)', () => {
   it('ends only the browser that failed, never closes one mid-browse, and ends a finished Run’s browsers at once', () => {
     const dir = mkdtempSync(join(tmpdir(), 'aeeis-credential-host-'));

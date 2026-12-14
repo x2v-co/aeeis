@@ -19,6 +19,7 @@ table would hide are painted over in screenshots.
 import base64
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -30,6 +31,16 @@ import vault_checks  # noqa: E402
 PROXY = os.environ.get('AEEIS_LOGIN_PROXY_SCRIPT', '/opt/aeeis/proxy.py')
 PROXY_PORT = int(os.environ.get('AEEIS_LOGIN_PROXY_PORT', '3128'))
 STEP_TIMEOUT_MS = 30000
+# A link or button that opens a site's login form ("登录 / 注册", "Sign in"). Not one that signs out, and not another
+# way in (a third party, a phone code, a QR code): those are not this credential's form.
+LOGIN_LINK = re.compile(r'登录|登入|log\s*-?\s*in|sign\s*-?\s*in', re.I)
+NOT_LOGIN_LINK = re.compile(r'退出|注销|登出|log\s*-?\s*out|sign\s*-?\s*out|google|github|apple|facebook|microsoft|twitter|微信|wechat|qq|微博|钉钉|飞书|'
+    r'扫码|二维码|qr|手机|短信|验证码|\bsms\b|\bwith\b|使用|通过|第三方|\bsso\b|后', re.I)
+# The plain ones first: "登录", "登录 / 注册", "Sign in".
+PLAIN_LOGIN_LINK = re.compile(r'^(登录|登入|log\s*-?\s*in|sign\s*-?\s*in)(\s*/\s*(注册|sign\s*-?\s*up|register))?$|^(注册|sign\s*-?\s*up|register)\s*/\s*(登录|log\s*-?\s*in|sign\s*-?\s*in)$', re.I)
+LOGIN_LINK_MAX_CHARS = 24
+LOGIN_LINK_TRIES = 2  # each try can wait LOGIN_FORM_WAIT_MS twice; the whole browse call has a time limit
+LOGIN_FORM_WAIT_MS = 5000
 TEXT_LIMIT = 4000
 MAX_STEPS = 30
 PROTOCOL_OUT = sys.stdout
@@ -123,6 +134,8 @@ class LoginBrowser:
         self.table = vault_checks.RedactionTable()
         self.filled = []  # element handles typed into, painted over in screenshots
         self.restored = False
+        self.signed_in = False  # this browser is signed in: a saved login restored, or a sign-in that worked
+        self.auto_sign_in_tried = False  # signed in by itself once; again only when the model asks (fills are counted)
         self.before_login = None  # the cookies as they were when a password was first typed
         self.password_typed = False  # a password went into the page during this browse
         self.blocked = {}  # rule -> refusals this browse; the first is reported at once, the rest in one line at the end
@@ -153,6 +166,8 @@ class LoginBrowser:
             viewport={'width': 1280, 'height': 800}, service_workers='block', accept_downloads=False,
             **({'storage_state': session['state']} if session else {}))
         self.restored = bool(session)
+        self.signed_in = False
+        self.auto_sign_in_tried = False
         self.context.route('**/*', self._route)
         self.page = self.context.new_page()
         self.page.set_default_timeout(STEP_TIMEOUT_MS)
@@ -233,11 +248,56 @@ class LoginBrowser:
                 return handle
         return None
 
+    USER_SELECTORS = ['input[autocomplete~=username]', 'input[type=email]', 'input[name*=user i]', 'input[name*=login i]', 'input[name*=email i]', 'input[id*=user i]', 'input[id*=login i]', 'input[id*=email i]']
+
+    def login_boxes(self):
+        user = next((s for s in self.USER_SELECTORS if (h := self.page.query_selector(s)) and h.is_visible()), None)
+        return self.password_box(), user
+
+    def login_links(self):
+        """The page's visible login links and buttons, plain ones first, at most LOGIN_LINK_TRIES of them."""
+        found = []
+        for order, handle in enumerate(self.page.query_selector_all('a, button, [role=button]')):
+            try:
+                if not handle.is_visible():
+                    continue
+                text = ' '.join((handle.inner_text() or '').split())
+                if not text or len(text) > LOGIN_LINK_MAX_CHARS or not LOGIN_LINK.search(text) or NOT_LOGIN_LINK.search(text):
+                    continue
+                href = handle.evaluate('e => e.tagName === "A" && e.getAttribute("href") ? e.href : null')
+                if href and not href.lower().startswith('javascript:') and vault_checks.origin_of(href) not in self.credential['origins']:
+                    continue
+            except Exception:
+                continue
+            found.append((0 if PLAIN_LOGIN_LINK.match(text) else 1, order, handle))
+        return [handle for *_, handle in sorted(found, key=lambda item: item[:2])][:LOGIN_LINK_TRIES]
+
+    def open_login_form(self):
+        """A page without a login form: click the site's own login link or button, the way a person would. Only a link
+        that stays on the credential's sites; the fill checks still decide where a value may go."""
+        for handle in self.login_links():
+            before = self.page.url
+            try:
+                handle.click(timeout=LOGIN_FORM_WAIT_MS)
+            except Exception:
+                continue
+            try:
+                self.page.wait_for_load_state('load', timeout=LOGIN_FORM_WAIT_MS)
+                self.page.wait_for_selector('input[type=password]:visible, ' + ', '.join(s + ':visible' for s in self.USER_SELECTORS), timeout=LOGIN_FORM_WAIT_MS)
+            except Exception:
+                pass
+            if vault_checks.origin_of(self.page.url) in self.credential['origins'] and any(self.login_boxes()):
+                return True
+            if self.page.url != before:
+                # The click went to another page: the other handles belong to the one it left.
+                return False
+        return False
+
     def sign_in(self):
         """Finds the boxes by autocomplete and type (section 5.2). Two-page logins: username, Enter, then password."""
-        user_selectors = ['input[autocomplete~=username]', 'input[type=email]', 'input[name*=user i]', 'input[name*=login i]', 'input[name*=email i]', 'input[id*=user i]', 'input[id*=login i]', 'input[id*=email i]']
-        password = self.password_box()
-        user = next((s for s in user_selectors if (h := self.page.query_selector(s)) and h.is_visible()), None)
+        password, user = self.login_boxes()
+        if not password and not user and self.open_login_form():
+            password, user = self.login_boxes()
         if not password and not user:
             raise Refused('这个页面上没有登录框：先打开网站的登录页（或点它的「登录」链接），再 sign_in；也可以用 fill_credential 指定输入框', retry=True)
         if user:
@@ -292,6 +352,27 @@ class LoginBrowser:
                         steps = [{'action': 'sign_in'}, *steps]
                 else:
                     result['restoredSession'] = True
+                    self.signed_in = True
+            on_site = vault_checks.origin_of(self.page.url) in self.credential['origins']
+            self.check_still_signed_in()
+            # Opening a saved login is asking to be signed in: do it here instead of counting on the model to add the
+            # step (run_908aa7db opened the home page, saw 登录 / 注册 and took that for done).
+            if on_site and not self.signed_in and not self.auto_sign_in_tried and not any(step.get('action') in ('fill_credential', 'sign_in') for step in steps):
+                self.auto_sign_in_tried = True
+                asked_for = self.page.url
+                try:
+                    password_from = asked_for
+                    self.sign_in()
+                except (Refused, PlaywrightError) as error:
+                    # The model never sent this step: a form not found or a page that did not behave is noted, and the
+                    # model's own steps still run. A refusal from the vault, or anything once a password went in, stands.
+                    if (isinstance(error, Refused) and not error.retry) or self.password_typed:
+                        raise
+                    password_from = None
+                    result['signInError'] = (str(error) if isinstance(error, Refused) else '自动登录没做成：' + self.table.redact(str(error).split('\n')[0][:200])[0])[:300]
+                    if self.page.url != asked_for:
+                        # Its steps were written for the page it asked for, not the one a login link led to.
+                        self.page.goto(asked_for, wait_until='load')
             for step in steps:
                 self.recheck()
                 action = step.get('action')
@@ -318,6 +399,8 @@ class LoginBrowser:
                 pass
             if password_from:
                 result['loggedIn'] = self.save_if_logged_in(password_from)
+            self.check_still_signed_in()
+            result['signedIn'] = self.signed_in
         except Refused as refused:
             retry = refused.retry and not self.password_typed
             return {'error': str(refused)[:500], 'reason': refused.reason[:300], **({'retry': True} if retry else {}), **self.view(False)}
@@ -327,6 +410,24 @@ class LoginBrowser:
         result.update(self.view(message.get('screenshot', True)))
         return {'result': result}
 
+    def check_still_signed_in(self):
+        """The credential's own site showing a login form (a username box with the password box) or a plain 登录 link
+        means it ended the login. A password box alone does not: signed-in pages have them too (修改密码, confirm to delete)."""
+        if not self.signed_in or vault_checks.origin_of(self.page.url) not in self.credential['origins']:
+            return
+        password, user = self.login_boxes()
+        if (password and user) or self.plain_login_link():
+            self.signed_in = False
+
+    def plain_login_link(self):
+        for handle in self.page.query_selector_all('a, button, [role=button]'):
+            try:
+                if handle.is_visible() and PLAIN_LOGIN_LINK.match(' '.join((handle.inner_text() or '').split())):
+                    return True
+            except Exception:
+                continue
+        return False
+
     def save_if_logged_in(self, start_url):
         cookies = self.context.cookies()
         changed = bool(vault_checks.login_cookies(self.before_login or [], cookies))
@@ -335,6 +436,7 @@ class LoginBrowser:
         origin = vault_checks.origin_of(self.page.url)
         if origin not in self.credential['origins']:
             return False
+        self.signed_in = True
         state = self.context.storage_state()
         made = vault_checks.login_cookies(self.before_login or [], state.get('cookies', []))
         self.before_login = None
