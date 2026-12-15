@@ -145,6 +145,8 @@ export const credentialSchema = z.object({
   source: z.literal('builtin'),
   policy: credentialPolicySchema,
   status: credentialStatusSchema,
+  /** Frozen when its owner was removed from the workspace (§7): the status to go back to if the removal is taken back. */
+  frozenFrom: z.enum(['active', 'signing_up', 'unconfirmed', 'awaiting_acceptance']).optional(),
   /** Goes up whenever the value changes. */
   version: z.number().int().positive(),
   /** The masked username; the whole one is sealed with the value. */
@@ -159,8 +161,6 @@ export const credentialSchema = z.object({
   lastUsedAt: isoDate.optional(),
   /** Set when a value was found where it should not have been (§8): the settings page suggests changing it. */
   rotateSuggested: z.literal(true).optional(),
-  /** Frozen when its owner was removed from the workspace (§7): the status to go back to if the removal is taken back. */
-  frozenFrom: z.enum(['active', 'signing_up', 'unconfirmed', 'awaiting_acceptance']).optional(),
 }).strict();
 export type Credential = z.infer<typeof credentialSchema>;
 
