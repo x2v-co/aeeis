@@ -47,6 +47,10 @@ describe('sandbox host configuration', () => {
     expect(hosts.get('instabox')?.credentialHostName).toBeUndefined();
     // A deployment-wide credential host would give every host the same name: refused, so the config says which host is which.
     expect(() => localToolsConfigSchema.parse({ ...named, sandbox: { ...base.sandbox, ...credentialHost } })).toThrow(/each host/);
+    // Nor may two hosts carry one name: the credential host knows each by its name and address.
+    const twice = { instabox: { ssh: 'instabox-box', ...credentialHost }, vps: { ssh: 'aeeis-sandbox-2', ...credentialHost } };
+    expect(() => localToolsConfigSchema.parse({ ...named, hosts: twice })).toThrow(/same credentialHostName/);
+    expect(() => localToolsConfigSchema.parse({ ...named, hosts: { ...twice, instabox: { ...twice.instabox, credentialHostName: 'instabox' } } })).not.toThrow();
     // Without hosts, the deployment sandbox is the one host and keeps its own.
     expect(hostConfigs(localToolsConfigSchema.parse({ ...base, sandbox: { ...base.sandbox, ...credentialHost } })).get('default')).toMatchObject(credentialHost);
   });

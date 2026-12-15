@@ -67,6 +67,10 @@ export const localToolsConfigSchema = z.object({
   .refine(config => !config.executor || config.sandbox.modelRelay, 'The executor needs sandbox.modelRelay')
   .refine(config => !config.hosts === !config.assign, 'hosts and assign go together')
   .refine(config => !config.hosts || !config.sandbox.credentialHostUrl, 'With hosts, each host that uses saved logins names its own credentialHostUrl and credentialHostName')
+  .refine(config => {
+    const names = Object.values(config.hosts ?? {}).flatMap(host => host.credentialHostName ?? []);
+    return new Set(names).size === names.length;
+  }, 'Two hosts have the same credentialHostName: the credential host cannot tell them apart')
   .refine(config => !config.hosts || !config.assign || [config.assign.default, config.assign.existing ?? config.assign.default, ...Object.values(config.assign.principals)].every(host => host in config.hosts!), 'assign names a host that is not in hosts');
 export type LocalToolsConfig = z.infer<typeof localToolsConfigSchema>;
 const pathInput = z.string().min(1).max(1000);
