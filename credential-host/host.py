@@ -18,6 +18,10 @@ The API's answer carries the person's clicks and keys, which go to the page, a f
 a person may take hours), and in the end whether the person finished or gave up. Only this host calls the API, as for
 everything else: the API never needs a way in here.
 
+`{"session": "new", ...}` starts a login browser for signing up (section 5.6): no credential yet, so it reaches the hosts
+the Run's own computer may reach (the API says which). At `new_credential` the API makes the credential and its
+password; from then on the browser is that credential's, under its id, which the result names in `credentialId`.
+
 `POST /close` with `{"session": ...}` closes that login browser. Browsers idle for AEEIS_LOGIN_BROWSER_IDLE_SECONDS
 close on their own.
 
@@ -50,6 +54,8 @@ import ed25519  # noqa: E402
 PASS_PREFIX = 'aeeis-pass.1'
 PASS_HEADER = 'X-Aeeis-Run-Pass'
 CREDENTIAL_ID = re.compile(r'^cred_[a-f0-9]{32}$')
+# A browser for signing up (section 5.6), under this name until the account exists.
+NEW_SESSION = 'new'
 MAX_BODY = 64 * 1024
 ALIVE_SECONDS = 5
 BROWSE_SECONDS = 180
@@ -153,6 +159,8 @@ class Browser:
         self.lock = threading.Lock()
         self.used = time.monotonic()
         self.credential_version = 1
+        # The credential this browser is for; None while a sign-up has not made one yet (section 5.6).
+        self.credential_id = key[2] if len(key) > 2 and key[2] != NEW_SESSION else None
         self.held_until = 0.0  # time.monotonic() until which a person may still come (section 5.5); not closed as idle
         self.relaying = False
         self.holds = 0  # asks for a person so far; the relay carries on while a newer one is waiting
@@ -260,12 +268,15 @@ class Host:
 
     def browse(self, token, address, body):
         credential_id = body.get('session')
-        if not isinstance(credential_id, str) or not CREDENTIAL_ID.match(credential_id):
-            raise Refusal(400, 'session 要写凭据代号（cred_…）')
+        signing_up = credential_id == NEW_SESSION
+        if not isinstance(credential_id, str) or not (signing_up or CREDENTIAL_ID.match(credential_id)):
+            raise Refusal(400, 'session 要写凭据代号（cred_…），注册新账号写 "new"')
+        if signing_up and any(isinstance(step, dict) and step.get('action') == 'ask_human' for step in body.get('steps') or []):
+            raise Refusal(400, '请人处理要用 new_credential 给的 session（cred_…），不能用 "new"', retry=True)
         try:
             claims = self.admit(token, address)
         except Refusal as refusal:
-            if 'claims' in refusal.extra:
+            if 'claims' in refusal.extra and not signing_up:
                 self.deny(token, credential_id, str(refusal))
             raise
         key = (claims['tenantId'], claims['runId'], credential_id)
@@ -291,6 +302,9 @@ class Host:
                     self.discard(key, browser)
                 elif (answer.get('result') or {}).get('askHuman'):
                     self.hold(key, browser, token, credential_id)
+                elif signing_up and browser.credential_id:
+                    # The account exists now: the browser is that credential's, and the Bot goes on with its id.
+                    self.rekey(key, browser, (key[0], key[1], browser.credential_id))
                 return answer
         raise Refusal(503, '登录浏览器一直在换，稍后再试')
 
@@ -320,7 +334,19 @@ class Host:
                     if self.opening.get(key) is gate:
                         del self.opening[key]
 
+    def rekey(self, key, browser, new_key):
+        with self.lock:
+            if self.browsers.get(key) is browser:
+                del self.browsers[key]
+            replaced = self.browsers.get(new_key)
+            self.browsers[new_key] = browser
+            browser.key = new_key
+        if replaced is not None and replaced is not browser:
+            replaced.kill()
+
     def start(self, token, credential_id, key):
+        if credential_id == NEW_SESSION:
+            return self.start_sign_up(token, key)
         opened = self.api.call('open', token, {'credentialId': credential_id})
         if not opened.get('ok'):
             raise Refusal(409 if opened.get('needsApproval') else 403, opened.get('reason', '不能用这条凭据'), needsApproval=bool(opened.get('needsApproval')))
@@ -328,7 +354,24 @@ class Host:
         # A login is saved under the version it was made with; a password changed meanwhile drops it (API side).
         browser.credential_version = opened['credential']['version']
         try:
-            browser.send({'op': 'open', 'credential': opened['credential'], 'session': opened.get('session'), 'redact': opened.get('redact', [])})
+            browser.send({'op': 'open', 'credential': opened['credential'], 'session': opened.get('session'), 'redact': opened.get('redact', []),
+                # Still signing up (section 5.6): the browser that started it closed before the sign-up was recognised.
+                **({'signUp': opened['signUp']} if isinstance(opened.get('signUp'), dict) else {})})
+            if not browser.receive(time.monotonic() + OPEN_SECONDS).get('ok'):
+                raise Refusal(502, '登录浏览器没打开')
+        except BaseException:
+            browser.kill()
+            raise
+        return browser
+
+    def start_sign_up(self, token, key):
+        """A login browser with no credential yet (section 5.6): it reaches what the Run's own computer may reach."""
+        opened = self.api.call('signup/open', token, {})
+        if not opened.get('ok'):
+            raise Refusal(403, opened.get('reason', '这个 Run 不能注册账号'))
+        browser = Browser(self.command, key)
+        try:
+            browser.send({'op': 'open', 'signUp': {'egress': opened['egress']}})
             if not browser.receive(time.monotonic() + OPEN_SECONDS).get('ok'):
                 raise Refusal(502, '登录浏览器没打开')
         except BaseException:
@@ -337,7 +380,8 @@ class Host:
         return browser
 
     def run(self, browser, token, credential_id, message):
-        """Sends one browse and answers what the browser asks until it is done."""
+        """Sends one browse and answers what the browser asks until it is done. A sign-up's browser gets its
+        credential partway through: every need is answered for the credential it has at that moment."""
         browser.send(message)
         deadline = time.monotonic() + self.browse_seconds
         revoked = False
@@ -350,7 +394,23 @@ class Host:
                 # retry: a step the Bot can change (section 5.2), never once the credential was revoked mid-browse.
                 return {'error': line.get('error', '登录浏览器没做成'), **({'reason': line['reason']} if line.get('reason') else {}),
                     **({'retry': True} if line.get('retry') is True and not revoked else {}),
-                    **{k: line[k] for k in ('url', 'title', 'text', 'screenshot', 'hidden') if k in line}, **({'revoked': True} if revoked else {})}
+                    **{k: line[k] for k in ('url', 'title', 'text', 'screenshot', 'hidden', 'credentialId', 'weakPassword', 'signingUp') if k in line}, **({'revoked': True} if revoked else {})}
+            credential_id = browser.credential_id
+            if credential_id is None and need in ('check', 'report'):
+                # A sign-up before its account exists: nothing to check (the pass and the Run were) or record against.
+                browser.send({'ok': True} if need == 'check' else {})
+                continue
+            if need == 'new_credential':
+                browser.send(self.new_credential(browser, token, line, message.get('url')))
+                continue
+            if need == 'signed_up':
+                done = self.quietly('signup/done', token, {'credentialId': credential_id, 'origin': str(line.get('origin', ''))[:2000],
+                    'hosts': [str(h)[:253] for h in (line.get('hosts') or [])][:200]})
+                browser.send({'ok': True, 'credential': done['credential'], **({'suggested': done['suggested']} if done.get('suggested') else {})} if done.get('ok') else {'reason': done.get('reason', '没记上')})
+                continue
+            if credential_id is None:
+                browser.send({'error': '还没有凭据'})
+                continue
             if need == 'check':
                 decision = self.api.call('check', token, {'credentialId': credential_id})
                 revoked = revoked or not decision.get('ok')
@@ -371,6 +431,23 @@ class Host:
                 browser.send({})
             else:
                 browser.send({'error': 'unknown need'})
+
+    def new_credential(self, browser, token, line, asked=None):
+        """The API makes the credential and its password (section 5.6). The password comes back only for this browser's
+        redaction table; the page gets it through `fill`, like any saved one."""
+        if browser.credential_id is not None:
+            return {'reason': '这个登录浏览器已经注册过一个账号了：再注册一个，用新的 session "new"'}
+        try:
+            made = self.api.call('signup/create', token, {'label': str(line.get('label', ''))[:200], 'username': str(line.get('username', ''))[:400],
+                'origin': str(line.get('origin', ''))[:2000], **({'asked': asked[:2000]} if isinstance(asked, str) and asked else {}),
+                **({'rules': line['rules']} if isinstance(line.get('rules'), dict) else {})})
+        except Refusal as refusal:
+            return {'reason': str(refusal)}
+        if not made.get('ok'):
+            return {'reason': made.get('reason', '没能建这个账号')}
+        browser.credential_id = made['credential']['id']
+        browser.credential_version = made['credential']['version']
+        return {'credential': made['credential'], 'redact': made.get('redact', []), **({'weakPassword': True} if made.get('weakPassword') else {})}
 
     def quietly(self, path, token, body):
         try:

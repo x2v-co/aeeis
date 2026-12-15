@@ -59,6 +59,26 @@ export function browserSession(toolId: string, input: unknown): string | undefin
   return typeof session === 'string' ? session : undefined;
 }
 
+/** §5.6: the action ref of a sign-up card, e.g. `signup:example.com`. Never kept in a standing list: each is asked. */
+export const SIGN_UP_REF_PREFIX = 'signup:';
+export const signUpRef = (host: string): string => `${SIGN_UP_REF_PREFIX}${host}`;
+export const isSignUpRef = (ref: string): boolean => ref.startsWith(SIGN_UP_REF_PREFIX);
+
+/** §5.6: the site and username of a `browser` call that signs up (session "new" with a new_credential step), if it is one. */
+export function signUpOf(toolId: string, input: unknown): { host: string; username: string } | undefined {
+  if (browserSession(toolId, input) !== 'new') return undefined;
+  const { url, steps } = input as { url?: unknown; steps?: unknown };
+  const step = Array.isArray(steps) ? steps.find(item => item && typeof item === 'object' && (item as { action?: unknown }).action === 'new_credential') as { username?: unknown } | undefined : undefined;
+  if (!step) return undefined;
+  let host = '';
+  try { host = typeof url === 'string' ? new URL(url).host : ''; } catch { host = ''; }
+  return { host: host || '这个网站', username: String(step.username ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 100) };
+}
+/** The card's words. The username is the model's, shown as given, so the owner sees what will go to the site. */
+export function signUpReason(signUp: { host: string; username: string }): string {
+  return `这个 Bot 想在 ${signUp.host} 注册账号${signUp.username ? ` ${signUp.username}` : ''}\n密码由登录浏览器生成，存进你的「密码与登录」，Bot 和模型都看不到。批准只给这一次注册。`;
+}
+
 export function credentialRef(id: string): string { return `${CREDENTIAL_REF_PREFIX}${id}`; }
 export function credentialOfRef(ref: string): string | undefined {
   const id = ref.startsWith(CREDENTIAL_REF_PREFIX) ? ref.slice(CREDENTIAL_REF_PREFIX.length) : undefined;
