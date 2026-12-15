@@ -3130,7 +3130,7 @@ export class AgentEngine {
           if (observation.tool !== decision.toolId) return false;
           const receiptId = (observation.result as { receiptId?: string } | null)?.receiptId;
           const receipt = current.toolReceipts.find(receipt => receipt.receiptId === receiptId);
-          if (receipt?.status !== 'completed' || receipt.authorization?.decision !== 'authorized' || receipt.authorization.toolVersion !== decision.toolVersion
+          if (receipt?.status !== 'completed' || receipt.authorization?.decision !== 'authorized' || receipt.authorization.toolVersion !== (current.approvedTools?.find(tool => tool.id === decision.toolId)?.version ?? decision.toolVersion)
             || receipt.authorization.taskId !== node.id || receipt.authorization.toolId !== decision.toolId) return false;
           try { return digest(JSON.parse(observation.argument)) === digest(decision.input); } catch { return false; }
         });
@@ -3286,22 +3286,19 @@ export class AgentEngine {
           return;
         }
         if (approved.version !== decision.toolVersion) {
-          // Asking for an approved tool with a wrong version is a slip, and should not end work that is going well.
-          const message = `Nothing was run: call ${approved.id} as a capability with toolVersion "${approved.version}".`;
-          this.assertRecoverableFailureBudget(current, node.id, message);
-          live.observations.push({ tool: decision.toolId, argument: String(decision.toolVersion ?? '').slice(0, 200), result: { error: { recoverable: true, errorCode: 'tool_version_mismatch', message } } });
-          event(current, 'tool.failed_recoverable', { taskId: node.id, toolId: decision.toolId, errorCode: 'tool_version_mismatch', message });
-          return;
+          // A wrong version for an approved tool is a slip (models asked for browser "1" when "3" was approved in every
+          // saved-login test Run of 2026-12-14/15): run the approved version, the only one this Run may use, and note it.
+          event(current, 'tool.version_corrected', { taskId: node.id, toolId: decision.toolId, requestedVersion: String(decision.toolVersion ?? '').slice(0, 100), toolVersion: approved.version });
         }
         const modelCall = current.calls.at(-1)!;
         current.pendingTool = {
-          toolId: decision.toolId, toolVersion: decision.toolVersion, taskId: node.id, purpose: decision.purpose,
+          toolId: decision.toolId, toolVersion: approved.version, taskId: node.id, purpose: decision.purpose,
           input: decision.input, capabilityGrant: 'run:' + current.id + ':' + decision.toolId, idempotencyKey: current.id + ':' + modelCall.id + ':' + decision.toolId,
           timeoutMs: 60_000, requestedAt: now(),
         };
-        event(current, 'tool.requested', { taskId: node.id, toolId: decision.toolId, toolVersion: decision.toolVersion, idempotencyKey: current.pendingTool.idempotencyKey });
+        event(current, 'tool.requested', { taskId: node.id, toolId: decision.toolId, toolVersion: approved.version, idempotencyKey: current.pendingTool.idempotencyKey });
         const outward = this.tools?.outwardAction?.(decision.toolId, decision.input);
-        const verdict = gateExternalAction(current, live, { kind: 'tool', id: decision.toolId, version: decision.toolVersion, capabilities: approved.capabilities, scope: outward?.scope }, { taskId: node.id, idempotencyKey: current.pendingTool.idempotencyKey, input: decision.input, summary: outward?.summary });
+        const verdict = gateExternalAction(current, live, { kind: 'tool', id: decision.toolId, version: approved.version, capabilities: approved.capabilities, scope: outward?.scope }, { taskId: node.id, idempotencyKey: current.pendingTool.idempotencyKey, input: decision.input, summary: outward?.summary });
         if (verdict.decision === 'refuse') {
           delete current.pendingTool;
           this.assertRecoverableFailureBudget(current, node.id, 'External tool was refused by the owner action policy');

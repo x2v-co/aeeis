@@ -1038,6 +1038,36 @@ describe('AEEIS runtime', () => {
     await repo.close();
   });
 
+  it('runs the approved version when the model asks for an approved tool with another version', async () => {
+    const repo = await repository();
+    // Models slipped here on 2026-12-14/15, asking for browser "1" when "3" was approved; that ran nothing and cost a retry.
+    class WrongVersionFixture extends CapabilityFixture {
+      override async complete(request: ModelRequest) {
+        const answer = await super.complete(request);
+        const value = answer.value as { type?: string; toolVersion?: string };
+        return value.type === 'capability' ? { value: { ...value, toolVersion: '3' } } : answer;
+      }
+    }
+    const tools = new CapabilityGateway();
+    const engine = new AgentEngine(repo, { model: new WrongVersionFixture(), tools });
+    const run = await engine.create({ goal: 'Check service status', allowedTools: ['fixture.lookup'], materials: [] });
+    expect(await engine.advance(run.id)).toBe('needs_approval');
+    let current = await repo.get(run.id);
+    await engine.command(run.id, 'approve', { planHash: current.plans[0]!.hash, planVersion: current.plans[0]!.version });
+    for (let i = 0; i < 20; i++) {
+      const status = await engine.advance(run.id);
+      if (status === 'succeeded' || status === 'failed') break;
+    }
+    current = await repo.get(run.id);
+    expect(current.status).toBe('succeeded');
+    expect(tools.requests).toHaveLength(1);
+    expect(tools.requests[0]).toMatchObject({ toolId: 'fixture.lookup', toolVersion: '1' });
+    expect(current.toolReceipts[0]?.authorization).toMatchObject({ decision: 'authorized', toolId: 'fixture.lookup', toolVersion: '1' });
+    expect(current.events.find(item => item.type === 'tool.version_corrected')?.data).toMatchObject({ toolId: 'fixture.lookup', requestedVersion: '3', toolVersion: '1' });
+    expect(current.events.some(item => item.type === 'tool.failed_recoverable')).toBe(false);
+    await repo.close();
+  });
+
   it('denies a capability that was not approved for the run', async () => {
     const repo = await repository();
     const engine = new AgentEngine(repo, { model: new CapabilityFixture(), tools: new CapabilityGateway() });
