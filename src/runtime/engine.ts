@@ -191,8 +191,13 @@ function holdActionForOwner(current: AgentRun, reason: string): void {
   else if (current.status === 'paused') current.resumeStatus = 'needs_approval';
   event(current, 'action.approval_requested', { taskId: pending.taskId, ref: pending.ref, idempotencyKey: pending.idempotencyKey, rule: 'auto', reason });
 }
-// A reason past 500 characters is shortened rather than thrown away: the judgment itself is still usable.
-const actionReviewSchema = z.object({ allow: z.boolean(), reason: z.string().trim().min(1).transform(reason => reason.length > 500 ? `${reason.slice(0, 499)}…` : reason) }).strict();
+// A reason past 500 characters is shortened rather than thrown away: the judgment itself is still usable. Cut by
+// characters, not UTF-16 units, so an emoji at the cut is never left half (a lone surrogate jsonb refuses).
+function shortReason(reason: string): string {
+  const characters = Array.from(reason);
+  return characters.length > 500 ? `${characters.slice(0, 499).join('')}…` : reason;
+}
+const actionReviewSchema = z.object({ allow: z.boolean(), reason: z.string().trim().min(1).transform(shortReason) }).strict();
 /** Room for the action review's answer. 300 was too little: a Chinese reason, plus the reasoning tokens some models count
  * against the limit, could run out even after the one doubled retry, and the action went to the owner as 「审批模型出错」. */
 export const ACTION_REVIEW_MAX_TOKENS = 1500;

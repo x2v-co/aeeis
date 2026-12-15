@@ -167,6 +167,18 @@ describe('action approval in the engine', () => {
     expect(finished.actionApproval!.reason!.endsWith('…')).toBe(true);
   });
 
+  it('never leaves half an emoji where a long reason is cut', async () => {
+    // 498 letters, then emoji: a cut by UTF-16 units at 499 would split the first one.
+    const h = harness(['write'], { judge: () => ({ allow: true, reason: `${'a'.repeat(498)}${'🙂'.repeat(10)}` }) });
+    const run = await h.engine.create({ goal: 'Publish the release note', allowedTools: ['publish'], materials: h.materials, executionReview: 'auto' });
+    await h.settle(run.id);
+    if ((await h.repository.get(run.id)).status === 'needs_approval') await h.approvePlan(run.id);
+    expect(await h.settle(run.id)).toBe('succeeded');
+    const reason = (await h.repository.get(run.id)).actionApproval!.reason!;
+    expect(reason).toBe(`${'a'.repeat(498)}🙂…`);
+    expect(reason.isWellFormed()).toBe(true);
+  });
+
   it.each([
     ['says no', () => ({ allow: false, reason: 'This sends a public post' }), 'This sends a public post'],
     ['answers in the wrong shape', () => ({ maybe: true }), '没有给出可用的判断'],
