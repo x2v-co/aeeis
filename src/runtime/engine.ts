@@ -171,6 +171,14 @@ function gateExternalAction(current: AgentRun, live: Step, candidate: ActionCand
   event(current, 'action.refused', { taskId: pending.taskId, ref, rule: verdict.rule, reason: verdict.reason });
   return verdict;
 }
+/**
+ * The approved tool a capability call means: the exact id and version when approved, else the only approved version of
+ * that id (a wrong version is a slip). Undefined when the id is not approved, or several versions are and none matches.
+ */
+function approvedToolFor(run: AgentRun, toolId: string, toolVersion: unknown): NonNullable<AgentRun['approvedTools']>[number] | undefined {
+  const versions = (run.approvedTools ?? []).filter(tool => tool.id === toolId);
+  return versions.find(tool => tool.version === toolVersion) ?? (versions.length === 1 ? versions[0] : undefined);
+}
 /** True once output from an external tool that reads or reaches the network, or from an external agent, has
  * reached this Run. AEEIS's own built-in tools and write-only tools do not count. */
 function externalTextReceived(run: AgentRun): boolean {
@@ -183,14 +191,6 @@ function externalTextReceived(run: AgentRun): boolean {
   });
 }
 /** Asks the owner instead: used when the approval model is unavailable, unsure, or says no. */
-/**
- * The approved tool a capability call means: the exact id and version when approved, else the only approved version of
- * that id (a wrong version is a slip). Undefined when the id is not approved, or several versions are and none matches.
- */
-function approvedToolFor(run: AgentRun, toolId: string, toolVersion: unknown): NonNullable<AgentRun['approvedTools']>[number] | undefined {
-  const versions = (run.approvedTools ?? []).filter(tool => tool.id === toolId);
-  return versions.find(tool => tool.version === toolVersion) ?? (versions.length === 1 ? versions[0] : undefined);
-}
 function holdActionForOwner(current: AgentRun, reason: string): void {
   const pending = current.actionApproval;
   if (pending?.status !== 'judging') return;
