@@ -141,6 +141,32 @@ export class RunScanIdleGate {
   get clock(): number { return this.now(); }
 }
 
+/** Work keyed by something (an owner's boards) that a scanner's batches ask
+ * for: done again only when a batch carries an event newer than the last time
+ * it was done. A full re-read (a replay, a restart) delivers every Run again
+ * in hundreds of batches, and rebuilding an owner's boards for each of them
+ * loaded every task's Run in full thousands of times (2026-12-15: ~25,000 Run
+ * reads, 17 minutes at a full core, every 30 minutes). The batch's own events
+ * decide, not change notices: the scanner can read a change before its notice
+ * arrives, and a lost notice is tolerated by design. `slackMs` covers clock
+ * differences between the processes that stamp events. */
+export class RunScanDoneSince {
+  private readonly done = new Map<string, number>();
+  constructor(private readonly now: () => number = Date.now, private readonly slackMs = 10_000, private readonly maxKeys = 10_000) {}
+  /** `newestEventAt`: the newest event time (ms) in the batch for this key; unknown means do it. */
+  async run(key: string, newestEventAt: number | undefined, work: () => Promise<void>): Promise<boolean> {
+    const last = this.done.get(key);
+    if (last !== undefined && newestEventAt !== undefined && Number.isFinite(newestEventAt) && newestEventAt < last - this.slackMs) return false;
+    // Taken before the work: an event stamped while it runs is newer, so it is done again.
+    const started = this.now();
+    await work();
+    this.done.delete(key);
+    this.done.set(key, started);
+    if (this.done.size > this.maxKeys) this.done.delete(this.done.keys().next().value!);
+    return true;
+  }
+}
+
 export interface RunScanIdlePassOptions {
   /** How long to rest after a quiet whole pass; defaults to the gate's rest. */
   restMs?: number;

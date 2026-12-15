@@ -75,7 +75,7 @@ import { HermesDebateIngress, hermesDebateRouteSchema } from './hermes-debate-in
 import { CollaborationTriggerService, FileCollaborationTriggerStore, PostgresCollaborationTriggerStore } from './collaboration-triggers.js';
 import { CollaborationTriggerPump } from './collaboration-trigger-pump.js';
 import { RsiProposalPump } from './rsi-proposal-pump.js';
-import { RunEventScanner, FileRunScanCursorStore, PostgresRunScanCursorStore, RunScanIdleGate, RunScanIdlePass, type RunScanCursorStore } from './run-scan-cursor.js';
+import { RunEventScanner, FileRunScanCursorStore, PostgresRunScanCursorStore, RunScanIdleGate, RunScanIdlePass, RunScanDoneSince, type RunScanCursorStore } from './run-scan-cursor.js';
 import { FileRsiProposalClaimStore, PostgresRsiProposalClaimStore, type RsiProposalClaimStore } from './rsi-proposal-claims.js';
 import { DurableRsiProposalSynthesis, HttpRsiProposalSynthesizer } from './rsi-proposal-synthesizer.js';
 import { defaultRsiEvaluationSuite, RsiAutomationPump, type RsiAutomationOptions } from './rsi-automation.js';
@@ -980,13 +980,23 @@ try {
   if (!Number.isInteger(boardRecoveryRestMs) || boardRecoveryRestMs < 1000 || boardRecoveryRestMs > 86_400_000) throw new Error('AEEIS_BOARD_RECOVERY_REST_MS must be between 1000 and 86400000 milliseconds');
   const boardScanPass = new RunScanIdlePass(runScanIdle, { restMs: boardRecoveryRestMs, wakeOnChange: false });
   const boardRecoveryPass = new RunScanIdlePass(runScanIdle, { restMs: boardRecoveryRestMs, wakeOnChange: false });
+  const boardRecovered = new RunScanDoneSince();
   let boardWork: Promise<void> | undefined;
   const boardPump = () => {
     if (boardWork) return boardWork;
     boardWork = (async () => {
       const batch = await boardScanner.batch(100);
-      const scopes = new Map(batch.entries.map(({ run }) => [JSON.stringify([run.tenantId ?? 'local',run.owner]),{ tenantId: run.tenantId ?? 'local',owner: run.owner }]));
-      for (const scope of scopes.values()) await app.aeeisBoardRecover?.(scope);
+      const scopes = new Map<string, { scope: { tenantId: string; owner: string }; newest: number | undefined }>();
+      for (const { run, event } of batch.entries) {
+        const key = JSON.stringify([run.tenantId ?? 'local',run.owner]);
+        const at = Date.parse(event.at);
+        const seen = scopes.get(key);
+        const newest = !Number.isFinite(at) || (seen && seen.newest === undefined) ? undefined : Math.max(at, seen?.newest ?? at);
+        scopes.set(key, { scope: { tenantId: run.tenantId ?? 'local',owner: run.owner }, newest });
+      }
+      // Only for events newer than the owner's last rebuild: a full re-read delivers every old event again in
+      // hundreds of batches, and each rebuild loads every task's Run in full.
+      for (const [key, { scope, newest }] of scopes) await boardRecovered.run(key, newest, async () => { await app.aeeisBoardRecover?.(scope); });
       // The relation scan and board recovery read every conversation and Room
       // board in full; they rest with the Run scanners while nothing changes.
       await boardScanPass.run(async () => await app.aeeisBoardScan?.() ?? true);
