@@ -9,7 +9,7 @@ import { remoteToolGateway } from './toolkit-config.js';
 import { RoutedAgentTransport, ensureExecutorAdmitted, executorCard } from './executor.js';
 import { resolveToolDefaults } from './tool-defaults.js';
 import { collaborationPricesSchema, type CollaborationPrices } from './collaboration-budget.js';
-import { FileRunRepository, PostgresRunRepository } from './runtime/repository.js';
+import { FileRunRepository, NotFound, PostgresRunRepository } from './runtime/repository.js';
 import { AgentpayModelAdapter, HttpModelAdapter, modelTransportConfig } from './runtime/model.js';
 import { AgentEngine, digest } from './runtime/engine.js';
 import { executionLimitsConfig } from './runtime/execution-limits.js';
@@ -377,6 +377,11 @@ personalMemories.usage = memoryUsageStore;
 // Stage 6a: the credential vault. On only with PostgreSQL and AEEIS_VAULT_KEY_FILE; otherwise settings say why.
 const credentialSetup = await vaultFromEnv(vaultEnvironment, {
   ownedBotIds: async scope => (await ownedBots.list(scope)).filter(bot => !bot.retiredAt && bot.owner === scope.owner && bot.tenantId === scope.tenantId).map(bot => bot.id),
+  // §5.6: a sign-up whose Run is over (or gone) shows as unconfirmed. Any other read error leaves it as it is.
+  runEnded: async (tenantId, runId) => {
+    const run = await withTenantScope(tenantId, () => repository.get(runId)).catch(error => { if (error instanceof NotFound) return undefined; throw error; });
+    return !run || ['succeeded', 'failed', 'cancelled', 'unknown'].includes(run.status);
+  },
 });
 if (credentialSetup.vault) console.log(JSON.stringify({ protocol: 'aeeis-credential-vault/1', enabled: true }));
 // Stage 6a-2: the credential host's way in. It needs the vault, the pass key and the host's token; the public key is
@@ -392,6 +397,8 @@ const credentialHost = credentialSetup.vault && runPassSigner && credentialHostE
     return Boolean(run && !FINISHED_RUN.has(run.status));
   },
   renewPass: ({ iat: _iat, exp: _exp, ...subject }: RunPassClaims) => runPassSigner.sign(subject),
+  // §5.6: a sign-up's login browser reaches what the Run's own computer may reach, until the account exists.
+  signUpEgress: async (claims: RunPassClaims) => localToolkit?.signUpEgress(claims.runId),
 } : undefined;
 if (credentialHost) console.log(JSON.stringify({ protocol: 'aeeis-credential-host-api/1', enabled: true, runPassPublicKey: runPassSigner!.publicKeyBase64() }));
 // People already on the list are active members, and a listed operator is an administrator.

@@ -121,6 +121,35 @@ describe('browser with a saved login', () => {
     execute.mockResolvedValueOnce({ status: 'failed', output: { error: 'x', errorCode: 'rate_limited' }, files: null } as any);
     expect((await call({ session, steps: [] }, 3)).receipt.errorCode).toBe('tool_failed');
   });
+
+  it('signs up (§5.6) only from session "new" on a page this Run may open, with one new_credential and nothing a saved login does', async () => {
+    await load({ ...proxied, egressHosts: ['example.com', '*.example.com'] });
+    gateway.issueRunPass = async () => 'aeeis-pass.1.claims.sig';
+    const execute = vi.spyOn(DockerSandbox.prototype, 'execute').mockResolvedValue({ status: 'completed', output: { credentialId: session, signedUp: false }, files: null } as any);
+    const step = { action: 'new_credential', label: 'Example', username: 'bot-demo@example.org', selector: '#password', confirmSelector: '#password2' };
+    const signUp = { session: 'new', url: 'https://signup.example.com/join', steps: [{ action: 'type', selector: '#email', text: 'bot-demo@example.org' }, step, { action: 'click', selector: '[type=submit]' }] };
+    expect((await call(signUp)).status).toBe('completed');
+    expect(execute.mock.calls[0]![2]).toMatchObject({ session: 'new', steps: [{ action: 'type' }, { action: 'new_credential', username: 'bot-demo@example.org' }, { action: 'click' }] });
+    expect(execute.mock.calls[0]!.at(-1)).toBe('aeeis-pass.1.claims.sig');
+    let n = 2;
+    const refused = async (input: unknown) => {
+      const result = await call(input, n++);
+      expect(result).toMatchObject({ status: 'failed', receipt: { errorCode: 'invalid_input' } });
+      return (result.output as { error: string }).error;
+    };
+    // Only what the Run itself may open.
+    expect(await refused({ ...signUp, url: 'https://github.com/join' })).toContain('github.com is not in the sandbox');
+    expect(await refused({ session: 'new', steps: [step] })).toContain('give the sign-up page as url');
+    expect(await refused({ ...signUp, steps: [step, step] })).toContain('one new_credential per call');
+    expect(await refused({ session, steps: [step] })).toContain('new_credential needs session "new"');
+    expect(await refused({ url: 'https://signup.example.com/', steps: [step] })).toContain('new_credential needs session "new"');
+    expect(await refused({ ...signUp, steps: [{ action: 'ask_human', kind: 'email', reason: '' }] })).toContain('the session it returns');
+    expect(await refused({ ...signUp, steps: [{ action: 'fill_credential', field: 'password', selector: '#p' }] })).toContain('the session it returns');
+    expect(await refused({ ...signUp, session: 'newer' })).toContain('"new" to sign up');
+    expect(await refused({ ...signUp, steps: [{ ...step, rules: { colour: 'red' } }] })).toContain('Invalid tool arguments');
+    expect((await call({ ...signUp, steps: [{ ...step, rules: { maxLength: 12, symbols: false } }] }, n++)).status).toBe('completed');
+    expect(execute).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('arguments that do not fit any local tool', () => {

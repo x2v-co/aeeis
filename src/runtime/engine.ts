@@ -54,7 +54,7 @@ import { isSourceReadTool, isSourceTool, isStructuredSourceTool, isPdfTool } fro
 import { boundedExecutorInput, boundedObservations, receiptsWithEarlierResults } from './prompt-context.js';
 /** Source reads in the reviewer's input keep their earlier budget; the larger observation budget is for web evidence. */
 const REVIEW_SOURCE_OBSERVATION_CHARS = 10_000;
-import { approvalReason, browserSession, credentialOfRef, credentialRef, credentialsGuidance, CREDENTIALS_LIST_TOOL, runUseContext, type RunCredentialPort } from './run-credentials.js';
+import { approvalReason, browserSession, credentialOfRef, credentialRef, credentialsGuidance, CREDENTIALS_LIST_TOOL, isSignUpRef, runUseContext, signUpOf, signUpReason, signUpRef, type RunCredentialPort } from './run-credentials.js';
 import type { RunUseContext } from '../credential-vault.js';
 import { acceptWorkingSummary, captureWorkingOriginals, compactionInput, compactionSystem, isContextTool, lookupWorkingMemory, memoryRecallGuidance, WorkingMemoryLookupRejected, manifestCurrent, newWorkingMemory, prepareWorkingManifest, workingMemoryGuidance, workingMemoryInput, workingObservations, workingDependencies, workingOriginalIds, WORKING_MEMORY_LIMITS, type WorkingManifest } from './working-memory.js';
 import { executionLimitReason, executionLimitsSchema, nodeModelCalls, runSourceReadUsage, sourceReadUsage, type ExecutionLimits } from './execution-limits.js';
@@ -1923,15 +1923,17 @@ export class AgentEngine {
         // on every Run takes only 「只允许这一次」.
         // The decision recorded is what was granted: 「允许」 on such a credential is kept as 'once'.
         const credential = credentialOfRef(pending.ref);
+        // §5.6: a sign-up is answered for this one call; it never joins the owner's standing lists.
+        const signUp = isSignUpRef(pending.ref);
         const granted = credential && approved ? await this.recordCredentialGrant(run, credential, input.decision === 'always' ? 'lasting' : 'run') : undefined;
-        const decision = granted ? (granted === 'lasting' ? 'always' : 'once') : input.decision;
-        const policy = credential ? undefined : withActionDecision(run.actionPolicy, pending.ref, input.decision);
+        const decision = granted ? (granted === 'lasting' ? 'always' : 'once') : signUp ? (approved ? 'once' : 'deny') : input.decision;
+        const policy = credential || signUp ? undefined : withActionDecision(run.actionPolicy, pending.ref, input.decision);
         if (policy) run.actionPolicy = policy;
         run.actionApproval = { ...pending, status: approved ? 'approved' : 'denied', decision, actor: run.owner, decidedAt: now() };
         if (!approved) {
           if (pending.kind === 'tool') delete run.pendingTool; else delete run.pendingDelegation;
-          const toolId = credential ? 'browser' : pending.kind === 'tool' ? pending.ref.split('@')[0]! : 'delegate';
-          const declined = credential ? `The owner did not allow this Bot to use the saved login ${credential}` : `The owner declined ${pending.ref}`;
+          const toolId = credential || signUp ? 'browser' : pending.kind === 'tool' ? pending.ref.split('@')[0]! : 'delegate';
+          const declined = credential ? `The owner did not allow this Bot to use the saved login ${credential}` : signUp ? `The owner did not allow signing up on ${pending.ref.slice('signup:'.length)}` : `The owner declined ${pending.ref}`;
           run.steps.find(step => step.taskId === pending.taskId)?.observations.push({ tool: toolId, argument: pending.ref, result: { error: { recoverable: true, errorCode: 'action_declined', message: `${declined}. Nothing was run. Continue without it, or finish with explicit limitations.` } } });
         }
         run.status = 'running';
@@ -2056,7 +2058,7 @@ export class AgentEngine {
     }, scope);
     // "Always" and "block" also become the owner's standing lists, so the next Run starts with them.
     // The Run's own copy was already widened above; other Runs keep the copy they froze.
-    if (action === 'approve-action' && this.actionPolicies && !credentialOfRef(result.actionApproval?.ref ?? '') && (result.actionApproval?.decision === 'always' || result.actionApproval?.decision === 'block') && result.actionApproval.actor === result.owner) {
+    if (action === 'approve-action' && this.actionPolicies && !credentialOfRef(result.actionApproval?.ref ?? '') && !isSignUpRef(result.actionApproval?.ref ?? '') && (result.actionApproval?.decision === 'always' || result.actionApproval?.decision === 'block') && result.actionApproval.actor === result.owner) {
       await this.actionPolicies.change({ owner: result.owner, tenantId: result.tenantId ?? 'local' }, { add: { list: result.actionApproval.decision === 'always' ? 'allow' : 'block', ref: result.actionApproval.ref } });
     }
     await this.syncDomainState(result);
@@ -3834,6 +3836,37 @@ export class AgentEngine {
     });
     return false;
   }
+  /**
+   * §5.6: a call that signs up (session "new" with new_credential). Signing up acts outside the Run (terms accepted, an
+   * email handed over): unless this Bot may act on its own (auto, yolo), the owner says yes to this one call first.
+   */
+  private async signUpGate(run: AgentRun, pending: NonNullable<AgentRun['pendingTool']>): Promise<boolean> {
+    const still = (current: AgentRun) => current.pendingTool?.idempotencyKey === pending.idempotencyKey && !current.pendingTool.executionToken && runnable.has(current.status);
+    if (!this.credentials || !await this.savedLogins(run)) {
+      await this.repository.mutate(run.id, current => {
+        if (!still(current)) return;
+        delete current.pendingTool;
+        const message = 'Nothing was run: this Run cannot sign up for accounts. Continue without one, or finish with explicit limitations.';
+        current.steps.find(step => step.taskId === pending.taskId)?.observations.push({ tool: pending.toolId, argument: 'session new', result: { error: { recoverable: true, errorCode: 'credentials_unavailable', message } } });
+        event(current, 'tool.failed_recoverable', { taskId: pending.taskId, toolId: pending.toolId, errorCode: 'credentials_unavailable', message });
+      });
+      return false;
+    }
+    const signUp = signUpOf(pending.toolId, pending.input);
+    // Browsing in a new login browser before new_credential does nothing the Run's own browser could not.
+    if (!signUp || run.executionReview === 'auto' || run.executionReview === 'yolo') return true;
+    const ref = signUpRef(signUp.host);
+    const answered = run.actionApproval;
+    if (answered?.status === 'approved' && answered.ref === ref && answered.idempotencyKey === pending.idempotencyKey) return true;
+    await this.repository.mutate(run.id, current => {
+      if (!still(current)) return;
+      const reason = signUpReason(signUp);
+      current.actionApproval = { status: 'pending', kind: 'tool', ref, taskId: pending.taskId, idempotencyKey: pending.idempotencyKey, inputHash: digest(pending.input ?? null), reason, requestedAt: now() };
+      current.status = 'needs_approval';
+      event(current, 'action.approval_requested', { taskId: pending.taskId, ref, idempotencyKey: pending.idempotencyKey, rule: 'sign_up', reason });
+    });
+    return false;
+  }
   private async executePendingTool(run: AgentRun): Promise<void> {
     let pending = run.pendingTool;
     if (!pending) return;
@@ -3857,7 +3890,7 @@ export class AgentEngine {
       });
       return;
     }
-    if (session && !await this.credentialGate(run, initialPending, session)) return;
+    if (session === 'new' ? !await this.signUpGate(run, initialPending) : session && !await this.credentialGate(run, initialPending, session)) return;
     const executionToken = randomUUID();
     let claimed = false;
     await this.repository.mutate(run.id, current => {

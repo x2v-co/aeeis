@@ -1456,6 +1456,15 @@ export function buildApp(options: Options) {
     try { await vault().clearSessions(conversationScope(request), request.params.id); return reply.code(204).send(); }
     catch (error) { return credentialFailure(reply, error); }
   });
+  // §5.6: 「留下」 on a sign-up nobody confirmed, and 「加上」 for a site a sign-up ended on.
+  app.post<{ Params: { id: string } }>('/api/credentials/:id/keep', { bodyLimit: 1024 }, async (request, reply) => {
+    try { return await vault().keep(conversationScope(request), request.params.id); }
+    catch (error) { return credentialFailure(reply, error); }
+  });
+  app.post<{ Params: { id: string } }>('/api/credentials/:id/origins', { bodyLimit: 4 * 1024 }, async (request, reply) => {
+    try { return await vault().addSuggestedOrigin(conversationScope(request), request.params.id, request.body); }
+    catch (error) { return credentialFailure(reply, error); }
+  });
   app.get<{ Params: { id: string } }>('/api/credentials/:id/uses', async (request, reply) => {
     try {
       const query = z.object({ limit: z.coerce.number().int().min(1).max(200).optional() }).strict().parse(request.query ?? {});
@@ -1853,6 +1862,16 @@ export function buildApp(options: Options) {
     if (channelBoard) for (const hold of await channelBoard.holdings(scope.owner, scope.tenantId)) {
       if (!hold.blocked) continue;
       messages.push({ kind: 'blocked', roomId: hold.roomId, key: `block:${hold.roomId}:${hold.conversationId}:${hold.taskId}:${hold.blockedAt ?? ''}`, url: `/#room=${encodeURIComponent(hold.roomId)}`, title: `阻塞：${clip(hold.title ?? '频道里的事', 60)}`, body: clip(`${hold.blocked}${hold.roomTitle ? ` · ${hold.roomTitle}` : ''}`, 160) });
+    }
+    // Credential vault §5.6: a Bot's sign-up ended on a site that is not the account's. It stays unused until the owner says 「加上」.
+    // A failed read fails this scan, like every other read here: an empty list would make the pump send the same push again.
+    const signUpVault = options.credentials && 'vault' in options.credentials ? options.credentials.vault : undefined;
+    if (signUpVault) for (const credential of await signUpVault.list({ owner: scope.owner, tenantId: scope.tenantId })) {
+      if (credential.status === 'frozen') continue;
+      for (const origin of credential.suggestedOrigins ?? []) {
+        messages.push({ kind: 'credential_site', key: `credential-site:${credential.id}:${origin}`, url: '/#settings=logins', title: `「${clip(credential.label, 40)}」注册时到了另一个网站`,
+          body: clip(`${new URL(origin).host} 不在这个账号的网站里，Bot 现在不能在那里登录。要用的话，在设置的「密码与登录」里点「加上」。`, 160) });
+      }
     }
     return messages;
   };

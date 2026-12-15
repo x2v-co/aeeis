@@ -84,6 +84,7 @@
     "pdf-lib": "^1.17.1",
     "pg": "^8.23.0",
     "secure-json-parse": "4.1.0",
+    "tldts": "7.4.16",
     "zod": "4.6.5"
   },
   "overrides": {
