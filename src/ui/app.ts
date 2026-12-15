@@ -1826,7 +1826,7 @@ interface CredentialRow {
   id: string; label: string; kind: string; origins: string[]; auxiliaryHosts: string[];
   status: 'active' | 'signing_up' | 'unconfirmed' | 'awaiting_acceptance' | 'frozen';
   policy: { bots: string[]; rooms: string[]; approval: 'first_use' | 'each_run' | 'auto'; blockedPaths: string[] };
-  usernameHint: string; hasTotp: boolean; createdAt: string; updatedAt: string; lastUsedAt?: string; rotateSuggested?: true;
+  usernameHint: string; hasTotp: boolean; createdAt: string; updatedAt: string; lastUsedAt?: string; rotateSuggested?: true; fillLimited?: { at: string; runId: string };
 }
 interface CredentialGrantRow { id: string; botId: string; roomId: string | null; scope: 'lasting' | 'run'; runId?: string; grantedAt: string; revokedAt?: string; revokedReason?: string }
 interface CredentialUseRow { action: string; actor: string; runId?: string; botId?: string; origin?: string; field?: string; outcome: 'ok' | 'denied' | 'failed'; reason?: string; at: string }
@@ -2090,6 +2090,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
       const tags = element('span', '', 'member-tags');
       if (credential.status !== 'active') tags.append(memberTag(CREDENTIAL_STATUS[credential.status] ?? credential.status, 'pending'));
       if (credential.rotateSuggested) tags.append(memberTag('建议换密码', 'pending'));
+      if (credential.fillLimited && Date.now() - Date.parse(credential.fillLimited.at) < 60 * 60_000) tags.append(memberTag('这一小时登录太多次', 'pending'));
       if (credential.hasTotp) tags.append(memberTag('有两步验证'));
       if (credential.policy.approval !== 'first_use') tags.append(memberTag(credential.policy.approval === 'auto' ? '不问' : '每个 Run 都问'));
       if (credential.policy.bots.length) tags.append(memberTag(`只给 ${credential.policy.bots.map(credentialBotName).join('、')}`));

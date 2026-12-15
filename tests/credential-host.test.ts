@@ -128,6 +128,8 @@ describe('what the credential host gets from the vault (§5.2–5.4, §8)', () =
     expect(await vault.fillForHost(run({ runId: 'run-9' }), created.id, 'password', 'https://github.com/login')).toEqual({ ok: false, needsApproval: false, reason: FILL_LIMIT_REASON, limited: true });
     expect(told).toHaveLength(1);
     expect(told[0]!.message).toContain('GitHub 工作号');
+    // Kept on the credential for Settings and the owner's push: when, and which Run.
+    expect((await vault.list(alice))[0]!.fillLimited).toEqual({ at: '2026-12-07T10:05:00.000Z', runId: 'run-9' });
     // A Run that keeps trying is refused each time, but the owner hears of it once in the hour.
     expect(await vault.fillForHost(run({ runId: 'run-9' }), created.id, 'password', 'https://github.com/login')).toMatchObject({ ok: false, limited: true });
     expect(told).toHaveLength(1);

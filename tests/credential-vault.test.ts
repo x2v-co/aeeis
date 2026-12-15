@@ -396,6 +396,21 @@ describe('the settings API (§10)', () => {
     } finally { await app.close(); }
   });
 
+  it('tells the owner by push when the hourly login limit refused a fill, with a link to the Run (§5.2)', async () => {
+    const store = new InMemoryCredentialStore(vaultCipher(randomBytes(32)));
+    const vault = new CredentialVault(store, { ownedBotIds: async () => ['bot-a'] });
+    const app = buildApp({ repository: new InMemoryRunRepository(), principalTokens: tokens, credentials: { vault } });
+    try {
+      const created = await vault.create(alice, login({ policy: { approval: 'auto' } }));
+      for (let n = 0; n < 5; n += 1) expect(await vault.fillForHost(privateRun({ runId: `run-${n}` }), created.id, 'password', 'https://github.com/login')).toMatchObject({ ok: true });
+      expect(await app.aeeisPushMessages!({ owner: 'alice', tenantId: 'team-a' })).toEqual([]);
+      expect(await vault.fillForHost(privateRun({ runId: 'run-9' }), created.id, 'password', 'https://github.com/login')).toMatchObject({ ok: false, limited: true });
+      const messages = await app.aeeisPushMessages!({ owner: 'alice', tenantId: 'team-a' });
+      expect(messages).toEqual([expect.objectContaining({ kind: 'credential_limit', url: '/runs/run-9', title: '「GitHub 工作号」这一小时登录太多次' })]);
+      expect(await app.aeeisPushMessages!({ owner: 'bob', tenantId: 'team-a' })).toEqual([]);
+    } finally { await app.close(); }
+  });
+
   it('clears the saved login of the person’s own credential only, and records it (6a-3b)', async () => {
     const { store, vault } = setup();
     const app = buildApp({ repository: new InMemoryRunRepository(), principalTokens: tokens, credentials: { vault } });
