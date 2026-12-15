@@ -1065,7 +1065,7 @@ void loadActionPolicy();
  * the same for everyone in the tenant. People on the configured list are managed by configuration, not here. */
 interface MemberView { principalId: string; name: string; displayName?: string; googleName?: string; email?: string; source: 'listed' | 'domain' | 'invite' | 'self'; status?: 'invited' | 'active' | 'suspended' | 'removing' | 'removed'; admin?: boolean; configured?: boolean; lastSignInAt?: string; isSelf: boolean; dailyTokenLimit?: number; removalRequestedAt?: string }
 /** Stage 4c: one person's removal, as administrators see it. */
-interface RemovalView { status: 'waiting' | 'running' | 'stalled' | 'done'; requestedAt: string; purgeAfter: string; groups: number; step?: string; error?: string; failures?: number; due?: boolean }
+interface RemovalView { status: 'waiting' | 'running' | 'stalled' | 'done'; requestedAt: string; purgeAfter: string; groups: number; step?: string; error?: string; failures?: number; due?: boolean; frozenCredentials?: number }
 interface RemovalPreview { member: MemberView; groups: Array<{ id: string; title: string; members: number }>; holder: { principalId: string; name: string }; graceDays: number; backupDays?: number }
 /** Stage 4b: what one person used today and this month (UTC), and the limit that applies to them. No content. */
 interface MemberUsage { today: { tokens: number; runs: number }; month: { tokens: number; runs: number }; dailyTokenLimit: number }
@@ -1326,7 +1326,7 @@ function removingNote(member: MemberView): HTMLElement {
     return box;
   }
   const when = removal ? new Date(removal.purgeAfter).toLocaleString() : '';
-  box.append(element('small', removal ? `已移出，进不来。${when} 开始删除这个人的数据；在那之前可以撤回。${removal.groups ? `这个人的 ${removal.groups} 个群已归档，删除开始时交给做移出的管理员保管。` : ''}` : '已移出，进不来。'));
+  box.append(element('small', removal ? `已移出，进不来。${when} 开始删除这个人的数据；在那之前可以撤回。${removal.groups ? `这个人的 ${removal.groups} 个群已归档，删除开始时交给做移出的管理员保管。` : ''}${removal.frozenCredentials ? `这个人的 ${removal.frozenCredentials} 条密码与登录已冻结，谁都不能用；撤回移出时解冻。` : ''}` : '已移出，进不来。'));
   if (membersRemovable && removalPanel?.principalId !== member.principalId) {
     const actions = element('div', '', 'member-actions');
     const undo = element('button', '撤回移出', 'quiet-button') as HTMLButtonElement;
