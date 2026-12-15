@@ -604,6 +604,12 @@ def run(steps):
 mixed = run([{'action': 'click', 'selector': '#a'}, {'action': 'ask_human', 'kind': 'sms', 'reason': 'x'}])
 b.page.url = 'about:blank'
 blank = run([{'action': 'ask_human', 'kind': 'sms', 'reason': ''}])
+# A host the login signs in through (single sign-on, say) is a place to ask a person; another site is not.
+b.credential = {**b.credential, 'auxiliaryHosts': ['sso.example.test']}
+b.page.url = 'https://sso.example.test/verify'
+helper = run([{'action': 'ask_human', 'kind': 'sms', 'reason': ''}])
+b.page.url = 'https://elsewhere.test/'
+elsewhere = run([{'action': 'ask_human', 'kind': 'sms', 'reason': ''}])
 b.page.url = 'https://site.test/verify'
 asked = run([{'action': 'ask_human', 'kind': 'teleport', 'reason': '  请输入   短信验证码 ' + 'x' * 200}])
 frame = b.human('frame', {})
@@ -619,13 +625,15 @@ finished = b.human('finish', {})
 b.signed_in, b.restored = False, True
 b.password_box = lambda: object()
 expired = run([{'action': 'ask_human', 'kind': 'captcha', 'reason': ''}])
-login_browser.PROTOCOL_OUT.write(json.dumps({'blank': blank, 'mixed': mixed, 'asked': asked['result']['askHuman'], 'clicked': b.page.clicked, 'from': b.human_from,
+login_browser.PROTOCOL_OUT.write(json.dumps({'blank': blank, 'helper': helper.get('result', helper).get('askHuman'), 'elsewhere': elsewhere, 'mixed': mixed, 'asked': asked['result']['askHuman'], 'clicked': b.page.clicked, 'from': b.human_from,
     'frame': frame, 'applied': applied, 'done': b.page.mouse.done, 'painted': b.page.painted, 'finished': finished, 'savedFrom': saved_from,
     'expired': {k: expired.get('result', {}).get(k) for k in ('askHuman', 'sessionExpired')} if 'result' in expired else expired}))
 `, null);
     expect(out.mixed).toMatchObject({ error: expect.stringContaining('ask_human 要单独一次调用'), retry: true });
     // A blank page gives the person nothing to do: the Bot opens the site first.
     expect(out.blank).toMatchObject({ error: expect.stringContaining('先打开这个登录的网站'), retry: true });
+    expect(out.helper).toEqual({ kind: 'sms', reason: '' });
+    expect(out.elsewhere).toMatchObject({ error: expect.stringContaining('先打开这个登录的网站'), retry: true });
     // Nothing on the page moved, and the kind and reason are what the card may show: a known kind, 80 characters at most.
     expect(out.clicked).toEqual([]);
     expect(out.asked.kind).toBe('other');
