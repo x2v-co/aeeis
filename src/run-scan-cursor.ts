@@ -141,6 +141,18 @@ export class RunScanIdleGate {
   get clock(): number { return this.now(); }
 }
 
+export interface RunScanIdlePassOptions {
+  /** How long to rest after a quiet whole pass; defaults to the gate's rest. */
+  restMs?: number;
+  /** Whether a Run change hint ends the rest (default true). A safety-net pass
+   * whose changed Runs are already handled elsewhere (the task board's full
+   * recovery: the board scanner recovers each changed Run's boards, and a
+   * board GET repairs itself) sets false, so it neither restarts on every
+   * change nor counts a change during the pass against resting. A replay
+   * still ends the rest. */
+  wakeOnChange?: boolean;
+}
+
 /** A repeating paged pass outside the Run scanners (for example the task
  * board's recovery loops) that rests the same way: once a whole cycle started
  * and finished with no Run change and no failure, calls are skipped until the
@@ -150,13 +162,22 @@ export class RunScanIdlePass {
   private cycleFailed = false;
   private restUntil = 0;
   private restGeneration = -1;
-  constructor(private readonly gate: RunScanIdleGate) {}
+  private restReplay = -1;
+  private readonly restMs: number | undefined;
+  private readonly wakeOnChange: boolean;
+  constructor(private readonly gate: RunScanIdleGate, options: RunScanIdlePassOptions = {}) {
+    if (options.restMs !== undefined && (!Number.isInteger(options.restMs) || options.restMs < 1000 || options.restMs > 86_400_000)) throw new Error('Idle pass rest must be between 1000 and 86400000 milliseconds');
+    this.restMs = options.restMs;
+    this.wakeOnChange = options.wakeOnChange ?? true;
+  }
+  /** The change count that ends a rest: Run changes and replays, or replays only. */
+  private marker(): number { return this.wakeOnChange ? this.gate.generation : this.gate.replayGeneration; }
   /** Whether to run a step now. */
   begin(): boolean {
     const gate = this.gate;
-    if (gate.restMs > 0 && gate.generation === this.restGeneration && gate.clock < this.restUntil) return false;
+    if (gate.restMs > 0 && this.marker() === this.restGeneration && gate.replayGeneration === this.restReplay && gate.clock < this.restUntil) return false;
     this.restUntil = 0;
-    if (this.cycleGeneration === undefined) { this.cycleGeneration = gate.generation; this.cycleFailed = false; }
+    if (this.cycleGeneration === undefined) { this.cycleGeneration = this.marker(); this.cycleFailed = false; }
     return true;
   }
   /** After a step that `begin()` allowed; `cycleDone` when it finished a whole pass. */
@@ -164,9 +185,10 @@ export class RunScanIdlePass {
     if (!outcome.ok) this.cycleFailed = true;
     if (!outcome.cycleDone) return;
     const gate = this.gate;
-    if (gate.restMs > 0 && !this.cycleFailed && this.cycleGeneration === gate.generation) {
-      this.restUntil = gate.clock + gate.restMs;
-      this.restGeneration = gate.generation;
+    if (gate.restMs > 0 && !this.cycleFailed && this.cycleGeneration === this.marker()) {
+      this.restUntil = gate.clock + (this.restMs ?? gate.restMs);
+      this.restGeneration = this.marker();
+      this.restReplay = gate.replayGeneration;
     }
     this.cycleGeneration = undefined;
   }
