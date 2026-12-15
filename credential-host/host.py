@@ -56,12 +56,10 @@ BROWSE_SECONDS = 180
 OPEN_SECONDS = 60
 CLOCK_SKEW = 60
 PASS_TTL = 15 * 60
-# A person doing one step the site wants (section 5.5): how long this browser is kept for them, how often its picture
-# goes to the API when the API says nothing (a person looking is told by the API), and how many failed sends in a row
-# end the relay.
+# A person doing one step the site wants (section 5.5): how long this browser is kept for them, and how often its
+# picture goes to the API when the API says nothing (a person looking is told by the API).
 HOLD_SECONDS = 24 * 60 * 60
 RELAY_WAIT_MS = (100, 5000)
-RELAY_FAILURES = 30
 # The API's answer when the pass names a Run that is finished or not this requester's (src/credential-host-api.ts).
 RUN_ENDED = '这个 Run 已经结束了'
 
@@ -153,6 +151,8 @@ class Browser:
         self.credential_version = 1
         self.held_until = 0.0  # time.monotonic() until which a person may still come (section 5.5); not closed as idle
         self.relaying = False
+        self.holds = 0  # asks for a person so far; the relay carries on while a newer one is waiting
+        self.hold_token = None
         self.child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
         # Lines are read on their own thread, so a deadline can end a wait on a browser that stopped answering.
         self.lines = queue.Queue()
@@ -209,7 +209,7 @@ class Host:
     def __init__(self, public_key, api, sandbox_hosts, command, idle_seconds=300, max_browsers=8, clock=time.time, browse_seconds=BROWSE_SECONDS, hold_seconds=HOLD_SECONDS):
         self.public_key, self.api, self.sandbox_hosts, self.command = public_key, api, sandbox_hosts, command
         self.browse_seconds = browse_seconds
-        self.hold_seconds, self.relay_failures, self.relay_pause = hold_seconds, RELAY_FAILURES, 5
+        self.hold_seconds, self.relay_pause = hold_seconds, 5
         self.idle_seconds, self.max_browsers, self.clock = idle_seconds, max_browsers, clock
         self.browsers = {}
         self.opening = {}  # key -> lock held while that browser is being opened
@@ -415,55 +415,80 @@ class Host:
     # -- a person doing one step (section 5.5) ---------------------------------------------------------------------
 
     def hold(self, key, browser, token, credential_id):
-        browser.held_until = time.monotonic() + self.hold_seconds
         with self.lock:
+            browser.held_until = time.monotonic() + self.hold_seconds
+            browser.hold_token = token
+            browser.holds += 1
             if browser.relaying:
                 return
             browser.relaying = True
-        threading.Thread(target=self.relay, args=(key, browser, token, credential_id), daemon=True).start()
+        threading.Thread(target=self.relay, args=(key, browser, credential_id), daemon=True).start()
 
-    def relay(self, key, browser, token, credential_id):
-        """Sends the page's picture to the API and plays back what the person did, until they finish, give up, the
-        Run ends, or the day is over. Each exchange holds the browser's lock, as a browse does."""
-        failures = 0
-        try:
-            while browser.held_until > time.monotonic() and browser.child.poll() is None:
-                try:
-                    with browser.lock:
-                        shot = self.run(browser, token, credential_id, {'op': 'frame'}).get('result') or {}
-                    answer = self.api.call('live', token, {'credentialId': credential_id, **{k: shot[k] for k in ('frame', 'url', 'width', 'height') if k in shot}})
-                except Refusal as refusal:
-                    if refusal.extra.get('run_ended'):
-                        self.end_run(key[0], key[1])
-                        return
-                    failures += 1
-                    if failures >= self.relay_failures:
-                        return
-                    time.sleep(self.relay_pause)
-                    continue
-                failures = 0
-                token = answer.get('pass') if isinstance(answer.get('pass'), str) else token
-                events = answer.get('events')
-                if isinstance(events, list) and events:
-                    with browser.lock:
-                        self.run(browser, token, credential_id, {'op': 'input', 'events': events})
-                end = answer.get('end')
-                if end == 'done':
-                    with browser.lock:
-                        finished = self.run(browser, token, credential_id, {'op': 'finish'}).get('result') or {}
-                    self.quietly('live', token, {'credentialId': credential_id, 'finished': {'signedIn': bool(finished.get('signedIn'))}})
-                    return
-                if end:
-                    return
-                wait = answer.get('waitMs') if isinstance(answer.get('waitMs'), (int, float)) else 1000
-                time.sleep(min(max(wait, RELAY_WAIT_MS[0]), RELAY_WAIT_MS[1]) / 1000)
-        except Refusal:
-            return
-        finally:
-            browser.held_until = 0.0
-            browser.used = time.monotonic()
+    def relay(self, key, browser, credential_id):
+        """One thread per held browser. A newer ask that comes in while the last one is ending is carried on here,
+        never dropped: the hold is only let go once no ask is newer than the last one the API was waiting on."""
+        while True:
             with self.lock:
+                token = browser.hold_token
+            served, run_ended = self.relay_hold(key, browser, token, credential_id)
+            with self.lock:
+                if not run_ended and browser.holds != served and browser.held_until > time.monotonic() and browser.child.poll() is None:
+                    continue
+                browser.held_until = 0.0
+                browser.used = time.monotonic()
                 browser.relaying = False
+                return
+
+    def relay_hold(self, key, browser, token, credential_id):
+        """Sends the page's picture to the API and plays back what the person did, until they finish, give up, the
+        Run ends, or the day is over. Each exchange holds the browser's lock, as a browse does. Returns the hold count
+        the API last answered for, and whether the Run ended."""
+        with self.lock:
+            served = browser.holds
+        step = None
+        failures = 0
+        while browser.held_until > time.monotonic() and browser.child.poll() is None:
+            with self.lock:
+                holds = browser.holds
+            try:
+                with browser.lock:
+                    shot = self.run(browser, token, credential_id, {'op': 'frame'}).get('result') or {}
+                answer = self.api.call('live', token, {'credentialId': credential_id, **{k: shot[k] for k in ('frame', 'url', 'width', 'height') if k in shot}})
+            except Refusal as refusal:
+                if refusal.extra.get('run_ended'):
+                    self.end_run(key[0], key[1])
+                    return served, True
+                if refusal.extra.get('api_status') in (400, 401, 403, 404):
+                    # The pass or the request is refused for good: nothing to wait for.
+                    return served, False
+                # The API is away (a restart, a deploy): keep the browser and try again, less often the longer it lasts.
+                failures += 1
+                time.sleep(min(self.relay_pause * 2 ** min(failures - 1, 6), 60))
+                continue
+            failures = 0
+            token = answer.get('pass') if isinstance(answer.get('pass'), str) else token
+            events = answer.get('events')
+            if isinstance(events, list) and events:
+                with browser.lock:
+                    self.run(browser, token, credential_id, {'op': 'input', 'events': events})
+            end = answer.get('end')
+            if end == 'done':
+                with browser.lock:
+                    finished = self.run(browser, token, credential_id, {'op': 'finish'}).get('result') or {}
+                self.quietly('live', token, {'credentialId': credential_id, 'finished': {'signedIn': bool(finished.get('signedIn'))}})
+                return served, False
+            if end:
+                return served, False
+            served = holds
+            if step is not None and answer.get('step') != step:
+                # The person finished one step and the Bot asked for another before this saw the first one end:
+                # keep the login from the first before going on with the second.
+                with browser.lock:
+                    self.run(browser, token, credential_id, {'op': 'finish'})
+            step = answer.get('step')
+            wait = answer.get('waitMs') if isinstance(answer.get('waitMs'), (int, float)) else 1000
+            time.sleep(min(max(wait, RELAY_WAIT_MS[0]), RELAY_WAIT_MS[1]) / 1000)
+        return served, False
 
     def reap(self):
         with self.lock:

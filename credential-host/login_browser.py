@@ -498,7 +498,8 @@ class LoginBrowser:
                     # The site ended the saved login: drop it and sign in again (section 5.4).
                     ask({'need': 'drop'})
                     result['sessionExpired'] = True
-                    if not any(step.get('action') in ('fill_credential', 'sign_in') for step in steps):
+                    # A person asked for is asked as it was: sessionExpired tells the Bot what it is looking at.
+                    if not any(step.get('action') in ('fill_credential', 'sign_in', 'ask_human') for step in steps):
                         steps = [{'action': 'sign_in'}, *steps]
                 else:
                     result['restoredSession'] = True
@@ -637,7 +638,9 @@ class LoginBrowser:
             self.page.wait_for_load_state('load', timeout=5000)
         except Exception:
             pass
-        signed_in = self.save_if_logged_in(self.human_from or self.page.url) if not self.signed_in else True
+        # Tried even when a saved login was restored: the site may have asked to confirm it again, and the confirmed
+        # login is the one to keep.
+        signed_in = self.save_if_logged_in(self.human_from or self.page.url) or self.signed_in
         self.human_from = None
         return {'result': {'signedIn': bool(signed_in)}}
 

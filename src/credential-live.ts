@@ -109,3 +109,34 @@ export class LiveRelay {
     for (const [runId, entry] of this.runs) if (entry.hostSeenAt < cutoff && !(entry.viewer && entry.viewer.seenAt >= cutoff)) this.runs.delete(runId);
   }
 }
+
+/**
+ * Ends a wait for a person when its day is over (§5.5), whether or not the credential host is still sending pictures.
+ * Timers live in this process: they are set again whenever the API sees a waiting Run (a picture from the host, the
+ * Run being opened, the wait starting), and a wait already past its day ends at once.
+ */
+export class HumanStepExpiry {
+  private readonly timers = new Map<string, { expiresAt: string; timer: ReturnType<typeof setTimeout> }>();
+  constructor(private readonly clock: () => number = Date.now) {}
+
+  /** `expire` ends the wait; it is called once, at `expiresAt`, unless the Run is watched again with another time. */
+  watch(runId: string, expiresAt: string, expire: () => Promise<void>): void {
+    if (this.timers.get(runId)?.expiresAt === expiresAt) return;
+    this.cancel(runId);
+    const delay = Math.max(0, Date.parse(expiresAt) - this.clock());
+    if (!Number.isFinite(delay)) return;
+    const timer = setTimeout(() => {
+      this.timers.delete(runId);
+      void expire().catch(() => undefined);
+    }, Math.min(delay, 2 ** 31 - 1));
+    timer.unref?.();
+    this.timers.set(runId, { expiresAt, timer });
+  }
+
+  cancel(runId: string): void {
+    const entry = this.timers.get(runId);
+    if (entry) { clearTimeout(entry.timer); this.timers.delete(runId); }
+  }
+
+  close(): void { for (const runId of [...this.timers.keys()]) this.cancel(runId); }
+}

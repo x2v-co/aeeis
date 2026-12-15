@@ -15,6 +15,12 @@ import { withTenantScope } from './adapters/postgres-pool.js';
 import type { LiveRelay } from './credential-live.js';
 
 export const CREDENTIAL_HOST_PREFIX = '/credential-host/';
+export interface LiveRunState {
+  active: boolean;
+  humanStep?: { status: 'waiting' | 'done' | 'declined' | 'expired'; credentialId: string; requestedAt: string; expiresAt: string };
+}
+/** How long one read of a Run answers the host's pictures: a few at 0.3 s while someone looks. */
+export const LIVE_STATE_TTL_MS = 1500;
 export const RUN_PASS_HEADER = 'x-aeeis-run-pass';
 /** The credential host ends a Run's login browsers on exactly this answer (credential-host/host.py RUN_ENDED). */
 export const RUN_ENDED_ERROR = '这个 Run 已经结束了';
@@ -30,10 +36,12 @@ export interface CredentialHostApiDeps {
   /** §5.5: a person doing one step on the site. Absent where the API cannot hand out passes. */
   live?: {
     relay: LiveRelay;
-    /** The Run's current wait for a person, read as the person the Run works for. */
-    humanStep(claims: RunPassClaims): Promise<{ status: 'waiting' | 'done' | 'declined' | 'expired'; credentialId: string; expiresAt: string } | undefined>;
+    /** One read of the Run, as the person it works for: whether it is still going, and its wait for a person. */
+    runState(claims: RunPassClaims): Promise<LiveRunState | undefined>;
     /** Ends a wait that ran out its day, so the Run goes on without it. */
     expire(claims: RunPassClaims): Promise<void>;
+    /** Makes sure the wait ends at `expiresAt` even if no picture comes then (the host restarted, say). */
+    watchExpiry(claims: RunPassClaims, expiresAt: string): void;
     /** A fresh pass for the same Run: a person may take hours, a pass lasts 15 minutes. */
     renewPass(claims: RunPassClaims): string;
   };
@@ -63,7 +71,7 @@ export const runContext = (claims: RunPassClaims): RunUseContext => ({
 export function registerCredentialHostRoutes(app: FastifyInstance, deps: CredentialHostApiDeps): void {
   /** The token, the pass and the Run, in that order. Undefined once a refusal was sent. */
   const authenticate = async (request: FastifyRequest, reply: FastifyReply): Promise<RunUseContext | undefined> => (await admitted(request, reply))?.run;
-  const admitted = async (request: FastifyRequest, reply: FastifyReply): Promise<{ run: RunUseContext; claims: RunPassClaims } | undefined> => {
+  const admitted = async (request: FastifyRequest, reply: FastifyReply, active: (claims: RunPassClaims) => Promise<boolean> = deps.runActive): Promise<{ run: RunUseContext; claims: RunPassClaims } | undefined> => {
     if (!credentialHostTokenMatches(deps.token, request.headers.authorization)) { await reply.code(401).send({ error: 'Credential host authentication required' }); return undefined; }
     const pass = request.headers[RUN_PASS_HEADER];
     let claims: RunPassClaims;
@@ -74,7 +82,7 @@ export function registerCredentialHostRoutes(app: FastifyInstance, deps: Credent
       return undefined;
     }
     const run = runContext(claims);
-    if (!await deps.runActive(claims)) {
+    if (!await active(claims)) {
       // A pass for a Run that ended (or never was) is a refused use: recorded when it names a credential.
       const id = (request.body as { credentialId?: unknown } | undefined)?.credentialId;
       if (typeof id === 'string') await withTenantScope(run.tenantId, () => deps.vault.reportForHost(run, id, { action: 'use_denied', reason: RUN_ENDED_ERROR })).catch(() => undefined);
@@ -125,23 +133,38 @@ export function registerCredentialHostRoutes(app: FastifyInstance, deps: Credent
   // §5.5: the login browser a person is helping in. The host sends its picture about every second (more often while
   // someone looks) and gets back their clicks and keys, a fresh pass, and in the end whether they finished.
   const live = deps.live;
+  // One read of the Run answers every picture for a moment, so a person watching costs a few reads a second at most.
+  const states = new Map<string, { at: number; state: LiveRunState | undefined }>();
+  const stateOf = async (claims: RunPassClaims): Promise<LiveRunState | undefined> => {
+    const key = `${claims.tenantId}:${claims.requester}:${claims.runId}`;
+    const cached = states.get(key);
+    if (cached && Date.now() - cached.at < LIVE_STATE_TTL_MS) return cached.state;
+    const state = await live!.runState(claims);
+    for (const [other, entry] of states) if (Date.now() - entry.at >= LIVE_STATE_TTL_MS) states.delete(other);
+    states.set(key, { at: Date.now(), state });
+    return state;
+  };
   if (live) app.post(`${CREDENTIAL_HOST_PREFIX}live`, { bodyLimit: 4 * 1024 * 1024 }, async (request, reply) => {
-    const admission = await admitted(request, reply);
+    let state: LiveRunState | undefined;
+    const admission = await admitted(request, reply, async claims => { state = await stateOf(claims); return Boolean(state?.active); });
     if (!admission) return reply;
     const { run, claims } = admission;
     try {
       const body = bodies.live.parse(request.body);
       if (body.finished) { live.relay.finished(run.runId, body.credentialId, body.finished.signedIn); return { ok: true }; }
-      let step = await live.humanStep(claims);
+      let step = state?.humanStep;
       if (step?.status === 'waiting' && Date.parse(step.expiresAt) <= Date.now()) {
         await live.expire(claims);
+        states.delete(`${claims.tenantId}:${claims.requester}:${claims.runId}`);
         step = { ...step, status: 'expired' };
       }
       // Nobody is waiting for this browser (any more): the host lets it go. A finished step it closes properly.
       if (!step || step.credentialId !== body.credentialId) { live.relay.forget(run.runId); return { end: 'declined' }; }
       if (step.status !== 'waiting') return { end: step.status, pass: live.renewPass(claims) };
+      live.watchExpiry(claims, step.expiresAt);
       const frame = body.frame && body.width && body.height ? { frame: body.frame, url: body.url ?? '', width: body.width, height: body.height } : undefined;
-      return { ...live.relay.fromHost(run.runId, body.credentialId, frame), pass: live.renewPass(claims) };
+      // `step` names this wait, so the host can tell a new ask from the one it was showing.
+      return { ...live.relay.fromHost(run.runId, body.credentialId, frame), step: step.requestedAt, pass: live.renewPass(claims) };
     } catch (error) { return failure(reply, error); }
   });
   app.post(`${CREDENTIAL_HOST_PREFIX}report`, { bodyLimit: 8 * 1024 }, async (request, reply) => {

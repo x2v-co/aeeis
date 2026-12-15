@@ -225,7 +225,12 @@ describe('host.py (§5.1, §5.3)', () => {
         fill: { ok: true, value: 'Sup3r-Secret-Pa55' }, report: { ok: true }, session: { ok: true }, 'session/drop': { ok: true },
       };
       response.setHeader('content-type', 'application/json');
-      if (path === 'live' && live) { response.end(JSON.stringify(live(body, calls.filter(call => call.path === 'live').length))); return; }
+      if (path === 'live' && live) {
+        // An answer may be late (a promise) or an HTTP error ({ status }): the API restarting, say.
+        const answer = await live(body, calls.filter(call => call.path === 'live').length) as any;
+        if (answer?.status) { response.statusCode = answer.status; response.end(JSON.stringify({ error: 'unavailable' })); return; }
+        response.end(JSON.stringify(answer)); return;
+      }
       if (path === 'session' && sessionStatus !== 200) { response.statusCode = sessionStatus; response.end(JSON.stringify({ error: 'A saved login is at most 512 KB' })); return; }
       response.end(JSON.stringify(answers[path] ?? {}));
     });
@@ -284,6 +289,43 @@ describe('host.py (§5.1, §5.3)', () => {
     expect(relayed).toHaveLength(4);
     // The person's input reached the page, and nothing of it was sent to the API.
     expect(JSON.stringify(calls)).not.toContain('123456');
+  });
+
+  const waitFor = async (check: () => boolean, ms = 10_000) => {
+    const deadline = Date.now() + ms;
+    while (!check() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+  };
+
+  it('keeps the browser through an API restart, keeps the first login when the Bot asks again, and carries a new ask that comes while one ends (§5.5)', async () => {
+    let releaseFinished: () => void = () => undefined;
+    const finishedHeld = new Promise<void>(resolve => { releaseFinished = resolve; });
+    let phase = 'first';
+    const { calls, port, signer } = await harness(() => true, 200, async (body, n) => {
+      if (body.finished) { if (phase === 'first') { phase = 'second'; await finishedHeld; } return { ok: true }; }
+      if (phase === 'first') {
+        if (n <= 3) return { status: 503 };  // the API is away for a moment
+        if (n === 4) return { step: 'A', waitMs: 100 };
+        if (n === 5) return { step: 'B', waitMs: 100 };  // the Bot asked again before this saw A end
+        return { end: 'done' };
+      }
+      return phase === 'second' ? { step: 'C', waitMs: 100 } : { end: 'done' };
+    });
+    const ask = () => post(port, '/browse', { session: credential, steps: [{ action: 'ask_human', kind: 'sms', reason: 'code' }] }, { 'x-aeeis-run-pass': signer.sign(subject()) });
+    await ask();
+    await waitFor(() => phase === 'second' && calls.some(call => call.path === 'live' && call.body.finished));
+    const saves = () => calls.filter(call => call.path === 'session').length;
+    // Three refused sends did not end the relay; the switch from A to B kept A's login, and done kept B's.
+    expect(calls.filter(call => call.path === 'live' && call.body.frame).length).toBeGreaterThanOrEqual(6);
+    expect(saves()).toBe(2);
+    // While the relay reports B finished, the Bot asks again: that ask must still get pictures.
+    await ask();
+    releaseFinished();
+    await waitFor(() => calls.some(call => call.path === 'live' && call.body.frame && phase === 'second' && calls.indexOf(call) > calls.findIndex(c => c.body?.finished)));
+    const afterFinished = calls.slice(calls.findIndex(call => call.body?.finished) + 1);
+    expect(afterFinished.some(call => call.path === 'live' && call.body.frame)).toBe(true);
+    phase = 'third';
+    await waitFor(() => calls.filter(call => call.path === 'live' && call.body.finished).length === 2);
+    expect(calls.filter(call => call.path === 'live' && call.body.finished)).toHaveLength(2);
   });
 
   it('lets a person go without finishing: the relay stops when the API says so, and the browser closes as idle later (§5.5)', async () => {
@@ -539,8 +581,18 @@ frame = b.human('frame', {})
 events = [{'type': 'click', 'x': 10, 'y': 20}, {'type': 'click', 'x': 99999, 'y': 1}, {'type': 'key', 'key': 'Enter'}, {'type': 'key', 'key': 'Control+W'},
     {'type': 'text', 'text': '123456'}, {'type': 'scroll', 'dy': 99999}, {'type': 'navigate', 'url': 'https://evil.test'}, 'nonsense']
 applied = b.human('input', {'events': events})
+# A restored login the site asks to confirm again: what the person confirmed is still kept.
+saved_from = []
+b.signed_in = True
+b.save_if_logged_in = lambda start: saved_from.append(start) or True
+finished = b.human('finish', {})
+# A restored login that turns out expired: the person is still asked, not a sign-in put in front of it.
+b.signed_in, b.restored = False, True
+b.password_box = lambda: object()
+expired = run([{'action': 'ask_human', 'kind': 'captcha', 'reason': ''}])
 login_browser.PROTOCOL_OUT.write(json.dumps({'mixed': mixed, 'asked': asked['result']['askHuman'], 'clicked': b.page.clicked, 'from': b.human_from,
-    'frame': frame, 'applied': applied, 'done': b.page.mouse.done, 'painted': b.page.painted}))
+    'frame': frame, 'applied': applied, 'done': b.page.mouse.done, 'painted': b.page.painted, 'finished': finished, 'savedFrom': saved_from,
+    'expired': {k: expired.get('result', {}).get(k) for k in ('askHuman', 'sessionExpired')} if 'result' in expired else expired}))
 `, null);
     expect(out.mixed).toMatchObject({ error: expect.stringContaining('ask_human 要单独一次调用'), retry: true });
     // Nothing on the page moved, and the kind and reason are what the card may show: a known kind, 80 characters at most.
@@ -553,6 +605,9 @@ login_browser.PROTOCOL_OUT.write(json.dumps({'mixed': mixed, 'asked': asked['res
     // Off-screen clicks, keys outside the list and anything that is not a click, key, text or scroll are dropped.
     expect(out.applied).toEqual({ result: { applied: 4 } });
     expect(out.done).toEqual([['click', 10, 20], ['press', 'Enter'], ['type', '123456'], ['wheel', 2000]]);
+    expect(out.finished).toEqual({ result: { signedIn: true } });
+    expect(out.savedFrom).toEqual(['https://site.test/verify']);
+    expect(out.expired).toEqual({ askHuman: { kind: 'captcha', reason: '' }, sessionExpired: true });
   });
 });
 

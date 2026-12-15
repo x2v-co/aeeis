@@ -97,7 +97,7 @@ import { sendInviteMail } from '../mail/invite-mail.js';
 import { MemoryProblem, PersonalMemories, memorySecretKind, rememberedText } from '../personal-memories.js';
 import { CredentialProblem, type CredentialVault } from '../credential-vault.js';
 import { CREDENTIAL_HOST_PREFIX, registerCredentialHostRoutes, type CredentialHostApiDeps } from '../credential-host-api.js';
-import { LiveRelay, liveEventSchema } from '../credential-live.js';
+import { HumanStepExpiry, LiveRelay, liveEventSchema } from '../credential-live.js';
 import type { RunPassClaims } from '../run-pass.js';
 import { CHANNEL_PENDING_LIMIT, MEMORY_PROPOSAL_MAX_TOKENS, MEMORY_PROPOSAL_SYSTEM, MemoryProposer, type ChannelProposalPort, type MemoryProposalQueue } from '../memory-proposals.js';
 import { starterBot } from '../starter-bots.js';
@@ -1472,17 +1472,38 @@ export function buildApp(options: Options) {
   });
   // §5.5: one relay per API process, shared by the host's route and the person's.
   const liveRelay = new LiveRelay();
+  const humanStepExpiry = new HumanStepExpiry();
+  app.addHook('onClose', async () => humanStepExpiry.close());
+  /** Ends a wait for a person at the end of its day (§5.5), as the Run's owner, and wakes the Run. */
+  const watchHumanStep = (run: Pick<AgentRun, 'id' | 'owner' | 'tenantId' | 'humanStep'>) => {
+    const engine = options.engine;
+    if (!engine || run.humanStep?.status !== 'waiting') return;
+    const scope = { owner: run.owner ?? 'owner', tenantId: run.tenantId ?? 'local' };
+    humanStepExpiry.watch(run.id, run.humanStep.expiresAt, async () => {
+      await withTenantScope(scope.tenantId, () => engine.command(run.id, 'human-step', { decision: 'expired' }, scope)).catch(() => undefined);
+      await notify(run.id);
+    });
+  };
+  if (options.engine) options.engine.onHumanStepWaiting = run => watchHumanStep(run);
   if (options.credentialHost && options.credentials && 'vault' in options.credentials) {
     const { renewPass, ...host } = options.credentialHost;
     const engine = options.engine;
     const scopeOf = (claims: RunPassClaims) => ({ owner: claims.requester, tenantId: claims.tenantId });
+    const readRun = (claims: RunPassClaims) => withTenantScope(claims.tenantId, () => options.repository.get(claims.runId, scopeOf(claims))).catch(() => undefined);
     registerCredentialHostRoutes(app, { ...host, vault: options.credentials.vault, ...(renewPass && engine ? { live: {
       relay: liveRelay, renewPass,
-      humanStep: async claims => (await withTenantScope(claims.tenantId, () => options.repository.get(claims.runId, scopeOf(claims))).catch(() => undefined))?.humanStep,
+      runState: async claims => {
+        const run = await readRun(claims);
+        return run ? { active: !['succeeded', 'failed', 'cancelled', 'unknown'].includes(run.status), ...(run.humanStep ? { humanStep: run.humanStep } : {}) } : undefined;
+      },
       expire: async claims => {
         await withTenantScope(claims.tenantId, () => engine.command(claims.runId, 'human-step', { decision: 'expired' }, scopeOf(claims))).catch(() => undefined);
         await notify(claims.runId);
       },
+      watchExpiry: (claims, expiresAt) => humanStepExpiry.watch(claims.runId, expiresAt, async () => {
+        await withTenantScope(claims.tenantId, () => engine.command(claims.runId, 'human-step', { decision: 'expired' }, scopeOf(claims))).catch(() => undefined);
+        await notify(claims.runId);
+      }),
     } } : {}) });
   }
   app.get('/api/members', async request => {
@@ -2739,6 +2760,8 @@ export function buildApp(options: Options) {
     const principal = principalOf(request);
     const run = await getReadableRun(options.repository, options.domain, request.params.id, principal);
     const inputRequest = runInputRequest(run);
+    // §5.5: a wait for a person ends at the end of its day even after a restart, once anyone looks at the Run.
+    watchHumanStep(run);
     return { ...withoutWorkingMemoryPayloads(run), workingMemoryEnabled: Boolean(run.workingMemory), canEdit: principal.roles.includes('owner') && run.owner === principal.id && (run.tenantId ?? 'local') === principal.tenantId, ...(inputRequest ? { inputRequest } : {}) };
   });
   app.get<{ Params: { id: string; artifactId: string } }>('/api/runs/:id/artifacts/:artifactId/download', async (request, reply) => {

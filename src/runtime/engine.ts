@@ -3776,6 +3776,8 @@ export class AgentEngine {
     const ready = await (this.credentials.ready?.(run.id) ?? Promise.resolve(true)).catch(() => false);
     return ready ? context : undefined;
   }
+  /** Credential vault §5.5: told when a Run starts waiting for a person, so the API can end the wait after a day. */
+  onHumanStepWaiting?: (run: Pick<AgentRun, 'id' | 'owner' | 'tenantId' | 'humanStep'>) => void;
   /** A saved login's name for a card, when this Run may still see it. */
   private async credentialLabel(run: AgentRun, id: string): Promise<string | undefined> {
     const context = runUseContext(run);
@@ -3937,6 +3939,7 @@ export class AgentEngine {
     const askedHuman = result.status === 'completed' && pending.toolId === 'browser' ? askHumanOf(result.output) : undefined;
     const humanSession = askedHuman ? browserSession(pending.toolId, pending.input) : undefined;
     const humanLabel = humanSession ? await this.credentialLabel(run, humanSession) : undefined;
+    let waiting: AgentRun['humanStep'];
     await this.repository.mutate(run.id, async current => {
       // A recovered attempt, duplicate delivery, or stale Engine cannot
       // overwrite a final authorization decision or consume usage twice.
@@ -4014,12 +4017,14 @@ export class AgentEngine {
             current.humanStepsAsked = (current.humanStepsAsked ?? 0) + 1;
             current.status = 'needs_input';
             event(current, 'credential.human_requested', { taskId: pending.taskId, credentialId: humanSession, kind: askedHuman.kind });
+            waiting = current.humanStep;
           }
           event(current, previous ? 'tool.reconciled' : 'tool.completed', { taskId: pending.taskId, toolId: pending.toolId, receiptId: settledReceipt.receiptId, outcome: 'completed', outputRefs: result.outputRefs ?? [], authorization: authorization!.decision });
         }
       }
       if (paused) { current.resumeStatus = current.status; current.status = 'paused'; }
     });
+    if (waiting) this.onHumanStepWaiting?.({ id: run.id, owner: run.owner, ...(run.tenantId ? { tenantId: run.tenantId } : {}), humanStep: waiting });
   }
   private async executePendingDelegation(run: AgentRun): Promise<void> {
     let pending = run.pendingDelegation;

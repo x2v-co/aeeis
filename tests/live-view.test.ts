@@ -6,8 +6,8 @@ import type { ModelRequest } from '../src/runtime/model.js';
 import type { ToolGateway } from '../src/integrations.js';
 import type { RunCredentialPort } from '../src/runtime/run-credentials.js';
 import { explainRun } from '../src/runtime/explanation.js';
-import { LiveRelay, LIVE_VIEWER_IDLE_MS, LIVE_WAIT_IDLE_MS, LIVE_WAIT_WATCHED_MS } from '../src/credential-live.js';
-import { registerCredentialHostRoutes, RUN_ENDED_ERROR } from '../src/credential-host-api.js';
+import { HumanStepExpiry, LiveRelay, LIVE_VIEWER_IDLE_MS, LIVE_WAIT_IDLE_MS, LIVE_WAIT_WATCHED_MS } from '../src/credential-live.js';
+import { LIVE_STATE_TTL_MS, registerCredentialHostRoutes, RUN_ENDED_ERROR } from '../src/credential-host-api.js';
 import { RunPassSigner, type RunPassClaims } from '../src/run-pass.js';
 import { randomBytes } from 'node:crypto';
 
@@ -75,9 +75,13 @@ function harness(options: { askEvery?: boolean } = {}) {
 describe('a person doing one step on a saved login\'s site (§5.5)', () => {
   it('waits for the person, shows a card in fixed words, and goes on once they are done; nothing they typed is kept', async () => {
     const { repository, engine, create, settle, seenByModel } = harness();
+    const told = vi.fn();
+    engine.onHumanStepWaiting = told;
     const run = await create();
     expect(await settle(run.id)).toBe('needs_input');
     const waiting = await repository.get(run.id);
+    // The API is told, so the wait ends after a day even if no picture ever comes.
+    expect(told).toHaveBeenCalledWith(expect.objectContaining({ id: run.id, humanStep: expect.objectContaining({ status: 'waiting', expiresAt: waiting.humanStep!.expiresAt }) }));
     expect(waiting.humanStep).toMatchObject({ status: 'waiting', credentialId: CRED, label: '公司邮箱', kind: 'sms', reason: '网站发了短信验证码到主人手机' });
     expect(Date.parse(waiting.humanStep!.expiresAt) - Date.parse(waiting.humanStep!.requestedAt)).toBe(24 * 60 * 60 * 1000);
     expect(waiting.question).toBeUndefined();
@@ -146,34 +150,67 @@ describe('the relay between the login browser and the person (§5.5)', () => {
   });
 });
 
+describe('the end of a wait for a person (§5.5)', () => {
+  it('ends the wait at the end of its day, once per Run, at once when already past, and not after a newer time', async () => {
+    vi.useFakeTimers();
+    try {
+      const now = Date.now();
+      const expiry = new HumanStepExpiry(() => now);
+      const ended: string[] = [];
+      const end = (name: string) => async () => { ended.push(name); };
+      expiry.watch('run_1', new Date(now + 1000).toISOString(), end('first'));
+      expiry.watch('run_1', new Date(now + 1000).toISOString(), end('same time again'));
+      expiry.watch('run_2', new Date(now - 1000).toISOString(), end('already past'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ended).toEqual(['already past']);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(ended).toEqual(['already past', 'first']);
+      expiry.watch('run_3', new Date(now + 1000).toISOString(), end('old'));
+      expiry.watch('run_3', new Date(now + 5000).toISOString(), end('new'));
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(ended).toEqual(['already past', 'first', 'new']);
+    } finally { vi.useRealTimers(); }
+  });
+});
+
 describe('the credential host\'s live route (§5.5)', () => {
-  async function api(step: { status: 'waiting' | 'done' | 'declined' | 'expired'; credentialId: string; expiresAt: string } | undefined, active = true) {
+  async function api(step: { status: 'waiting' | 'done' | 'declined' | 'expired'; credentialId: string; requestedAt?: string; expiresAt: string } | undefined, active = true) {
     const signer = new RunPassSigner(randomBytes(32));
     const subject = { runId: 'run_1', tenantId: 'tenant_1', botId: 'bot_1', botOwner: 'user_1', requester: 'user_1', host: 'sandbox-a' };
     const relay = new LiveRelay();
     const expire = vi.fn(async () => undefined);
+    const watchExpiry = vi.fn();
+    const runActive = vi.fn(async () => active);
+    const runState = vi.fn(async () => ({ active, ...(step ? { humanStep: { requestedAt: '2026-12-15T08:00:00.000Z', ...step } } : {}) }));
     const app = Fastify();
     const vault = { reportForHost: vi.fn(async () => undefined) } as any;
-    registerCredentialHostRoutes(app, { vault, token: 'host-token', verifyPass: token => signer.verify(token), runActive: async () => active,
-      live: { relay, humanStep: async () => step, expire, renewPass: (claims: RunPassClaims) => signer.sign({ ...subject, runId: claims.runId }) } });
+    registerCredentialHostRoutes(app, { vault, token: 'host-token', verifyPass: token => signer.verify(token), runActive,
+      live: { relay, runState, expire, watchExpiry, renewPass: (claims: RunPassClaims) => signer.sign({ ...subject, runId: claims.runId }) } });
     const post = (body: unknown) => app.inject({ method: 'POST', url: '/credential-host/live', headers: { authorization: 'Bearer host-token', 'x-aeeis-run-pass': signer.sign(subject) }, payload: body as any });
-    return { app, relay, expire, post, signer };
+    return { app, relay, expire, post, signer, runState, runActive, watchExpiry };
   }
   const later = () => new Date(Date.now() + 60_000).toISOString();
 
   it('takes the picture, hands back input and a fresh pass, and says when the person is done', async () => {
     const step = { status: 'waiting' as const, credentialId: CRED, expiresAt: later() };
-    const { relay, post, signer } = await api(step);
+    const { relay, post, signer, runState, runActive, watchExpiry } = await api(step);
     const first = await post({ credentialId: CRED, frame: 'QUJD', url: 'https://mail.example.com/', width: 1280, height: 800 });
     expect(first.statusCode).toBe(200);
-    expect(first.json()).toMatchObject({ events: [], waitMs: LIVE_WAIT_IDLE_MS });
+    // `step` names this wait, so the host tells a new ask from the one it was showing; the day's end is watched.
+    expect(first.json()).toMatchObject({ events: [], waitMs: LIVE_WAIT_IDLE_MS, step: '2026-12-15T08:00:00.000Z' });
+    expect(watchExpiry).toHaveBeenCalledWith(expect.objectContaining({ runId: 'run_1' }), step.expiresAt);
     expect(signer.verify(first.json().pass).runId).toBe('run_1');
     const token = relay.open('run_1', CRED, 'user_1');
     expect(relay.frame('run_1', token, 'user_1')?.frame?.frame).toBe('QUJD');
     relay.input('run_1', token, 'user_1', [{ type: 'key', key: 'Enter' }]);
     expect((await post({ credentialId: CRED })).json().events).toEqual([{ type: 'key', key: 'Enter' }]);
+    // One read of the Run answers the pictures for a moment; the general check is not read again.
+    expect(runState).toHaveBeenCalledTimes(1);
+    expect(runActive).not.toHaveBeenCalled();
     step.status = 'done' as any;
+    await new Promise(resolve => setTimeout(resolve, LIVE_STATE_TTL_MS + 50));
     expect((await post({ credentialId: CRED })).json()).toMatchObject({ end: 'done' });
+    expect(runState).toHaveBeenCalledTimes(2);
     expect((await post({ credentialId: CRED, finished: { signedIn: true } })).json()).toEqual({ ok: true });
     expect(relay.frame('run_1', token, 'user_1')).toBeUndefined();
   });
