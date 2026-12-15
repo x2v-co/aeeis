@@ -21,6 +21,13 @@ export interface LiveRunState {
 }
 /** How long one read of a Run answers the host's pictures: a few at 0.3 s while someone looks. */
 export const LIVE_STATE_TTL_MS = 1500;
+/**
+ * The host starts sending pictures as soon as the login browser says a person is needed; the Run records the wait only
+ * once that answer has come back through the sandbox. Until then (at most this long) the host is told to hold on.
+ */
+export const LIVE_GRACE_MS = 60_000;
+/** Clock difference allowed between the host's "asked at" and the Run's requestedAt (both are on aeeis-sg today). */
+const LIVE_SKEW_MS = 5_000;
 export const RUN_PASS_HEADER = 'x-aeeis-run-pass';
 /** The credential host ends a Run's login browsers on exactly this answer (credential-host/host.py RUN_ENDED). */
 export const RUN_ENDED_ERROR = '这个 Run 已经结束了';
@@ -60,6 +67,8 @@ const bodies = {
     width: z.number().int().min(1).max(4000).optional(),
     height: z.number().int().min(1).max(4000).optional(),
     finished: z.object({ signedIn: z.boolean() }).strict().optional(),
+    /** When the host started holding the browser for the ask it is showing (ms since the epoch). */
+    asked: z.number().int().positive().optional(),
   }).strict(),
 };
 
@@ -158,8 +167,13 @@ export function registerCredentialHostRoutes(app: FastifyInstance, deps: Credent
         states.delete(`${claims.tenantId}:${claims.requester}:${claims.runId}`);
         step = { ...step, status: 'expired' };
       }
+      // The ask the host is showing is not in the Run yet (no wait, or only an older one): hold on for a while.
+      const recorded = step && body.asked !== undefined ? Date.parse(step.requestedAt) >= body.asked - LIVE_SKEW_MS : Boolean(step);
+      if (!recorded && body.asked !== undefined && Date.now() - body.asked < LIVE_GRACE_MS) {
+        return { waitMs: 1000, pass: live.renewPass(claims) };
+      }
       // Nobody is waiting for this browser (any more): the host lets it go. A finished step it closes properly.
-      if (!step || step.credentialId !== body.credentialId) { live.relay.forget(run.runId); return { end: 'declined' }; }
+      if (!step || step.credentialId !== body.credentialId || !recorded) { live.relay.forget(run.runId); return { end: 'declined' }; }
       if (step.status !== 'waiting') return { end: step.status, pass: live.renewPass(claims) };
       live.watchExpiry(claims, step.expiresAt);
       const frame = body.frame && body.width && body.height ? { frame: body.frame, url: body.url ?? '', width: body.width, height: body.height } : undefined;

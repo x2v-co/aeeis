@@ -6,7 +6,7 @@ import type { ModelRequest } from '../src/runtime/model.js';
 import type { ToolGateway } from '../src/integrations.js';
 import type { RunCredentialPort } from '../src/runtime/run-credentials.js';
 import { explainRun } from '../src/runtime/explanation.js';
-import { HumanStepExpiry, LiveRelay, LIVE_VIEWER_IDLE_MS, LIVE_WAIT_IDLE_MS, LIVE_WAIT_WATCHED_MS } from '../src/credential-live.js';
+import { EXPIRY_SLACK_MS, HumanStepExpiry, LiveRelay, LIVE_VIEWER_IDLE_MS, LIVE_WAIT_IDLE_MS, LIVE_WAIT_WATCHED_MS } from '../src/credential-live.js';
 import { LIVE_STATE_TTL_MS, registerCredentialHostRoutes, RUN_ENDED_ERROR } from '../src/credential-host-api.js';
 import { RunPassSigner, type RunPassClaims } from '../src/run-pass.js';
 import { randomBytes } from 'node:crypto';
@@ -161,13 +161,13 @@ describe('the end of a wait for a person (§5.5)', () => {
       expiry.watch('run_1', new Date(now + 1000).toISOString(), end('first'));
       expiry.watch('run_1', new Date(now + 1000).toISOString(), end('same time again'));
       expiry.watch('run_2', new Date(now - 1000).toISOString(), end('already past'));
-      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(EXPIRY_SLACK_MS);
       expect(ended).toEqual(['already past']);
       await vi.advanceTimersByTimeAsync(1000);
       expect(ended).toEqual(['already past', 'first']);
       expiry.watch('run_3', new Date(now + 1000).toISOString(), end('old'));
       expiry.watch('run_3', new Date(now + 5000).toISOString(), end('new'));
-      await vi.advanceTimersByTimeAsync(5000);
+      await vi.advanceTimersByTimeAsync(5000 + EXPIRY_SLACK_MS);
       expect(ended).toEqual(['already past', 'first', 'new']);
     } finally { vi.useRealTimers(); }
   });
@@ -213,6 +213,21 @@ describe('the credential host\'s live route (§5.5)', () => {
     expect(runState).toHaveBeenCalledTimes(2);
     expect((await post({ credentialId: CRED, finished: { signedIn: true } })).json()).toEqual({ ok: true });
     expect(relay.frame('run_1', token, 'user_1')).toBeUndefined();
+  });
+
+  it('tells the host to hold on until the Run has recorded the ask it is showing, then ends after the grace', async () => {
+    const asked = Date.now();
+    // Not recorded yet: no wait at all, or only the last one (done before this ask began).
+    const none = await api(undefined);
+    expect((await none.post({ credentialId: CRED, asked })).json()).toMatchObject({ waitMs: 1000, pass: expect.any(String) });
+    const older = await api({ status: 'done', credentialId: CRED, requestedAt: new Date(asked - 10 * 60_000).toISOString(), expiresAt: later() });
+    expect((await older.post({ credentialId: CRED, asked })).json()).not.toHaveProperty('end');
+    // Recorded: the new wait is shown, and once it is done the host is told so.
+    const recorded = await api({ status: 'waiting', credentialId: CRED, requestedAt: new Date(asked + 300).toISOString(), expiresAt: later() });
+    expect((await recorded.post({ credentialId: CRED, asked })).json()).toMatchObject({ waitMs: LIVE_WAIT_IDLE_MS });
+    // A minute on, still nothing: the host lets go.
+    const gone = await api(undefined);
+    expect((await gone.post({ credentialId: CRED, asked: Date.now() - 61_000 })).json()).toEqual({ end: 'declined' });
   });
 
   it('ends a wait past its day, lets go of a browser nobody waits for, and refuses a Run that ended', async () => {

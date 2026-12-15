@@ -115,6 +115,7 @@ export class LiveRelay {
  * Timers live in this process: they are set again whenever the API sees a waiting Run (a picture from the host, the
  * Run being opened, the wait starting), and a wait already past its day ends at once.
  */
+export const EXPIRY_SLACK_MS = 2000;
 export class HumanStepExpiry {
   private readonly timers = new Map<string, { expiresAt: string; timer: ReturnType<typeof setTimeout> }>();
   constructor(private readonly clock: () => number = Date.now) {}
@@ -123,7 +124,9 @@ export class HumanStepExpiry {
   watch(runId: string, expiresAt: string, expire: () => Promise<void>): void {
     if (this.timers.get(runId)?.expiresAt === expiresAt) return;
     this.cancel(runId);
-    const delay = Math.max(0, Date.parse(expiresAt) - this.clock());
+    // A little late on purpose: a timer that fires a moment early (the wall clock was adjusted) would be refused as
+    // 「还没到一天」 and not tried again.
+    const delay = Math.max(0, Date.parse(expiresAt) - this.clock()) + EXPIRY_SLACK_MS;
     if (!Number.isFinite(delay)) return;
     const timer = setTimeout(() => {
       this.timers.delete(runId);

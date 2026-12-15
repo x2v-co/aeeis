@@ -162,7 +162,11 @@ for line in sys.stdin:
     elif m["op"] == "frame":
         say({"result": {"frame": "SlBFRw==", "url": "https://github.com/login", "width": 1280, "height": 800}})
     elif m["op"] == "input":
-        inputs = m["events"]; say({"result": {"applied": len(inputs)}})
+        inputs = m["events"]
+        if any(e.get("text") == "garble" for e in inputs):
+            sys.stdout.write("this is not a reply\\n"); sys.stdout.flush()
+        else:
+            say({"result": {"applied": len(inputs)}})
     elif m["op"] == "finish":
         saved = ask({"need": "save", "session": {"origin": "https://github.com", "state": {"cookies": [], "origins": []}, "savedAt": "2026-12-15T10:00:00Z"}})
         say({"result": {"signedIn": True, "saved": saved.get("ok"), "inputs": inputs}})
@@ -326,6 +330,28 @@ describe('host.py (§5.1, §5.3)', () => {
     phase = 'third';
     await waitFor(() => calls.filter(call => call.path === 'live' && call.body.finished).length === 2);
     expect(calls.filter(call => call.path === 'live' && call.body.finished)).toHaveLength(2);
+  });
+
+  it('says when the ask began, rides out an answer it cannot read, and ends a login browser that fails (§5.5)', async () => {
+    const before = Date.now();
+    const { calls, port, signer } = await harness(() => true, 200, (_body, n) => n === 1 ? ['not', 'an', 'object']
+      : n === 2 ? { step: 'A', waitMs: 100, events: [{ type: 'text', text: 'garble' }] } : { step: 'A', waitMs: 100 });
+    const ask = () => post(port, '/browse', { session: credential, steps: [{ action: 'ask_human', kind: 'sms', reason: 'code' }] }, { 'x-aeeis-run-pass': signer.sign(subject()) });
+    await ask();
+    await waitFor(() => calls.filter(call => call.path === 'live').length >= 2);
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    const lives = calls.filter(call => call.path === 'live');
+    // The API waits for the Run to record the ask that began at `asked`.
+    expect(lives[0]!.body.asked).toBeGreaterThanOrEqual(before - 1000);
+    expect(lives[0]!.body.asked).toBeLessThanOrEqual(Date.now());
+    // The unreadable answer was retried; the browser that answered nonsense was ended, so nothing more was sent.
+    expect(lives).toHaveLength(2);
+    // The next call opens a new login browser, and a new ask gets pictures again.
+    const opens = calls.filter(call => call.path === 'open').length;
+    await ask();
+    expect(calls.filter(call => call.path === 'open').length).toBe(opens + 1);
+    await waitFor(() => calls.filter(call => call.path === 'live').length >= 3);
+    expect(calls.filter(call => call.path === 'live').length).toBeGreaterThanOrEqual(3);
   });
 
   it('lets a person go without finishing: the relay stops when the API says so, and the browser closes as idle later (§5.5)', async () => {
