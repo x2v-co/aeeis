@@ -317,16 +317,18 @@ class Page:
     url = 'https://site.test/leak'
     broken = 0
     arriving = None
+    blank = 0
     def wait_for_load_state(self, *a, **k):
         if self.arriving: self.url, self.arriving = self.arriving, None
-    def wait_for_timeout(self, ms): pass
+    def wait_for_timeout(self, ms):
+        if self.blank: self.blank -= 1
     def title(self):
         if self.broken:
             self.broken -= 1
             raise Exception('Page.title: Execution context was destroyed')
         return 'Leak'
     def query_selector(self, s): return Body()
-    def inner_text(self, s): return 'your password is hunter2-secret'
+    def inner_text(self, s): return '' if self.blank else 'your password is hunter2-secret'
 b = login_browser.LoginBrowser()
 b.table.add('Test site', 'hunter2-secret')
 b.page = Page()
@@ -341,7 +343,26 @@ failed = b.view(False)
 b.page.broken = 0
 b.page.arriving = 'https://site.test/after'
 arrived = b.view(False)
-login_browser.PROTOCOL_OUT.write(json.dumps({'arrived': arrived['url'], 'reports': [r['action'] for r in reports], 'first': first, 'again': again, 'settled': settled, 'failed': failed}))
+# run_038a9ce8: loaded, but the page draws its text a moment later. It is read once there is some.
+b.credential = {'origins': ['https://site.test'], 'blockedPaths': [], 'hasTotp': False}
+b.page.blank = 3
+drawn = b.view(False)
+# A blank page, or one off the credential's sites, is read as it is: no wait.
+b.page.url, b.page.blank = 'about:blank', 3
+blank = [b.view(False)['text'], b.page.blank]
+b.page.url, b.page.blank = 'https://elsewhere.test/', 3
+elsewhere = [b.view(False)['text'], b.page.blank]
+b.page.url, b.page.blank = 'https://site.test/after', 0
+# A page that stays empty is read as empty once the wait is over.
+login_browser.EMPTY_PAGE_WAIT_MS = 20
+b.page.blank = 10 ** 9
+empty = b.view(False)
+# Reading keeps to its budget, however long the page stays empty.
+login_browser.EMPTY_PAGE_WAIT_MS, login_browser.READ_BUDGET_MS = 10 ** 6, 30
+started = __import__('time').monotonic()
+b.view(False)
+read_seconds = __import__('time').monotonic() - started
+login_browser.PROTOCOL_OUT.write(json.dumps({'blank': blank, 'elsewhere': elsewhere, 'readSeconds': read_seconds, 'drawn': drawn['text'], 'empty': empty['text'], 'arrived': arrived['url'], 'reports': [r['action'] for r in reports], 'first': first, 'again': again, 'settled': settled, 'failed': failed}))
 `, null);
     expect(out.first.text).toBe('your password is [已隐藏：Test site]');
     expect(out.again.hidden).toBe(1);
@@ -352,6 +373,11 @@ login_browser.PROTOCOL_OUT.write(json.dumps({'arrived': arrived['url'], 'reports
     expect(out.failed.viewError).toContain('Execution context was destroyed');
     // A navigation finishing while the page settles: the address names the page the title and text came from.
     expect(out.arrived).toBe('https://site.test/after');
+    expect(out.drawn).toBe('your password is [已隐藏：Test site]');
+    expect(out.empty).toBe('');
+    expect(out.blank).toEqual(['', 3]);
+    expect(out.elsewhere).toEqual(['', 3]);
+    expect(out.readSeconds).toBeLessThan(1);
   });
 });
 
@@ -359,6 +385,7 @@ describe('the login browser says which failed steps the Bot may correct (§5.2)'
   it('marks a page with no login form, a missing box and a browser error for retry, never a refusal from the vault, nor anything after a password went in', () => {
     const out = py(`
 import login_browser
+login_browser.EMPTY_PAGE_WAIT_MS = 0  # these fake pages have no body to draw
 class PlaywrightError(Exception): pass
 checks = []
 def ask(m):

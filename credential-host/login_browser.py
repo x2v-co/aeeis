@@ -60,6 +60,13 @@ SIGNED_OUT_POLL_MS = 500
 CALL_BUDGET_MS = 48000
 # The least a page load at the end of a call gets, even when the budget is spent: enough to notice it already loaded.
 LOAD_FLOOR_MS = 1000
+# A page that has loaded but shows no text yet (a site that redirects and then draws itself with script, run_038a9ce8)
+# gets this long to show some before it is read. Part of the time CALL_BUDGET_MS leaves for reading the page.
+EMPTY_PAGE_WAIT_MS = 3000
+EMPTY_PAGE_POLL_MS = 250
+# Reading the page at the end of a call, retries and waits included, keeps to this: what CALL_BUDGET_MS leaves of the
+# call's 60 s (less the sandbox's 5 s margin), with a little room for the screenshot and the reply.
+READ_BUDGET_MS = 6000
 # Cookies every visit changes (analytics, bot checks): they say nothing about a login.
 NOT_LOGIN_COOKIE = re.compile(r'^(_ga|_gid|_gat|_gcl|_fbp|_fbc|__cf|cf_|_cfuvid|hm_|_clck|_clsk|_hj|__utm|_uet|_tt_|ttwid|_ym)', re.I)
 # The button that sends a login form, for forms that Enter does not send ("继续 →", "登录", "Sign in").
@@ -613,18 +620,38 @@ class LoginBrowser:
 
     def settled_text(self):
         """Title and body text. Right after a navigation fails Chromium is still swapping in its error page, and reading
-        then throws "Execution context was destroyed": wait a moment and read again."""
+        then throws "Execution context was destroyed": wait a moment and read again. All of it within READ_BUDGET_MS."""
+        deadline = time.monotonic() + READ_BUDGET_MS / 1000
+
+        def left(most):
+            return int(max(0, min(most, (deadline - time.monotonic()) * 1000)))
+
         for attempt in range(4):
             try:
-                self.page.wait_for_load_state('load', timeout=5000)
+                self.page.wait_for_load_state('load', timeout=max(1, left(5000)))
             except Exception:
                 pass
             try:
-                return self.page.title(), (self.page.inner_text('body') if self.page.query_selector('body') else '')
+                return self.page.title(), self.text_once_drawn(left(EMPTY_PAGE_WAIT_MS))
             except Exception as error:
-                if attempt == 3 or 'context was destroyed' not in str(error):
+                if attempt == 3 or left(250) <= 0 or 'context was destroyed' not in str(error):
                     raise
-                self.page.wait_for_timeout(250)
+                self.page.wait_for_timeout(left(250))
+
+    def text_once_drawn(self, wait_ms):
+        """The body text, waiting up to wait_ms while it is still empty: an empty page sends the model off to wait and
+        look again (one call wasted), or to report that the page showed nothing. Only on the credential's own sites: a
+        blank page (about:blank, a call with no url) or one elsewhere is read as it is."""
+        origins = (self.credential or {}).get('origins') or []
+        if vault_checks.origin_of(self.page.url) not in origins:
+            wait_ms = 0
+        deadline = time.monotonic() + wait_ms / 1000
+        while True:
+            text = self.page.inner_text('body') if self.page.query_selector('body') else ''
+            left = int((deadline - time.monotonic()) * 1000)
+            if text.strip() or left <= 0:
+                return text
+            self.page.wait_for_timeout(min(EMPTY_PAGE_POLL_MS, left))
 
     def view(self, screenshot):
         """What goes back to the model: address, title, text and a screenshot, all through the redaction table."""
