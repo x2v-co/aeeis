@@ -73,6 +73,14 @@ NOT_LOGIN_COOKIE = re.compile(r'^(_ga|_gid|_gat|_gcl|_fbp|_fbc|__cf|cf_|_cfuvid|
 SUBMIT_BUTTON = re.compile(r'^(继续|登录|登入|下一步|确定|log\s*-?\s*in|sign\s*-?\s*in|continue|next|submit)\b', re.I)
 TEXT_LIMIT = 4000
 MAX_STEPS = 30
+# A person doing one step the site wants (credential vault section 5.5): what the Bot may ask for, and the frames and
+# input the credential host relays between this browser and the person's screen.
+HUMAN_KINDS = ('captcha', 'sms', 'app_confirm', 'email', 'other')
+HUMAN_REASON_MAX = 80
+FRAME_QUALITY = 60
+MAX_INPUT_EVENTS = 50
+INPUT_KEY = re.compile(r'^[A-Za-z0-9]$|^(Enter|Tab|Backspace|Delete|Escape|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Home|End|PageUp|PageDown|Space)$')
+INPUT_TEXT_MAX = 200
 PROTOCOL_OUT = sys.stdout
 # Nothing else may write to the protocol stream: Playwright and Chromium chatter goes to stderr.
 sys.stdout = sys.stderr
@@ -173,6 +181,7 @@ class LoginBrowser:
         self.password_typed = False  # a password went into the page during this browse
         self.blocked = {}  # rule -> refusals this browse; the first is reported at once, the rest in one line at the end
         self.leaks_reported = set()  # (address, action, labels) already recorded, so an unchanged page is not counted twice
+        self.human_from = None  # the page a person was asked to help on (section 5.5): where their login is judged from
 
     # -- lifecycle ------------------------------------------------------------------------------------------------
 
@@ -447,6 +456,17 @@ class LoginBrowser:
 
     # -- one browse -----------------------------------------------------------------------------------------------
 
+    def human(self, op, message):
+        """The credential host relaying for a person (section 5.5). A failure is an error, never a crash of this browser."""
+        try:
+            if op == 'frame':
+                return self.frame()
+            if op == 'input':
+                return self.human_input(message.get('events'))
+            return self.finish_human()
+        except Exception as error:
+            return {'error': '浏览器这一步没做成：' + self.table.redact(str(error).split('\n')[0][:200])[0]}
+
     def browse(self, message):
         from playwright.sync_api import Error as PlaywrightError
         steps = message.get('steps', [])[:MAX_STEPS]
@@ -483,6 +503,9 @@ class LoginBrowser:
                 else:
                     result['restoredSession'] = True
                     self.signed_in = True
+            asking = [step for step in steps if step.get('action') == 'ask_human']
+            if asking:
+                return self.ask_human(steps, result)
             on_site = vault_checks.origin_of(self.page.url) in self.credential['origins']
             if self.pending_login and on_site and not self.signed_in:
                 # A login sent in an earlier call that the site finished after that call ended (cn.toolkit.fun: a bot
@@ -554,6 +577,86 @@ class LoginBrowser:
             return {'error': '浏览器这一步没做成：' + self.table.redact(str(error).split('\n')[0][:300])[0], **({'retry': True} if retry else {}), **self.view(False)}
         result.update(self.view(message.get('screenshot', True)))
         return {'result': result}
+
+    def ask_human(self, steps, result):
+        """The Bot asks a person to do one step on this page (section 5.5). Nothing on the page changes: the credential host
+        keeps this browser open for the person, and the Run waits for them."""
+        if len(steps) != 1:
+            raise Refused('ask_human 要单独一次调用：先做完别的步骤，再只发 ask_human 这一步', retry=True)
+        step = steps[0]
+        kind = step.get('kind') if step.get('kind') in HUMAN_KINDS else 'other'
+        reason = re.sub(r'\s+', ' ', str(step.get('reason') or '')).strip()[:HUMAN_REASON_MAX]
+        self.human_from = self.page.url
+        if self.before_login is None:
+            self.before_login = self.context.cookies()
+        result['askHuman'] = {'kind': kind, 'reason': self.table.redact(reason)[0]}
+        result.update(self.view(False))
+        return {'result': result}
+
+    def frame(self):
+        """One picture of the page for the person helping (section 5.5), painted over where a value is, as the model's
+        screenshots are. Nothing else about the page goes out."""
+        size = self.page.viewport_size or {'width': 1280, 'height': 800}
+        jpeg = self.painted(lambda: self.page.screenshot(type='jpeg', quality=FRAME_QUALITY))
+        url, _ = self.table.redact(self.page.url)
+        return {'result': {'frame': base64.b64encode(jpeg).decode(), 'url': url[:2000], 'width': size['width'], 'height': size['height']}}
+
+    def human_input(self, events):
+        """Clicks, keys and text from the person, in order. Never recorded or sent anywhere. The page's requests still go
+        through the egress allowlist and blockedPaths like any other."""
+        done = 0
+        for event in (events or [])[:MAX_INPUT_EVENTS]:
+            if not isinstance(event, dict):
+                continue
+            kind = event.get('type')
+            try:
+                if kind == 'click':
+                    x, y = float(event.get('x', -1)), float(event.get('y', -1))
+                    size = self.page.viewport_size or {'width': 1280, 'height': 800}
+                    if 0 <= x <= size['width'] and 0 <= y <= size['height']:
+                        self.page.mouse.click(x, y)
+                        done += 1
+                elif kind == 'key' and INPUT_KEY.match(str(event.get('key', ''))):
+                    self.page.keyboard.press(' ' if event['key'] == 'Space' else event['key'])
+                    done += 1
+                elif kind == 'text' and isinstance(event.get('text'), str) and event['text']:
+                    self.page.keyboard.type(event['text'][:INPUT_TEXT_MAX])
+                    done += 1
+                elif kind == 'scroll':
+                    self.page.mouse.wheel(0, max(-2000, min(2000, float(event.get('dy', 0)))))
+                    done += 1
+            except Exception:
+                # A click on a page that is navigating, say: the next frame shows the person where things are.
+                continue
+        self.report_blocked()
+        return {'result': {'applied': done}}
+
+    def finish_human(self):
+        """The person said they are done: if the site now shows them signed in, keep the login (section 5.4)."""
+        try:
+            self.page.wait_for_load_state('load', timeout=5000)
+        except Exception:
+            pass
+        signed_in = self.save_if_logged_in(self.human_from or self.page.url) if not self.signed_in else True
+        self.human_from = None
+        return {'result': {'signedIn': bool(signed_in)}}
+
+    def painted(self, take):
+        """Runs `take` (a screenshot) with every shown value and every box we typed into painted over."""
+        boxes = [box for box in self.page.evaluate(TEXT_BOXES_SCRIPT) if self.table.matches(box['text'])]
+        for handle in self.filled:
+            try:
+                rect = handle.bounding_box()
+            except Exception:
+                rect = None
+            if rect:
+                scroll = self.page.evaluate('() => [scrollX, scrollY]')
+                boxes.append({'x': rect['x'] + scroll[0], 'y': rect['y'] + scroll[1], 'w': rect['width'], 'h': rect['height']})
+        self.page.evaluate(PAINT_SCRIPT, [{k: b[k] for k in ('x', 'y', 'w', 'h')} for b in boxes])
+        try:
+            return take()
+        finally:
+            self.page.evaluate(UNPAINT_SCRIPT)
 
     def call_left(self, most):
         """Milliseconds this call may still wait: at most `most`."""
@@ -673,20 +776,7 @@ class LoginBrowser:
             out['text'] = out['text'][:TEXT_LIMIT]
             hits.extend(found)
             if screenshot:
-                boxes = [box for box in self.page.evaluate(TEXT_BOXES_SCRIPT) if self.table.matches(box['text'])]
-                for handle in self.filled:
-                    try:
-                        rect = handle.bounding_box()
-                    except Exception:
-                        rect = None
-                    if rect:
-                        scroll = self.page.evaluate('() => [scrollX, scrollY]')
-                        boxes.append({'x': rect['x'] + scroll[0], 'y': rect['y'] + scroll[1], 'w': rect['width'], 'h': rect['height']})
-                self.page.evaluate(PAINT_SCRIPT, [{k: b[k] for k in ('x', 'y', 'w', 'h')} for b in boxes])
-                try:
-                    out['screenshot'] = base64.b64encode(self.page.screenshot(type='png')).decode()
-                finally:
-                    self.page.evaluate(UNPAINT_SCRIPT)
+                out['screenshot'] = base64.b64encode(self.painted(lambda: self.page.screenshot(type='png'))).decode()
         except Exception as error:
             out['viewError'] = self.table.redact(str(error).split('\n')[0][:200])[0]
         for kind, action in (('value', 'leak_redacted'), ('format', 'secret_pattern_redacted')):
@@ -712,6 +802,8 @@ def main():
                 send(browser.open(message))
             elif op == 'browse':
                 send(browser.browse(message))
+            elif op in ('frame', 'input', 'finish'):
+                send(browser.human(op, message))
             elif op == 'close':
                 break
             else:

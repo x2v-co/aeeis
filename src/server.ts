@@ -391,6 +391,7 @@ const credentialHost = credentialSetup.vault && runPassSigner && credentialHostE
     const run = await withTenantScope(claims.tenantId, () => repository.get(claims.runId, { owner: claims.requester, tenantId: claims.tenantId })).catch(() => undefined);
     return Boolean(run && !FINISHED_RUN.has(run.status));
   },
+  renewPass: ({ iat: _iat, exp: _exp, ...subject }: RunPassClaims) => runPassSigner.sign(subject),
 } : undefined;
 if (credentialHost) console.log(JSON.stringify({ protocol: 'aeeis-credential-host-api/1', enabled: true, runPassPublicKey: runPassSigner!.publicKeyBase64() }));
 // People already on the list are active members, and a listed operator is an administrator.

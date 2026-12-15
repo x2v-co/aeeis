@@ -518,6 +518,18 @@ export interface AgentRun {
     decision?: ActionDecision; actor?: string; decidedAt?: string;
   };
   question?: { taskId: string; text: string; kind?: 'missing_source' | 'missing_capability' | 'clarification' | 'external_clarification'; missing?: string[] };
+  /**
+   * Credential vault §5.5: the Bot asked a person to do one step on a saved login's site (a code, a captcha). The Run
+   * waits (`needs_input`) while the credential host keeps that login browser for the person. `waiting` until they
+   * finish (`done`), give up (`declined`) or a day passes (`expired`). `reason` is the Bot's own words, unverified.
+   */
+  humanStep?: {
+    status: 'waiting' | 'done' | 'declined' | 'expired'; credentialId: string; label?: string;
+    kind: 'captcha' | 'sms' | 'app_confirm' | 'email' | 'other'; reason: string; taskId: string;
+    requestedAt: string; expiresAt: string; finishedAt?: string; by?: string;
+  };
+  /** How many times this Run asked a person for a step (§5.5): at most 3. */
+  humanStepsAsked?: number;
   answers: Array<{ taskId: string; question: string; answer: string }>;
   review?: Review;
   acceptance?: string[];

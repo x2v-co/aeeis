@@ -159,6 +159,17 @@ for line in sys.stdin:
         say({"ok": True, "restored": bool(m.get("session"))}); opened = m
     elif m["op"] == "close":
         break
+    elif m["op"] == "frame":
+        say({"result": {"frame": "SlBFRw==", "url": "https://github.com/login", "width": 1280, "height": 800}})
+    elif m["op"] == "input":
+        inputs = m["events"]; say({"result": {"applied": len(inputs)}})
+    elif m["op"] == "finish":
+        saved = ask({"need": "save", "session": {"origin": "https://github.com", "state": {"cookies": [], "origins": []}, "savedAt": "2026-12-15T10:00:00Z"}})
+        say({"result": {"signedIn": True, "saved": saved.get("ok"), "inputs": inputs}})
+    elif any(step.get("action") == "ask_human" for step in m.get("steps") or []):
+        inputs = []
+        ask({"need": "check"})
+        say({"result": {"askHuman": {"kind": "sms", "reason": "短信验证码"}, "url": m.get("url") or "https://github.com/login"}})
     elif "hang" in m["url"]:
         import time; time.sleep(60)
     elif "garbage" in m["url"]:
@@ -201,7 +212,7 @@ async function started(child: ChildProcess, pattern: string): Promise<void> {
 }
 
 describe('host.py (§5.1, §5.3)', () => {
-  async function harness(checkOk: () => boolean = () => true, sessionStatus = 200) {
+  async function harness(checkOk: () => boolean = () => true, sessionStatus = 200, live?: (body: any, n: number) => unknown, env: Record<string, string> = {}) {
     const calls: Array<{ path: string; body: any; pass: string | undefined; token: string | undefined }> = [];
     const api = createServer(async (request, response) => {
       const body = JSON.parse(await readBody(request) || '{}');
@@ -214,6 +225,7 @@ describe('host.py (§5.1, §5.3)', () => {
         fill: { ok: true, value: 'Sup3r-Secret-Pa55' }, report: { ok: true }, session: { ok: true }, 'session/drop': { ok: true },
       };
       response.setHeader('content-type', 'application/json');
+      if (path === 'live' && live) { response.end(JSON.stringify(live(body, calls.filter(call => call.path === 'live').length))); return; }
       if (path === 'session' && sessionStatus !== 200) { response.statusCode = sessionStatus; response.end(JSON.stringify({ error: 'A saved login is at most 512 KB' })); return; }
       response.end(JSON.stringify(answers[path] ?? {}));
     });
@@ -226,7 +238,7 @@ describe('host.py (§5.1, §5.3)', () => {
       env: {
         PATH: process.env.PATH!, AEEIS_RUN_PASS_PUBLIC_KEY: signer.publicKeyBase64(), AEEIS_CREDENTIAL_HOST_TOKEN: 'host-token-123', AEEIS_API_URL: `http://127.0.0.1:${apiPort}`,
         AEEIS_SANDBOX_HOSTS: JSON.stringify({ 'sandbox-a': ['127.0.0.1'], 'sandbox-b': ['100.64.0.99'] }), AEEIS_LOGIN_BROWSER_COMMAND: JSON.stringify(['python3', '-I', '-u', join(dir, 'stub_browser.py')]),
-        AEEIS_CREDENTIAL_HOST_BIND: '127.0.0.1', AEEIS_CREDENTIAL_HOST_PORT: String(port), AEEIS_LOGIN_BROWSE_SECONDS: '2',
+        AEEIS_CREDENTIAL_HOST_BIND: '127.0.0.1', AEEIS_CREDENTIAL_HOST_PORT: String(port), AEEIS_LOGIN_BROWSE_SECONDS: '2', AEEIS_LOGIN_RELAY_PAUSE_SECONDS: '0.1', ...env,
       }, stdio: ['ignore', 'pipe', 'inherit'],
     });
     cleanup.push(() => child.kill());
@@ -250,6 +262,38 @@ describe('host.py (§5.1, §5.3)', () => {
     await post(port, '/browse', { session: credential, url: 'https://github.com/', steps: [] }, { 'x-aeeis-run-pass': pass });
     expect(calls.filter(call => call.path === 'open')).toHaveLength(1);
     expect(calls.filter(call => call.path === 'alive')).toHaveLength(1);
+  });
+
+  it('keeps the browser for a person the Bot asked for, relays the page and their clicks with a fresh pass, and keeps the login they made (§5.5)', async () => {
+    const signer2 = new RunPassSigner(randomBytes(32));
+    const fresh = signer2.sign(subject());
+    const { calls, port, signer } = await harness(() => true, 200, (body, n) => n === 1 ? { pass: fresh, events: [{ type: 'click', x: 10, y: 20 }, { type: 'text', text: '123456' }], waitMs: 100 }
+      : body.finished ? { ok: true } : { pass: fresh, end: 'done' });
+    const pass = signer.sign(subject());
+    const asked = await post(port, '/browse', { session: credential, steps: [{ action: 'ask_human', kind: 'sms', reason: '短信验证码' }] }, { 'x-aeeis-run-pass': pass });
+    expect(asked.body.result.askHuman).toEqual({ kind: 'sms', reason: '短信验证码' });
+    const deadline = Date.now() + 10_000;
+    while (!calls.some(call => call.path === 'live' && call.body.finished) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+    const relayed = calls.filter(call => call.path === 'live' || call.path === 'session');
+    // The picture goes out with the Run's pass first, then with the fresh one the API handed back.
+    expect(relayed[0]).toMatchObject({ path: 'live', pass, body: { credentialId: credential, frame: 'SlBFRw==', url: 'https://github.com/login', width: 1280, height: 800 } });
+    expect(relayed[1]).toMatchObject({ path: 'live', pass: fresh });
+    // Done: the login the person made is saved with the fresh pass, and the API hears whether it worked.
+    expect(relayed[2]).toMatchObject({ path: 'session', pass: fresh, body: { credentialId: credential, version: 3 } });
+    expect(relayed[3]).toMatchObject({ path: 'live', pass: fresh, body: { credentialId: credential, finished: { signedIn: true } } });
+    expect(relayed).toHaveLength(4);
+    // The person's input reached the page, and nothing of it was sent to the API.
+    expect(JSON.stringify(calls)).not.toContain('123456');
+  });
+
+  it('lets a person go without finishing: the relay stops when the API says so, and the browser closes as idle later (§5.5)', async () => {
+    const { calls, port, signer } = await harness(() => true, 200, () => ({ end: 'declined' }));
+    await post(port, '/browse', { session: credential, steps: [{ action: 'ask_human', kind: 'captcha', reason: '' }] }, { 'x-aeeis-run-pass': signer.sign(subject()) });
+    const deadline = Date.now() + 5_000;
+    while (!calls.some(call => call.path === 'live') && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+    await new Promise(resolve => setTimeout(resolve, 500));
+    expect(calls.filter(call => call.path === 'live')).toHaveLength(1);
+    expect(calls.some(call => call.path === 'session')).toBe(false);
   });
 
   it('refuses a forged pass, a pass for another machine, a missing permission and a bad session', async () => {
@@ -441,6 +485,74 @@ login_browser.PROTOCOL_OUT.write(json.dumps({k: {'error': v['error'], 'retry': v
     // Once a password was typed, another try would type it again: those failures end the step for good.
     expect(out.after_password).toEqual({ error: expect.stringContaining('浏览器这一步没做成：Timeout'), retry: null });
     expect(out.missing_after_password).toEqual({ error: '找不到输入框：#code', retry: null });
+  });
+});
+
+describe('a person doing one step on the site (§5.5)', () => {
+  it('asks for a person only in a call of its own, without touching the page, and relays painted frames and checked input', () => {
+    const out = py(`
+import login_browser
+login_browser.EMPTY_PAGE_WAIT_MS = 0
+class PlaywrightError(Exception): pass
+login_browser.ask = lambda m: {'ok': True}
+class Mouse:
+    def __init__(self): self.done = []
+    def click(self, x, y): self.done.append(['click', x, y])
+    def wheel(self, dx, dy): self.done.append(['wheel', dy])
+class Keyboard:
+    def __init__(self, mouse): self.mouse = mouse
+    def press(self, key): self.mouse.done.append(['press', key])
+    def type(self, text): self.mouse.done.append(['type', text])
+class Page:
+    url = 'https://site.test/verify'
+    viewport_size = {'width': 1280, 'height': 800}
+    def __init__(self): self.mouse = Mouse(); self.keyboard = Keyboard(self.mouse); self.painted = []; self.clicked = []
+    def query_selector_all(self, s): return []
+    def query_selector(self, s): return None
+    def wait_for_load_state(self, *a, **k): pass
+    def wait_for_timeout(self, ms): pass
+    def title(self): return 'Verify'
+    def inner_text(self, s): return 'Enter the code'
+    def click(self, s): self.clicked.append(s)
+    def evaluate(self, script, arg=None):
+        if arg is not None: self.painted.append(len(arg))
+        return []
+    def screenshot(self, **k): return b'JPEG' if k.get('type') == 'jpeg' else b'PNG'
+    @property
+    def main_frame(self): return self
+    @property
+    def frames(self): return [self]
+b = login_browser.LoginBrowser()
+b.page = Page()
+b.credential = {'origins': ['https://site.test'], 'blockedPaths': [], 'hasTotp': False}
+b.restored = False
+class Context:
+    def cookies(self): return [{'name': 'x', 'value': '1', 'domain': 'site.test'}]
+b.context = Context()
+def run(steps):
+    b.blocked = {}
+    b.password_typed = False
+    return b._browse({'steps': steps}, steps, None, {}, None, PlaywrightError)
+mixed = run([{'action': 'click', 'selector': '#a'}, {'action': 'ask_human', 'kind': 'sms', 'reason': 'x'}])
+asked = run([{'action': 'ask_human', 'kind': 'teleport', 'reason': '  请输入   短信验证码 ' + 'x' * 200}])
+frame = b.human('frame', {})
+events = [{'type': 'click', 'x': 10, 'y': 20}, {'type': 'click', 'x': 99999, 'y': 1}, {'type': 'key', 'key': 'Enter'}, {'type': 'key', 'key': 'Control+W'},
+    {'type': 'text', 'text': '123456'}, {'type': 'scroll', 'dy': 99999}, {'type': 'navigate', 'url': 'https://evil.test'}, 'nonsense']
+applied = b.human('input', {'events': events})
+login_browser.PROTOCOL_OUT.write(json.dumps({'mixed': mixed, 'asked': asked['result']['askHuman'], 'clicked': b.page.clicked, 'from': b.human_from,
+    'frame': frame, 'applied': applied, 'done': b.page.mouse.done, 'painted': b.page.painted}))
+`, null);
+    expect(out.mixed).toMatchObject({ error: expect.stringContaining('ask_human 要单独一次调用'), retry: true });
+    // Nothing on the page moved, and the kind and reason are what the card may show: a known kind, 80 characters at most.
+    expect(out.clicked).toEqual([]);
+    expect(out.asked.kind).toBe('other');
+    expect(out.asked.reason).toBe(`请输入 短信验证码 ${'x'.repeat(70)}`);
+    expect(out.from).toBe('https://site.test/verify');
+    expect(out.frame).toEqual({ result: { frame: Buffer.from('JPEG').toString('base64'), url: 'https://site.test/verify', width: 1280, height: 800 } });
+    expect(out.painted.length).toBeGreaterThan(0);
+    // Off-screen clicks, keys outside the list and anything that is not a click, key, text or scroll are dropped.
+    expect(out.applied).toEqual({ result: { applied: 4 } });
+    expect(out.done).toEqual([['click', 10, 20], ['press', 'Enter'], ['type', '123456'], ['wheel', 2000]]);
   });
 });
 

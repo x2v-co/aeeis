@@ -97,6 +97,8 @@ import { sendInviteMail } from '../mail/invite-mail.js';
 import { MemoryProblem, PersonalMemories, memorySecretKind, rememberedText } from '../personal-memories.js';
 import { CredentialProblem, type CredentialVault } from '../credential-vault.js';
 import { CREDENTIAL_HOST_PREFIX, registerCredentialHostRoutes, type CredentialHostApiDeps } from '../credential-host-api.js';
+import { LiveRelay, liveEventSchema } from '../credential-live.js';
+import type { RunPassClaims } from '../run-pass.js';
 import { CHANNEL_PENDING_LIMIT, MEMORY_PROPOSAL_MAX_TOKENS, MEMORY_PROPOSAL_SYSTEM, MemoryProposer, type ChannelProposalPort, type MemoryProposalQueue } from '../memory-proposals.js';
 import { starterBot } from '../starter-bots.js';
 import { InMemoryTenantMemberStore, MemberProblem, TenantMembers, canNameMembers, displayNameSchema, isTenantAdmin } from '../tenant-members.js';
@@ -125,7 +127,7 @@ interface Options { /** Sends invite mails (SMTP). Without it the inviting page 
   /** The credential vault (stage 6a), or why it is off: no PostgreSQL, or no AEEIS_VAULT_KEY_FILE. */
   credentials?: { vault: CredentialVault } | { disabledReason: string };
   /** Stage 6a-2: the routes the credential host calls, on when the vault is on and a host token and pass key are set. */
-  credentialHost?: Omit<CredentialHostApiDeps, 'vault'>;
+  credentialHost?: Omit<CredentialHostApiDeps, 'vault' | 'live'> & { renewPass?: (claims: RunPassClaims) => string };
   /** Releases every Bot computer one person holds, when they are suspended (stage 4b). Returns how many. */
   releaseMachines?: (scope: Ownership) => Promise<number>;
   /** Removing members (stage 4c): the grace period, the background deletion and the groups handed over. Without it
@@ -1468,7 +1470,21 @@ export function buildApp(options: Options) {
     try { await vault().revokeGrant(conversationScope(request), request.params.id, request.params.grantId); return reply.code(204).send(); }
     catch (error) { return credentialFailure(reply, error); }
   });
-  if (options.credentialHost && options.credentials && 'vault' in options.credentials) registerCredentialHostRoutes(app, { ...options.credentialHost, vault: options.credentials.vault });
+  // §5.5: one relay per API process, shared by the host's route and the person's.
+  const liveRelay = new LiveRelay();
+  if (options.credentialHost && options.credentials && 'vault' in options.credentials) {
+    const { renewPass, ...host } = options.credentialHost;
+    const engine = options.engine;
+    const scopeOf = (claims: RunPassClaims) => ({ owner: claims.requester, tenantId: claims.tenantId });
+    registerCredentialHostRoutes(app, { ...host, vault: options.credentials.vault, ...(renewPass && engine ? { live: {
+      relay: liveRelay, renewPass,
+      humanStep: async claims => (await withTenantScope(claims.tenantId, () => options.repository.get(claims.runId, scopeOf(claims))).catch(() => undefined))?.humanStep,
+      expire: async claims => {
+        await withTenantScope(claims.tenantId, () => engine.command(claims.runId, 'human-step', { decision: 'expired' }, scopeOf(claims))).catch(() => undefined);
+        await notify(claims.runId);
+      },
+    } } : {}) });
+  }
   app.get('/api/members', async request => {
     const principal = principalOf(request);
     const admin = isTenantAdmin(principal);
@@ -3175,6 +3191,27 @@ export function buildApp(options: Options) {
     const image = await options.runComputer?.screenshot(run.id, request.params.name);
     if (!image) return reply.code(404).send({ error: 'Screenshot not found' });
     return reply.header('content-type', 'image/png').header('x-content-type-options', 'nosniff').header('content-security-policy', "default-src 'none'; sandbox").header('cache-control', 'private, max-age=86400').send(image);
+  });
+  // §5.5: the person doing one step on a saved login's site. Opening the viewer needs the Run; the pictures and clicks
+  // after that need only the viewer's token, which belongs to this person and this Run, so they cost no database read.
+  const LIVE_HEADER = 'x-aeeis-live';
+  app.post<{ Params: { id: string } }>('/api/runs/:id/live/open', async (request, reply) => {
+    const principal = principalOf(request);
+    const run = await getOwnedRun(options.repository, request.params.id, principal.id, principal.tenantId);
+    if (run.humanStep?.status !== 'waiting') return reply.code(409).send({ error: '这个 Run 没有在等人处理登录' });
+    return { token: liveRelay.open(run.id, run.humanStep.credentialId, principal.id) };
+  });
+  app.get<{ Params: { id: string } }>('/api/runs/:id/live/frame', async (request, reply) => {
+    const principal = principalOf(request);
+    const seen = liveRelay.frame(request.params.id, String(request.headers[LIVE_HEADER] ?? ''), principal.id);
+    if (!seen) return reply.code(404).send({ error: '这个画面已经关了，请从 Run 里重新打开' });
+    return reply.header('cache-control', 'no-store').send(seen);
+  });
+  app.post<{ Params: { id: string } }>('/api/runs/:id/live/input', { bodyLimit: 64 * 1024 }, async (request, reply) => {
+    const principal = principalOf(request);
+    const { events } = z.object({ events: z.array(liveEventSchema).min(1).max(50) }).strict().parse(request.body);
+    if (!liveRelay.input(request.params.id, String(request.headers[LIVE_HEADER] ?? ''), principal.id, events)) return reply.code(404).send({ error: '这个画面已经关了，请从 Run 里重新打开' });
+    return { ok: true };
   });
   app.post<{ Params: { id: string } }>('/api/runs/:id/takeover-tool', async (request, reply) => {
     if (!options.engine) return reply.code(503).send({ error: 'Model is not configured' });
