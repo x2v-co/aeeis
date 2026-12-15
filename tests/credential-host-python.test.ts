@@ -802,7 +802,7 @@ tracked = run(b, SIGN_UP)
 # sets, and cookies any visitor gets prove nothing; a signed-in page with a 「verify your email」 banner is one.
 SESSION = {'name': 'PHPSESSID', 'value': 'anon', 'domain': 'www.example.com'}
 CSRF = {'name': 'csrftoken', 'value': 'x', 'domain': 'www.example.com'}
-def landed(path, cookies, title='Home', body='Welcome', headings=()):
+def landed(path, cookies, title='Home', body='Welcome', headings=(), code_boxes=0, digit_boxes=0):
     b = fresh('https://signup.example.com/join', 'https://www.example.com' + path, cookies)
     class Heading:
         def __init__(self, text): self.text = text
@@ -811,7 +811,8 @@ def landed(path, cookies, title='Home', body='Welcome', headings=()):
     find = b.page.query_selector_all
     b.page.title = lambda: title
     b.page.inner_text = lambda s: body
-    b.page.query_selector_all = lambda s: [Heading(h) for h in headings] if s.startswith('h1') else find(s)
+    found = {login_browser.CODE_BOXES: code_boxes, login_browser.DIGIT_BOXES: digit_boxes}
+    b.page.query_selector_all = lambda s: [Heading(h) for h in headings] if s.startswith('h1') else [Handle('text')] * found[s] if s in found else find(s)
     out = run(b, SIGN_UP)
     return out['result']['signedUp']
 long = 'Projects and settings. ' * 40
@@ -821,6 +822,10 @@ confirming = {
     'heading': landed('/next', [SESSION], body=long, headings=['请查收邮件']),
     'words': landed('/next', [SESSION], body='We sent you a link. Open it to finish.'),
     'chinese': landed('/next', [SESSION], body='验证码已发送到你的邮箱'),
+    'codeBox': landed('/next', [SESSION], body='Código', code_boxes=1),
+    'sixBoxes': landed('/next', [SESSION], body='Código', digit_boxes=6),
+    'ownHost': run(fresh('https://signup.example.com/join', 'https://signup.example.com/signup/verify', [{'name': 'sid', 'value': 'new', 'domain': 'signup.example.com'}]), SIGN_UP)['result']['signedUp'],
+    'namedLikeASetting': landed('/home', [{'name': 'langfuse_session', 'value': 'v', 'domain': 'www.example.com'}]),
     'csrfOnly': landed('/home', [CSRF]),
     'banner': landed('/home', [SESSION], body=long + 'Please verify your email.', headings=['Projects']),
     'home': landed('/home', [SESSION, CSRF]),
@@ -883,7 +888,7 @@ login_browser.PROTOCOL_OUT.write(json.dumps({'confirming': confirming, 'sibling'
     expect(out.workedState.signUp).toBeNull();
 
     expect(out.sibling.result).toMatchObject({ signedUp: true, signedIn: true });
-    expect(out.confirming).toEqual({ address: false, title: false, heading: false, words: false, chinese: false, csrfOnly: false, banner: true, home: true });
+    expect(out.confirming).toEqual({ address: false, title: false, heading: false, words: false, chinese: false, codeBox: false, sixBoxes: false, ownHost: false, namedLikeASetting: true, csrfOnly: false, banner: true, home: true });
     expect(out.tracked.result).toMatchObject({ signedUp: false, signingUp: true });
     expect(out.looked.result).toMatchObject({ signedIn: false, signingUp: true });
     expect(out.looked.result.signedUp).toBeUndefined();
@@ -909,6 +914,36 @@ login_browser.PROTOCOL_OUT.write(json.dumps({'confirming': confirming, 'sibling'
     expect(out.fillFirst).toMatchObject({ error: expect.stringContaining('还没有账号'), retry: true });
     expect(out.humanFirst).toMatchObject({ error: expect.stringContaining('还没有账号'), retry: true });
     expect(out.refusedNeeds).toEqual([]);
+  });
+});
+
+describe('what a finished sign-up looks like (§5.6)', () => {
+  const judge = (kind: string, values: string[]) => {
+    const found = py(`import login_browser as lb
+v = json.load(sys.stdin)
+test = {'words': lambda t: bool(lb.CONFIRM_WORDS.search(t)), 'path': lambda t: bool(lb.CONFIRM_PATH.search(t)), 'cookie': lb.anonymous_cookie}[v['kind']]
+print(json.dumps([test(t) for t in v['values']]), file=lb.PROTOCOL_OUT)`, { kind, values }) as boolean[];
+    return values.filter((_, index) => found[index]);
+  };
+
+  it('knows the usual words of a page waiting for a confirmation, and leaves signed-in pages alone', () => {
+    const waiting = ['Check your email', "We've sent a confirmation email to a@b.co", 'Verify email', 'Verify your email address', 'Enter the code we sent to a@b.co', 'A confirmation email has been sent to a@b.co',
+      'An email has been sent to you', 'Enter confirmation code', 'Enter the 6-digit code', 'Please confirm your registration', 'Confirm email address', 'Verify your phone number', 'We emailed a link to a@b.co',
+      '请输入验证码', '我们已向 a@b.co 发送了一封邮件', '请前往邮箱完成验证', '激活邮件已发送', '请查收验证邮件', '邮箱验证', '验证手机号'];
+    expect(judge('words', waiting)).toEqual(waiting);
+    expect(judge('words', ['Your email is verified', 'Welcome to Acme', 'Account settings', '查看邮件', 'Account confirmed', 'Enter promo code', 'Enter your invite code', '邮箱验证成功', '验证邮箱成功', '邮箱已验证', '项目 设置 退出登录'])).toEqual([]);
+  });
+
+  it('knows the usual addresses of one', () => {
+    const waiting = ['/verify-email', '/email/verify', '/signup/verify', '/verify', '/confirm', '/users/confirmation', '/account_verifications', '/check-inbox'];
+    expect(judge('path', waiting)).toEqual(waiting);
+    expect(judge('path', ['/', '/home', '/dashboard', '/settings/account', '/confirmed', '/inbox', '/verified-users'])).toEqual([]);
+  });
+
+  it('ignores cookies any visitor gets by whole parts of their name, never a login\'s', () => {
+    const anyone = ['csrftoken', 'XSRF-TOKEN', '__Host-next-auth.csrf-token', 'anonymous_id', 'visitorId', 'anon_session', 'cookieconsent_status', 'locale', 'ui-theme', 'device_id'];
+    expect(judge('cookie', anyone)).toEqual(anyone);
+    expect(judge('cookie', ['langfuse_session', 'canonical_sid', 'device_session', '__Secure-next-auth.session-token', 'sid', 'JSESSIONID', 'themeforest_session', 'remember_device', 'PHPSESSID'])).toEqual([]);
   });
 });
 

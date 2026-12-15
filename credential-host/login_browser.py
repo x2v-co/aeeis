@@ -76,12 +76,28 @@ EMPTY_PAGE_POLL_MS = 250
 READ_BUDGET_MS = 6000
 # Cookies every visit changes (analytics, bot checks): they say nothing about a login.
 NOT_LOGIN_COOKIE = re.compile(r'^(_ga|_gid|_gat|_gcl|_fbp|_fbc|__cf|cf_|_cfuvid|hm_|_clck|_clsk|_hj|__utm|_uet|_tt_|ttwid|_ym)', re.I)
-# Cookies a first visit sets for anyone: no evidence when only the page a sign-up landed on changed (section 5.6).
-ANONYMOUS_COOKIE = re.compile(r'(csrf|xsrf|consent|locale|lang|theme|visitor|anon|device|timezone)', re.I)
-# A page that waits for the new account to be confirmed (section 5.6), by its words and by its address.
-CONFIRM_WORDS = re.compile(r"\b(check|verify|confirm|activate) your (e-?mail|inbox|account|address)\b|\bverification (e-?mail|link|code)\b|\bwe(?:'ve|’ve| have)? (?:just )?(?:sent|e-?mailed) (?:you )?an? "
-    r"|(查收|查看).{0,8}(邮件|邮箱)|(验证|确认|激活)(你的|您的)?(邮箱|邮件|电子邮件|账号|账户|帐号)|(邮件|验证码|链接)已(经)?(发送|发到|寄)", re.I)
-CONFIRM_PATH = re.compile(r'(verify|confirm|check|activate)[-_]?(your[-_]?)?(e?mail|inbox|account)|(email|account)[-_]?(verification|confirmation|activation)', re.I)
+# Cookies a first visit sets for anyone: no evidence when only the page a sign-up landed on changed (section 5.6). Whole
+# parts of a name, so that `langfuse_session` is not taken for a language setting.
+NOBODY_PARTS = {'anon', 'anonymous', 'visitor', 'guest'}
+SETTING_PARTS = {'consent', 'cookieconsent', 'locale', 'lang', 'language', 'i18n', 'theme', 'device', 'timezone', 'tz'}
+LOGIN_NAME = re.compile(r'session|token|auth|sid|login|remember|jwt', re.I)
+# A page that waits for the new account to be confirmed (section 5.6): a box for a code, its address, or its words.
+CODE_BOXES = ', '.join(['input[autocomplete~="one-time-code" i]', *(f'input[{at}*="{word}" i]' for at in ('name', 'id') for word in ('otp', 'verif', 'onetime', 'one-time', 'one_time', 'passcode', 'confirmation_code', 'confirmation-code', 'confirmationcode')),
+    *(f'input[{at}*="{word}" i]' for at in ('placeholder', 'aria-label') for word in ('verification code', 'confirmation code', 'one-time', '6-digit', '验证码'))])
+DIGIT_BOXES = 'input[maxlength="1"]'
+CONFIRM_WORDS = re.compile('|'.join([
+    r"\b(?:check|verify|confirm|activate) (?:your )?(?:e-?mail|inbox|account|registration|sign-?up|phone|mobile)\b",
+    r"\b(?:verification|confirmation|activation) (?:e-?mail|link|code)\b",
+    r"\b(?:e-?mail|link|code|message) (?:has been|was|we(?:'ve|’ve| have)?(?: just)?) (?:e-?mailed|sent)\b",
+    r"\bwe(?:'ve|’ve| have)? (?:just )?(?:sent|e-?mailed) (?:you )?an? ",
+    r"\benter (?:the |your |a |an )?(?!(?:promo|coupon|invit|referral|gift|discount))(?:[\w-]+ )?code\b",
+    r"查收.{0,8}(?:邮件|邮箱)", r"请.{0,4}查看.{0,8}(?:邮件|邮箱)",
+    r"(?:验证|确认|激活)(?:你的|您的)?(?:邮箱|邮件|电子邮件|手机|账号|账户|帐号|注册)(?!.{0,2}(?:成功|通过|完成))",
+    r"(?:邮箱|邮件|手机号?|账号|账户)验证(?!成功|通过|完成)", r"输入.{0,10}验证码",
+    r"(?:邮件|验证码|链接)已经?(?:发送|发到|寄)", r"向.{1,80}(?:发送|发)了?.{0,8}(?:邮件|验证码|链接)", r"(?:前往|去|到|打开)(?:你的|您的)?邮箱",
+]), re.I)
+CONFIRM_PATH = re.compile(r'(?:verify|confirm|check|activate)[-_]?(?:your[-_]?)?(?:e?mail|inbox|account)|(?:email|account)[-_]?(?:verification|confirmation|activation)'
+    r'|/(?:verify|verification|confirm|confirmation|activate|activation)(?:/|$)', re.I)
 CONFIRM_SHORT_TEXT = 400
 # The button that sends a login form, for forms that Enter does not send ("继续 →", "登录", "Sign in").
 SUBMIT_BUTTON = re.compile(r'^(继续|登录|登入|下一步|确定|log\s*-?\s*in|sign\s*-?\s*in|continue|next|submit)\b', re.I)
@@ -176,6 +192,15 @@ def wait_for_port(port, child, seconds=10):
         except OSError:
             time.sleep(0.05)
     raise RuntimeError('the egress proxy did not start in time')
+
+
+def anonymous_cookie(name):
+    """Whether a cookie says nothing about who is there, by its name: a form's csrf token, a visitor's id, a setting."""
+    name = str(name or '')
+    parts = set(re.split(r'[^a-z0-9]+', re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', name).lower()))
+    if re.search(r'csrf|xsrf', name, re.I) or parts & NOBODY_PARTS:
+        return True
+    return bool(parts & SETTING_PARTS) and not LOGIN_NAME.search(name)
 
 
 class LoginBrowser:
@@ -715,7 +740,7 @@ class LoginBrowser:
             return False
         if self.signs_of_signed_out(self.call_left(SIGNED_OUT_SETTLE_MS)) is not False or self.waits_for_confirmation():
             return False
-        if not self.login_cookies_on_site() and not any(not ANONYMOUS_COOKIE.search(str(c.get('name', ''))) for c in self.login_cookies_on_site(self.page.url)):
+        if not self.login_cookies_on_site() and not any(not anonymous_cookie(c.get('name')) for c in self.login_cookies_on_site(self.page.url)):
             return False
         answer = ask({'need': 'signed_up', 'origin': self.page.url, 'hosts': sorted(self.sign_up['hosts'])})
         if not answer.get('ok'):
@@ -728,11 +753,13 @@ class LoginBrowser:
         return True
 
     def waits_for_confirmation(self):
-        """Whether this page asks to confirm the new account first (an email, a code). Its address, title or a heading
-        says so, or it says little else: a signed-in page with a 「验证邮箱」 banner is still signed in. A page that cannot
+        """Whether this page asks to confirm the new account first (an email, a code). It shows a box for a code (in any
+        language), its address, title or a heading says so, or it says little else: a signed-in page with a 「验证邮箱」 banner is still signed in. A page that cannot
         be read counts as waiting: it is looked at again on the next call."""
         try:
             if CONFIRM_PATH.search(vault_checks.urlsplit(self.page.url).path) or CONFIRM_WORDS.search(self.page.title() or ''):
+                return True
+            if any(box.is_visible() for box in self.page.query_selector_all(CODE_BOXES)) or sum(box.is_visible() for box in self.page.query_selector_all(DIGIT_BOXES)) >= 4:
                 return True
             for heading in self.page.query_selector_all('h1, h2, [role=heading]'):
                 if heading.is_visible() and CONFIRM_WORDS.search(' '.join((heading.inner_text() or '').split())):
