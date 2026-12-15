@@ -182,7 +182,6 @@ function externalTextReceived(run: AgentRun): boolean {
     return capabilities.length === 0 || capabilities.some(capability => capability === 'read' || capability === 'network');
   });
 }
-/** Asks the owner instead: used when the approval model is unavailable, unsure, or says no. */
 /** Credential vault §5.5: a Run may ask a person for a step on a site at most this many times, and waits a day at most. */
 export const HUMAN_STEP_LIMIT = 3;
 export const HUMAN_STEP_WAIT_MS = 24 * 60 * 60 * 1000;
@@ -220,6 +219,7 @@ function finishHumanStep(run: AgentRun, outcome: 'done' | 'declined' | 'expired'
   if (run.status === 'needs_input' && !run.question) run.status = 'running';
   else if (run.status === 'paused' && run.resumeStatus === 'needs_input') run.resumeStatus = 'running';
 }
+/** Asks the owner instead: used when the approval model is unavailable, unsure, or says no. */
 function holdActionForOwner(current: AgentRun, reason: string): void {
   const pending = current.actionApproval;
   if (pending?.status !== 'judging') return;
