@@ -51,6 +51,10 @@ SEND_WAIT_MS = 8000
 # The whole sign-in (finding the form, a username-first page, the site's answer, its own button) keeps to this, so a
 # browser call (60 s, less the sandbox's margin) still has room to open the page and send it back.
 SIGN_IN_BUDGET_MS = 40000
+# A signed-in page can first draw itself signed out (登录 / 注册) until the site has asked its server who is there
+# (run_a57f9e91). How long such a page gets to catch up before the login counts as ended, looked at every SIGNED_OUT_POLL_MS.
+SIGNED_OUT_SETTLE_MS = 8000
+SIGNED_OUT_POLL_MS = 500
 # Cookies every visit changes (analytics, bot checks): they say nothing about a login.
 NOT_LOGIN_COOKIE = re.compile(r'^(_ga|_gid|_gat|_gcl|_fbp|_fbc|__cf|cf_|_cfuvid|hm_|_clck|_clsk|_hj|__utm|_uet|_tt_|ttwid|_ym)', re.I)
 # The button that sends a login form, for forms that Enter does not send ("继续 →", "登录", "Sign in").
@@ -541,9 +545,23 @@ class LoginBrowser:
         means it ended the login. A password box alone does not: signed-in pages have them too (修改密码, confirm to delete)."""
         if not self.signed_in or vault_checks.origin_of(self.page.url) not in self.credential['origins']:
             return
-        password, user = self.login_boxes()
-        if (password and user) or self.plain_login_link():
-            self.signed_in = False
+        deadline = time.monotonic() + SIGNED_OUT_SETTLE_MS / 1000
+        while True:
+            try:
+                password, user = self.login_boxes()
+                signed_out = bool((password and user) or self.plain_login_link())
+            except Exception:
+                signed_out = True  # the page is changing under us: look again
+            if not signed_out:
+                return
+            left = int((deadline - time.monotonic()) * 1000)
+            if left <= 0:
+                break
+            try:
+                self.page.wait_for_timeout(min(SIGNED_OUT_POLL_MS, left))
+            except Exception:
+                pass
+        self.signed_in = False
 
     def plain_login_link(self):
         for handle in self.page.query_selector_all('a, button, [role=button]'):

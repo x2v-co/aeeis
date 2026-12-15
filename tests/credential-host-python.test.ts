@@ -575,6 +575,25 @@ out['lateLoginFills'] = list(fills)
 clicks_before = len(late_login.page.clicked)
 out['signInAgain'] = browse(late_login, [{'action': 'sign_in'}])['result']['signedIn']
 out['signInAgainClicks'], out['signInAgainFills'] = len(late_login.page.clicked) - clicks_before, list(fills)
+# run_a57f9e91: signed in, the next call's page first shows 登录 / 注册 until the site has asked its server; that is
+# not the end of the login, and nothing is clicked or typed. A page that keeps showing it for the whole wait is.
+class SlowHeaderPage(LatePage):
+    redraw_after = 3
+    def wait_for_timeout(self, ms):
+        self.redraw_after -= 1
+        if self.redraw_after == 0: self.state = 'done'
+fills.clear()
+slow_header = browser([('登录 / 注册', 'https://site.test/login', 'form')], page=SlowHeaderPage([('登录 / 注册', 'https://site.test/login', 'form')]))
+slow_header.page.press = lambda s, key: Page.press(slow_header.page, s, key)
+browse(slow_header)
+slow_header.page.state, slow_header.page.redraw_after = 'home', 3
+clicks_before = len(slow_header.page.clicked)
+out['slowHeader'] = browse(slow_header)['result']['signedIn']
+out['slowHeaderClicks'], out['slowHeaderFills'] = len(slow_header.page.clicked) - clicks_before, list(fills)
+login_browser.SIGNED_OUT_SETTLE_MS = 0
+slow_header.page.state, slow_header.page.redraw_after = 'home', 1000
+out['endedLogin'] = browse(slow_header)['result']['signedIn']
+login_browser.SIGNED_OUT_SETTLE_MS = 8000
 # A login that did not work, judged on the next call: the page moved and an analytics cookie changed, but the site's
 # 登录 link is still there, or no cookie of its own changed. Neither is a login.
 def failed_then(state, url, cookies):
@@ -623,6 +642,10 @@ login_browser.PROTOCOL_OUT.write(json.dumps(out))
     expect(out.signInAgain).toBe(true);
     expect(out.signInAgainClicks).toBe(0);
     expect(out.signInAgainFills).toEqual(['username', 'password']);
+    expect(out.slowHeader).toBe(true);
+    expect(out.slowHeaderClicks).toBe(0);
+    expect(out.slowHeaderFills).toEqual(['username', 'password']);
+    expect(out.endedLogin).toBe(false);
     expect(out.stillLink).toMatchObject({ signedIn: false });
     expect(out.stillLink.loggedIn).toBeUndefined();
     expect(out.onlyAnalytics).toMatchObject({ signedIn: false });
