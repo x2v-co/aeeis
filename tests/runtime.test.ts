@@ -1068,6 +1068,38 @@ describe('AEEIS runtime', () => {
     await repo.close();
   });
 
+  it('runs the exact version when two versions of a tool are approved, and guesses neither for a third', async () => {
+    const repo = await repository();
+    class TwoVersions extends CapabilityGateway {
+      override async listTools() { return [{ id: 'fixture.lookup', version: '1', capabilities: ['read'], inputSchema: {}, outputSchema: {} }, { id: 'fixture.lookup', version: '2', capabilities: ['read'], inputSchema: {}, outputSchema: {} }]; }
+    }
+    const runWith = async (version: string) => {
+      class Asking extends CapabilityFixture {
+        override async complete(request: ModelRequest) {
+          const answer = await super.complete(request);
+          const value = answer.value as { type?: string };
+          return value.type === 'capability' ? { value: { ...value, toolVersion: version } } : answer;
+        }
+      }
+      const tools = new TwoVersions();
+      const engine = new AgentEngine(repo, { model: new Asking(), tools });
+      const run = await engine.create({ goal: 'Check service status', allowedTools: ['fixture.lookup@1', 'fixture.lookup@2'], materials: [] });
+      await engine.advance(run.id);
+      const plan = (await repo.get(run.id)).plans[0]!;
+      await engine.command(run.id, 'approve', { planHash: plan.hash, planVersion: plan.version });
+      for (let i = 0; i < 20; i++) { const status = await engine.advance(run.id); if (status === 'succeeded' || status === 'failed') break; }
+      return { tools, run: await repo.get(run.id) };
+    };
+    const exact = await runWith('2');
+    expect(exact.tools.requests[0]).toMatchObject({ toolId: 'fixture.lookup', toolVersion: '2' });
+    expect(exact.run.events.some(item => item.type === 'tool.version_corrected')).toBe(false);
+    const neither = await runWith('3');
+    expect(neither.tools.requests).toHaveLength(0);
+    expect(neither.run.events.find(item => item.type === 'tool.failed_recoverable')?.data).toMatchObject({ errorCode: 'tool_version_mismatch' });
+    expect(String(neither.run.events.find(item => item.type === 'tool.failed_recoverable')?.data.message)).toContain('"1", "2"');
+    await repo.close();
+  });
+
   it('denies a capability that was not approved for the run', async () => {
     const repo = await repository();
     const engine = new AgentEngine(repo, { model: new CapabilityFixture(), tools: new CapabilityGateway() });

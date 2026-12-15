@@ -183,6 +183,14 @@ function externalTextReceived(run: AgentRun): boolean {
   });
 }
 /** Asks the owner instead: used when the approval model is unavailable, unsure, or says no. */
+/**
+ * The approved tool a capability call means: the exact id and version when approved, else the only approved version of
+ * that id (a wrong version is a slip). Undefined when the id is not approved, or several versions are and none matches.
+ */
+function approvedToolFor(run: AgentRun, toolId: string, toolVersion: unknown): NonNullable<AgentRun['approvedTools']>[number] | undefined {
+  const versions = (run.approvedTools ?? []).filter(tool => tool.id === toolId);
+  return versions.find(tool => tool.version === toolVersion) ?? (versions.length === 1 ? versions[0] : undefined);
+}
 function holdActionForOwner(current: AgentRun, reason: string): void {
   const pending = current.actionApproval;
   if (pending?.status !== 'judging') return;
@@ -3130,7 +3138,7 @@ export class AgentEngine {
           if (observation.tool !== decision.toolId) return false;
           const receiptId = (observation.result as { receiptId?: string } | null)?.receiptId;
           const receipt = current.toolReceipts.find(receipt => receipt.receiptId === receiptId);
-          if (receipt?.status !== 'completed' || receipt.authorization?.decision !== 'authorized' || receipt.authorization.toolVersion !== (current.approvedTools?.find(tool => tool.id === decision.toolId)?.version ?? decision.toolVersion)
+          if (receipt?.status !== 'completed' || receipt.authorization?.decision !== 'authorized' || receipt.authorization.toolVersion !== (approvedToolFor(current, decision.toolId, decision.toolVersion)?.version ?? decision.toolVersion)
             || receipt.authorization.taskId !== node.id || receipt.authorization.toolId !== decision.toolId) return false;
           try { return digest(JSON.parse(observation.argument)) === digest(decision.input); } catch { return false; }
         });
@@ -3274,15 +3282,20 @@ export class AgentEngine {
       } else if (decision.type === 'capability') {
         assertExternalBudget(current);
         if (!this.tools) throw new Error('This run requested an external tool, but no toolkit gateway is configured');
-        const approved = current.approvedTools?.find(tool => tool.id === decision.toolId);
+        const approved = approvedToolFor(current, decision.toolId, decision.toolVersion);
         if (!approved) {
           // Naming a tool that was never approved (on 2026-11-27 a brief asked for "capabilityCatalog", the name of its
           // tool list) ran nothing, so hand it back with the approved names instead of ending the Run. Same budget as a wrong version.
           const names = (current.approvedTools ?? []).map(tool => `${tool.id}@${tool.version}`).join(', ');
-          const message = `Nothing was run: "${String(decision.toolId).slice(0, 80)}" is not an approved tool. ${names ? `Approved tools: ${names}.` : 'No external tools are approved for this Run.'}`;
+          // Several versions of this tool are approved and the call named none of them: which one it meant is not ours to guess.
+          const versions = (current.approvedTools ?? []).filter(tool => tool.id === decision.toolId).map(tool => `"${tool.version}"`);
+          const errorCode = versions.length ? 'tool_version_mismatch' : 'tool_not_approved';
+          const message = versions.length
+            ? `Nothing was run: call ${decision.toolId} with one of its approved toolVersion values: ${versions.join(', ')}.`
+            : `Nothing was run: "${String(decision.toolId).slice(0, 80)}" is not an approved tool. ${names ? `Approved tools: ${names}.` : 'No external tools are approved for this Run.'}`;
           this.assertRecoverableFailureBudget(current, node.id, 'External tool is not in the approved allowedTools manifest/version allowlist');
-          live.observations.push({ tool: String(decision.toolId).slice(0, 200), argument: '', result: { error: { recoverable: true, errorCode: 'tool_not_approved', message } } });
-          event(current, 'tool.failed_recoverable', { taskId: node.id, toolId: String(decision.toolId).slice(0, 200), errorCode: 'tool_not_approved', message });
+          live.observations.push({ tool: String(decision.toolId).slice(0, 200), argument: '', result: { error: { recoverable: true, errorCode, message } } });
+          event(current, 'tool.failed_recoverable', { taskId: node.id, toolId: String(decision.toolId).slice(0, 200), errorCode, message });
           return;
         }
         if (approved.version !== decision.toolVersion) {
