@@ -84,7 +84,7 @@ const schemas = {
     url: z.string().url().max(2000).refine(value => /^https?:\/\//.test(value), 'Use an http:// or https:// URL').optional(),
     /** Stage 6a-3 (credential vault §5.2): a saved login's id. The steps then run in that credential's login browser on
      * the credential host, which types the values; this container never sees them. */
-    session: z.string().regex(CREDENTIAL_ID, 'session is a saved login id from credentials.list (cred_…)').optional(),
+    session: z.string().refine(value => value === 'new' || CREDENTIAL_ID.test(value), 'session is a saved login id from credentials.list (cred_…), or "new" to sign up for an account').optional(),
     steps: z.array(z.discriminatedUnion('action', [
       z.object({ action: z.literal('click'), selector: z.string().min(1).max(500) }).strict(),
       z.object({ action: z.literal('type'), selector: z.string().min(1).max(500), text: z.string().max(10_000) }).strict(),
@@ -94,6 +94,12 @@ const schemas = {
       z.object({ action: z.literal('sign_in') }).strict(),
       /** Credential vault §5.5: a person does one step the site wants (a code, a captcha). Only with a session, alone. */
       z.object({ action: z.literal('ask_human'), kind: z.enum(['captcha', 'sms', 'app_confirm', 'email', 'other']), reason: z.string().max(200).default('') }).strict(),
+      /** Credential vault §5.6: sign up. The login browser types a password made by the vault; nobody else sees it. */
+      z.object({
+        action: z.literal('new_credential'), label: z.string().trim().min(1).max(80), username: z.string().trim().min(1).max(320),
+        selector: z.string().min(1).max(500), confirmSelector: z.string().min(1).max(500).optional(),
+        rules: z.object({ length: z.number().int().min(1).max(128).optional(), symbols: z.boolean().optional(), maxLength: z.number().int().min(1).max(128).optional() }).strict().optional(),
+      }).strict(),
     ])).max(30).default([]),
     screenshot: z.boolean().default(true),
     fullPage: z.boolean().default(false),
@@ -101,7 +107,11 @@ const schemas = {
     height: z.number().int().min(320).max(2560).default(800),
   }).strict()
     .refine(input => input.session || input.url, 'url is required unless session names a saved login')
-    .refine(input => input.session || !input.steps.some(step => step.action === 'fill_credential' || step.action === 'sign_in'), 'fill_credential and sign_in need session'),
+    .refine(input => input.session || !input.steps.some(step => step.action === 'fill_credential' || step.action === 'sign_in'), 'fill_credential and sign_in need session')
+    .refine(input => input.session !== 'new' || input.url, 'session "new" opens a new login browser: give the sign-up page as url')
+    .refine(input => input.session === 'new' || !input.steps.some(step => step.action === 'new_credential'), 'new_credential needs session "new"')
+    .refine(input => input.steps.filter(step => step.action === 'new_credential').length <= 1, 'one new_credential per call: one account per login browser')
+    .refine(input => input.session !== 'new' || !input.steps.some(step => step.action === 'ask_human' || step.action === 'fill_credential' || step.action === 'sign_in'), 'in session "new" use new_credential; then call again with the session it returns (cred_…) for ask_human or signing in'),
   'web-fetch': z.object({ input: z.string().url().max(8000) }).strict(),
 };
 const descriptions: Record<typeof names[number], string> = {
@@ -113,7 +123,7 @@ const descriptions: Record<typeof names[number], string> = {
   python: 'Run Python 3.12 in this Run persistent Linux container. Installed packages and files persist between calls and AEEIS restarts. Network follows sandbox policy. Put final deliverable files under artifacts/ to export them to the host. No host files or credentials are mounted.',
   shell: 'Execute Bash in /workspace inside this Run persistent Linux container. Can use git, apt, pip, install dependencies and run system commands. Container root is available; no host mounts or Docker socket. Put deliverables in artifacts/. Use process start for persistent services. Foreground timeout stops ALL processes in this Run but preserves its files.',
   process: 'Manage background commands in this Run container: start, list, logs (last 24 KB per stream), stop, ports (host loopback mappings). Use returned processId. Services persist between tool calls and AEEIS restarts, until Run completion, idle expiry, timeout or explicit stop. Listen on 0.0.0.0 inside the container to use configured published ports. preview returns a private link to a running dev server, for the configured preview ports; share it with the people reviewing the work.',
-  browser: 'Open a page in headless Chromium inside this Run container, optionally click, type, press keys or wait, then return the title, HTTP status, visible text, console errors and failed requests. A screenshot is saved under artifacts/screenshots/ and its path and SHA-256 are returned. Use http://127.0.0.1:<port> for a dev server started with process start. Each call opens a fresh page. With "session": "<id from credentials.list>", the steps run instead in that saved login\'s own browser, which stays open for this Run between calls (url optional), restores a saved login or else signs in by itself on the site\'s page (clicking its login link when needed), and accepts {"action":"sign_in"} or {"action":"fill_credential","field":"username|password|totp","selector":"..."}: the values are typed for you and hidden in what comes back. The result says signedIn: true or false; false means not signed in, whatever the page shows. A step that does not fit the page comes back as an error, with the page it was on, that you can correct with another call. When the site wants something only a person can give (a code sent to their phone or email, a captcha, a confirmation in an app), call browser with the session and the single step {"action":"ask_human","kind":"captcha|sms|app_confirm|email|other","reason":"<one short line>"}: the Run waits while a person does it in that same browser, then you are told whether they did; look at the page again before going on. At most 3 times per Run; never ask a person for a password.',
+  browser: 'Open a page in headless Chromium inside this Run container, optionally click, type, press keys or wait, then return the title, HTTP status, visible text, console errors and failed requests. A screenshot is saved under artifacts/screenshots/ and its path and SHA-256 are returned. Use http://127.0.0.1:<port> for a dev server started with process start. Each call opens a fresh page. With "session": "<id from credentials.list>", the steps run instead in that saved login\'s own browser, which stays open for this Run between calls (url optional), restores a saved login or else signs in by itself on the site\'s page (clicking its login link when needed), and accepts {"action":"sign_in"} or {"action":"fill_credential","field":"username|password|totp","selector":"..."}: the values are typed for you and hidden in what comes back. The result says signedIn: true or false; false means not signed in, whatever the page shows. A step that does not fit the page comes back as an error, with the page it was on, that you can correct with another call. When the site wants something only a person can give (a code sent to their phone or email, a captcha, a confirmation in an app), call browser with the session and the single step {"action":"ask_human","kind":"captcha|sms|app_confirm|email|other","reason":"<one short line>"}: the Run waits while a person does it in that same browser, then you are told whether they did; look at the page again before going on. At most 3 times per Run; never ask a person for a password. To sign up for an account the Run needs and has none for (only on sites this Run may open, only with details the owner gave you, never an invented identity), call browser with "session": "new", the sign-up page as url, your own steps for the form (type the username or email yourself), and one {"action":"new_credential","label":"<name for the account>","username":"<the username or email>","selector":"<password box>","confirmSelector":"<repeat-password box, if any>"} before the step that submits; a password is made and typed for you (add "rules":{"maxLength":n} only when the site says its passwords are at most n characters). The result names the account in credentialId: use that as session from then on (also for ask_human, e.g. a code sent to the email), and never sign up again for it. signedUp: true once the site shows the new account signed in. At most 3 per Run.',
   'web-fetch': 'Fetch an allowlisted HTTPS URL and return bounded text evidence with source URL, fetch time and content hash. Redirects are rejected.',
 };
 const screenshotName = /^\d{8}T\d{6}-[a-f0-9]{6}\.png$/;
@@ -529,7 +539,8 @@ export class LocalToolGateway implements ToolGateway {
       const browser = id === 'browser' ? input as z.infer<typeof schemas.browser> : undefined;
       if (browser && !browser.session && browser.steps.some(step => step.action === 'ask_human')) throw new RefusedTarget('ask_human needs a saved login: call browser with "session" and that single step');
       // A saved login's sites are the credential's, enforced on the credential host; the Run's allowlist is not theirs.
-      if (browser && !browser.session) this.checkBrowserUrl(browser.url!);
+      // A sign-up (§5.6) opens what this Run itself may open: the same allowlist, checked here for a clear error.
+      if (browser && (!browser.session || browser.session === 'new')) this.checkBrowserUrl(browser.url!);
       if (browser?.session && !sandbox.credentialHost) throw new ToolError('This machine cannot use saved logins: its sandbox host has no credential host');
       const pass = browser?.session ? await this.runPass(grant[1]!, sandbox) : undefined;
       const workspace = join(this.config.workspaceRoot, grant[1]!);
@@ -571,6 +582,16 @@ export class LocalToolGateway implements ToolGateway {
   async savedLoginsReady(runId: string): Promise<boolean> {
     if (!this.issueRunPass || !this.config.tools.includes('browser')) return false;
     try { return Boolean((await this.sandboxFor(runId)).credentialHost); } catch { return false; }
+  }
+  /**
+   * §5.6: the hosts this Run's own computer may reach, for a sign-up's login browser before the account exists.
+   * Undefined when the computer has no allowlist (open internet or no network): no sign-up there.
+   */
+  async signUpEgress(runId: string): Promise<string[] | undefined> {
+    try {
+      const { network, egressHosts } = (await this.sandboxFor(runId)).config;
+      return network === 'proxied' && egressHosts.length ? [...egressHosts] : undefined;
+    } catch { return undefined; }
   }
   /** Stage 6a-3 (§5.1): a pass for this Run on this host, signed by the API. A new one for every call that uses a
    * saved login, so it never runs out while the Run is going. */

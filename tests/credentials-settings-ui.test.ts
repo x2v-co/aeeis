@@ -289,6 +289,48 @@ describe('Settings → 密码与登录', () => {
     expect(denied!.classList.contains('credential-use-denied')).toBe(true);
   });
 
+  it('shows a Bot\'s sign-up: who made it, a weak password, 留下 for one nobody confirmed, 加上 for a site it ended on (§5.6)', async () => {
+    const unconfirmedAt = new Date(Date.now() - 3 * 86_400_000 - 60_000).toISOString();
+    const signedUp = login({ status: 'unconfirmed', createdBy: { kind: 'bot', botId: ownedBot.id, runId: 'run-1' }, weakPassword: true, unconfirmedAt, suggestedOrigins: ['https://auth.example-id.com'] });
+    let after = signedUp;
+    const { calls } = open({ page: { enabled: true, credentials: [signedUp] }, answer: call => {
+      if (call.url === '/api/credentials' && call.method === 'GET') return response({ enabled: true, credentials: [after] });
+      if (call.method !== 'POST') return undefined;
+      after = call.url.endsWith('/keep') ? { ...after, status: 'active', unconfirmedAt: undefined } : { ...after, suggestedOrigins: undefined, origins: [...after.origins, 'https://auth.example-id.com'] };
+      return response(after);
+    } });
+    await listed();
+    await vi.waitFor(() => expect(row().textContent).toContain('阿研 注册的'));
+    expect(row().textContent).toContain('没确认注册成功');
+    expect(row().textContent).toContain('密码较弱');
+    expect(row().textContent).toContain('27 天内不决定会自动删掉');
+    expect(row().textContent).toContain('注册时最后到了 auth.example-id.com，它不在这个账号的网站里。');
+    expect([...row().querySelectorAll('.member-actions button')].map(item => item.textContent)).toEqual(['留下', '改', '换密码', '允许记录', '最近使用', '清掉登录态', '删除']);
+
+    button('加上').click();
+    await vi.waitFor(() => expect(status()).toContain('把 auth.example-id.com 加到「GitHub 工作号」上了'));
+    expect(calls.find(call => call.url.endsWith('/origins'))).toMatchObject({ method: 'POST', url: `/api/credentials/${ID}/origins`, body: { origin: 'https://auth.example-id.com' } });
+    await vi.waitFor(() => expect(row().textContent).not.toContain('注册时最后到了'));
+
+    button('留下').click();
+    await vi.waitFor(() => expect(status()).toContain('留下了「GitHub 工作号」，现在可以用了'));
+    expect(calls.find(call => call.url.endsWith('/keep'))).toMatchObject({ method: 'POST', url: `/api/credentials/${ID}/keep` });
+    await vi.waitFor(() => expect(row().textContent).not.toContain('没确认注册成功'));
+    expect([...row().querySelectorAll('.member-actions button')].map(item => item.textContent)).not.toContain('留下');
+  });
+
+  it('opens this tab from a push link, on a fresh page and on one already open', async () => {
+    const h = harness(undefined, { owned: true, handler: (url: string) => url === '/api/credentials' ? response({ enabled: true, credentials: [login()] }) : undefined });
+    start(h.fetch, { path: '/#settings=logins', local: { 'aeeis.settings-tab': 'account' } });
+    const logins = () => doc().querySelector<HTMLElement>('[data-settings-tab="logins"]')!;
+    await vi.waitFor(() => expect(logins().hidden).toBe(false));
+    expect(dom.window.location.hash).toBe('');
+    doc().querySelector<HTMLButtonElement>('[data-settings-tab-button="members"]')!.click();
+    expect(logins().hidden).toBe(true);
+    dom.window.location.hash = '#settings=logins';
+    await vi.waitFor(() => expect(logins().hidden).toBe(false));
+  });
+
   it('clears the saved login', async () => {
     const { calls } = open();
     await listed();

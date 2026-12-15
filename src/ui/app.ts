@@ -9,6 +9,9 @@ import { artifactDownloadLink, releaseArtifactDownloads, renderArtifactMarkdown 
 import { isFillablePdfArtifact, renderFillablePdf } from './fillable-pdf.js';
 /** Mirrors src/runtime/run-credentials.ts: an approval for a saved login carries `credential:<id>`. */
 const CREDENTIAL_REF_PREFIX = 'credential:';
+/** Mirrors src/runtime/run-credentials.ts: a Bot asking to sign up for an account carries `signup:<host>` (§5.6). */
+const SIGN_UP_REF_PREFIX = 'signup:';
+const SIGN_UP_NOTE = '批准后它会在这个网站上注册：接受网站的条款、交出这个用户名或邮箱。密码由单独的登录浏览器生成并存进你的「密码与登录」，Bot 和模型都看不到。只批准这一次注册。';
 /** The card's title is the reason's first line (run-credentials approvalReason puts a line break after it). */
 type HumanStepKind = 'captcha' | 'sms' | 'app_confirm' | 'email' | 'other';
 /** Credential vault §5.5: the card's words are fixed per kind; the Bot's own line is shown only as its claim. */
@@ -1831,10 +1834,15 @@ loadMyMemory();
 // 「显示密码」, the list shows a masked username only, and a password is typed only into a password box.
 interface CredentialRow {
   id: string; label: string; kind: string; origins: string[]; auxiliaryHosts: string[];
+  /** §5.6: a Bot's sign-up. */
+  createdBy?: { kind: 'person'; id: string } | { kind: 'bot'; botId: string; runId: string };
+  weakPassword?: true; suggestedOrigins?: string[]; unconfirmedAt?: string;
   status: 'active' | 'signing_up' | 'unconfirmed' | 'awaiting_acceptance' | 'frozen';
   policy: { bots: string[]; rooms: string[]; approval: 'first_use' | 'each_run' | 'auto'; blockedPaths: string[] };
   usernameHint: string; hasTotp: boolean; createdAt: string; updatedAt: string; lastUsedAt?: string; rotateSuggested?: true;
 }
+/** How long an unconfirmed sign-up is kept for its owner to decide (src/credential-vault.ts UNCONFIRMED_KEEP_DAYS). */
+const UNCONFIRMED_KEEP_DAYS = 30;
 interface CredentialGrantRow { id: string; botId: string; roomId: string | null; scope: 'lasting' | 'run'; runId?: string; grantedAt: string; revokedAt?: string; revokedReason?: string }
 interface CredentialUseRow { action: string; actor: string; runId?: string; botId?: string; origin?: string; field?: string; outcome: 'ok' | 'denied' | 'failed'; reason?: string; at: string }
 const CREDENTIAL_APPROVAL: Record<CredentialRow['policy']['approval'], string> = { first_use: '每个 Bot 第一次用时问我', each_run: '每个 Run 都问我', auto: '不问，直接用' };
@@ -1842,7 +1850,7 @@ const CREDENTIAL_STATUS: Record<CredentialRow['status'], string> = { active: '�
 const CREDENTIAL_ACTION: Record<string, string> = {
   create: '加上了', update: '改了', delete: '删了', grant: '允许了', revoke: '撤回了允许', fill: '填了', session_restore: '用存下的登录态进去了',
   use_denied: '没让用', fill_denied: '没让填', path_denied: '挡住了一个页面', reveal_denied: '挡住了读取', leak_redacted: '隐藏了页面里的值',
-  secret_pattern_redacted: '隐藏了像秘密的内容', session_saved: '存下了登录态',
+  secret_pattern_redacted: '隐藏了像秘密的内容', session_saved: '存下了登录态', sign_up: 'Bot 开始注册', signed_up: '注册成功了', keep: '留下了',
 };
 const CREDENTIAL_FIELD: Record<string, string> = { username: '用户名', password: '密码', totp: '两步验证码' };
 function credentialBotName(id: string): string { return id === 'aeeis' ? 'AEEIS' : ownedBotRecords.find(bot => bot.id === id)?.name ?? id; }
@@ -2098,11 +2106,28 @@ function renderCredentialsPanel(host: HTMLElement): void {
       if (credential.status !== 'active') tags.append(memberTag(CREDENTIAL_STATUS[credential.status] ?? credential.status, 'pending'));
       if (credential.rotateSuggested) tags.append(memberTag('建议换密码', 'pending'));
       if (credential.hasTotp) tags.append(memberTag('有两步验证'));
+      if (credential.createdBy?.kind === 'bot') tags.append(memberTag(`${credentialBotName(credential.createdBy.botId)} 注册的`));
+      if (credential.weakPassword) tags.append(memberTag('密码较弱', 'pending'));
       if (credential.policy.approval !== 'first_use') tags.append(memberTag(credential.policy.approval === 'auto' ? '不问' : '每个 Run 都问'));
       if (credential.policy.bots.length) tags.append(memberTag(`只给 ${credential.policy.bots.map(credentialBotName).join('、')}`));
       title.append(tags);
       const facts = [credentialSites(credential.origins), credential.usernameHint ? `用户名 ${credential.usernameHint}` : '', credential.lastUsedAt ? `上次用：${credentialWhen(credential.lastUsedAt)}` : '还没用过'].filter(Boolean).join(' · ');
       item.append(title, element('small', facts));
+      if (credential.status === 'unconfirmed') {
+        // §5.6: the sign-up may have worked without our seeing it. The owner decides; nobody can use it meanwhile.
+        const left = credential.unconfirmedAt ? Math.max(0, UNCONFIRMED_KEEP_DAYS - Math.floor((Date.now() - Date.parse(credential.unconfirmedAt)) / 86_400_000)) : UNCONFIRMED_KEEP_DAYS;
+        item.append(element('p', `Bot 注册了这个账号，但没认出注册成功。确认它能用就点「留下」（之后注册它的 Bot 可以直接用），不要就删除。${left} 天内不决定会自动删掉。`, 'credential-note'));
+      }
+      for (const origin of credential.suggestedOrigins ?? []) {
+        // §5.6: a site the sign-up ended on that is not the sign-up page's own domain. Not used until added here.
+        const line = element('p', '', 'credential-note');
+        line.append(`注册时最后到了 ${credentialSites([origin])}，它不在这个账号的网站里。`);
+        const add = element('button', '加上', 'quiet-button') as HTMLButtonElement; add.type = 'button';
+        add.dataset.suggestedOrigin = origin;
+        add.addEventListener('click', () => { void run(() => api(`/credentials/${encodeURIComponent(credential.id)}/origins`, { origin }, 'POST'), `把 ${credentialSites([origin])} 加到「${credential.label}」上了。`); });
+        line.append(' ', add);
+        item.append(line);
+      }
       const actions = element('div', '', 'member-actions');
       const toggle = (part: NonNullable<typeof opened>['part'], text: string) => {
         const button = element('button', text, 'quiet-button') as HTMLButtonElement; button.type = 'button';
@@ -2119,7 +2144,10 @@ function renderCredentialsPanel(host: HTMLElement): void {
         if (!window.confirm(`删除「${credential.label}」？存下的密码、登录态和允许一起删掉，删了找不回来。正在用它的 Run 下一步就停。`)) return;
         void run(() => api(`/credentials/${encodeURIComponent(credential.id)}`, undefined, 'DELETE'), `删了「${credential.label}」。`);
       });
-      actions.append(...(frozen ? [] : [toggle('edit', '改'), toggle('password', '换密码')]), toggle('grants', '允许记录'), toggle('uses', '最近使用'), ...(frozen ? [] : [clear]), remove);
+      const keep = element('button', '留下', 'quiet-button') as HTMLButtonElement; keep.type = 'button';
+      keep.dataset.credentialKeep = credential.id;
+      keep.addEventListener('click', () => { void run(() => api(`/credentials/${encodeURIComponent(credential.id)}/keep`, {}, 'POST'), `留下了「${credential.label}」，现在可以用了。`); });
+      actions.append(...(credential.status === 'unconfirmed' ? [keep] : []), ...(frozen ? [] : [toggle('edit', '改'), toggle('password', '换密码')]), toggle('grants', '允许记录'), toggle('uses', '最近使用'), ...(frozen ? [] : [clear]), remove);
       item.append(actions);
       if (opened?.id === credential.id) item.append(opened.part === 'edit' ? editForm(credential) : opened.part === 'password' ? passwordForm(credential) : opened.part === 'grants' ? grantsBox(credential) : usesBox(credential));
       list.append(item);
@@ -6733,6 +6761,21 @@ function conversationDecisionCard(task: ConversationTaskView, answerDraft = ''):
   head.append(element('span', '需要你', 'decision-card-badge'));
   if (action?.step) head.append(element('span', action.step, 'decision-card-step'));
   card.append(head);
+  if (action && action.ref.startsWith(SIGN_UP_REF_PREFIX)) {
+    // §5.6: the words are fixed; the site comes from the page the call opens, the username as the Bot will give it.
+    card.dataset.kind = 'sign-up';
+    card.setAttribute('aria-label', `「${task.title}」想注册一个账号`);
+    card.append(element('strong', credentialCardTitle(action.reason), 'decision-card-title'));
+    card.append(element('p', SIGN_UP_NOTE, 'decision-card-note'));
+    const actions = element('div', '', 'decision-card-actions');
+    const approve = dashboardButton('批准', () => decideConversationAction(task, 'once'));
+    approve.className = 'decision-primary'; approve.dataset.cardDecision = 'once';
+    const deny = dashboardButton('不批准', () => decideConversationAction(task, 'deny'));
+    deny.dataset.cardDecision = 'deny';
+    actions.append(approve, deny);
+    card.append(actions);
+    return card;
+  }
   if (action && action.ref.startsWith(CREDENTIAL_REF_PREFIX)) {
     // Stage 6a-3 (credential vault §7): the words come from the vault (the credential's name and site), never the model.
     card.dataset.kind = 'credential';
@@ -6803,7 +6846,13 @@ async function decideConversationAction(task: ConversationTaskView, decision: 'o
     void refreshHandoffViews();
     if (epoch !== conversationEpoch) return;
     const credential = action.ref.startsWith(CREDENTIAL_REF_PREFIX);
-    const done: Record<typeof decision, string> = credential ? {
+    const signUp = action.ref.startsWith(SIGN_UP_REF_PREFIX);
+    const done: Record<typeof decision, string> = signUp ? {
+      once: `已批准这一次注册，「${task.title}」接着做。`,
+      always: `已批准这一次注册，「${task.title}」接着做。`,
+      deny: `没让它注册，「${task.title}」会接着做，并知道你没同意。`,
+      block: `没让它注册，「${task.title}」会接着做，并知道你没同意。`,
+    } : credential ? {
       once: `只给这个 Run 用这一次，「${task.title}」接着做。`,
       always: kept ? `这个登录设成每个 Run 都要你允许，这次只给这个 Run 用；「${task.title}」接着做。` : `已允许这个 Bot 以后用这个登录，「${task.title}」接着做。`,
       deny: `没让它用，「${task.title}」会接着做，并知道你没同意。`,
@@ -9104,6 +9153,17 @@ async function openLinkedRoom(): Promise<void> {
   window.history.replaceState(null, '', window.location.pathname + window.location.search);
   await openGroup(decodeURIComponent(roomId)).catch(error => message(errorMessage(error)));
 }
+/** A push about a saved login links to `/#settings=logins`: that Settings tab. */
+function openLinkedSettings(): void {
+  const tab = /^#settings=([a-z]+)$/.exec(window.location.hash)?.[1];
+  if (!isSettingsTab(tab)) return;
+  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  setDetailsMode(true, { reveal: true });
+  setFocusMode(false);
+  showSettingsTab(tab, { load: true });
+}
+// On a page already open, following the push changes only the hash: nothing reloads.
+if (!readOnlyShare) window.addEventListener('hashchange', openLinkedSettings);
 function syncNotifyToggle(): void {
   const toggle = $<HTMLInputElement>('attention-notify');
   const note = $('attention-notify-note');
@@ -10754,6 +10814,19 @@ function renderRunDecision(run: RunView): void {
         decline.dataset.humanStep = 'declined';
         reviewActions.append(open, decline);
       }
+    } else if (isReview && pendingAction && pendingAction.ref.startsWith(SIGN_UP_REF_PREFIX)) {
+      const item = element('div', '', 'review-fact');
+      item.append(element('small', '想注册一个账号'), element('strong', credentialCardTitle(pendingAction.reason)));
+      reviewGrid.append(item);
+      reviewTasks.append(element('p', SIGN_UP_NOTE, 'muted'));
+      if (!readOnlyShare && run.canEdit !== false) {
+        const decide = (decision: 'once' | 'deny') => () => command('approve-action', { idempotencyKey: pendingAction.idempotencyKey, decision });
+        const approve = button('批准', decide('once'));
+        approve.className = 'decision-primary'; approve.dataset.actionDecision = 'once';
+        const deny = button('不批准', decide('deny'));
+        deny.dataset.actionDecision = 'deny';
+        reviewActions.append(approve, deny);
+      }
     } else if (isReview && pendingAction && pendingAction.ref.startsWith(CREDENTIAL_REF_PREFIX)) {
       const item = element('div', '', 'review-fact');
       item.append(element('small', '想用你存的登录'), element('strong', credentialCardTitle(pendingAction.reason)));
@@ -11979,6 +12052,7 @@ async function initialize(): Promise<void> {
     }
     await refresh(); message('');
     await openLinkedRoom();
+    openLinkedSettings();
     const pendingBot = localStorage.getItem(PENDING_BOT);
     if (pendingBot) {
       localStorage.removeItem(PENDING_BOT);
