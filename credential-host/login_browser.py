@@ -76,6 +76,13 @@ EMPTY_PAGE_POLL_MS = 250
 READ_BUDGET_MS = 6000
 # Cookies every visit changes (analytics, bot checks): they say nothing about a login.
 NOT_LOGIN_COOKIE = re.compile(r'^(_ga|_gid|_gat|_gcl|_fbp|_fbc|__cf|cf_|_cfuvid|hm_|_clck|_clsk|_hj|__utm|_uet|_tt_|ttwid|_ym)', re.I)
+# Cookies a first visit sets for anyone: no evidence when only the page a sign-up landed on changed (section 5.6).
+ANONYMOUS_COOKIE = re.compile(r'(csrf|xsrf|consent|locale|lang|theme|visitor|anon|device|timezone)', re.I)
+# A page that waits for the new account to be confirmed (section 5.6), by its words and by its address.
+CONFIRM_WORDS = re.compile(r"\b(check|verify|confirm|activate) your (e-?mail|inbox|account|address)\b|\bverification (e-?mail|link|code)\b|\bwe(?:'ve|’ve| have)? (?:just )?(?:sent|e-?mailed) (?:you )?an? "
+    r"|(查收|查看).{0,8}(邮件|邮箱)|(验证|确认|激活)(你的|您的)?(邮箱|邮件|电子邮件|账号|账户|帐号)|(邮件|验证码|链接)已(经)?(发送|发到|寄)", re.I)
+CONFIRM_PATH = re.compile(r'(verify|confirm|check|activate)[-_]?(your[-_]?)?(e?mail|inbox|account)|(email|account)[-_]?(verification|confirmation|activation)', re.I)
+CONFIRM_SHORT_TEXT = 400
 # The button that sends a login form, for forms that Enter does not send ("继续 →", "登录", "Sign in").
 SUBMIT_BUTTON = re.compile(r'^(继续|登录|登入|下一步|确定|log\s*-?\s*in|sign\s*-?\s*in|continue|next|submit)\b', re.I)
 TEXT_LIMIT = 4000
@@ -699,13 +706,16 @@ class LoginBrowser:
         """Section 5.6: once the new password went in, an account the site shows as signed in exists. Judged on stronger
         evidence than a login right after sending (no login form or 登录 link once the page settled, and a cookie of
         the site's own, or of the page it landed on, changed), since moving off the form alone also happens on a
-        「请查收邮件」 page. Landing elsewhere only makes the account usable: the API decides whether that site is its own."""
+        「请查收邮件」 page, and so does a first cookie: a page that asks to confirm the account is never enough, and on
+        the landing page's host the cookies any visitor gets do not count. Landing elsewhere only makes the account usable: the API decides whether that site is its own."""
         start = self.sign_up['from']
         cookies = self.context.cookies()
         changed = bool(vault_checks.login_cookies(self.before_login or [], cookies))
         if not vault_checks.looks_logged_in(start, self.page.url, self.password_box() is not None, len(cookies), changed):
             return False
-        if self.signs_of_signed_out(self.call_left(SIGNED_OUT_SETTLE_MS)) is not False or not self.login_cookies_on_site(self.page.url):
+        if self.signs_of_signed_out(self.call_left(SIGNED_OUT_SETTLE_MS)) is not False or self.waits_for_confirmation():
+            return False
+        if not self.login_cookies_on_site() and not any(not ANONYMOUS_COOKIE.search(str(c.get('name', ''))) for c in self.login_cookies_on_site(self.page.url)):
             return False
         answer = ask({'need': 'signed_up', 'origin': self.page.url, 'hosts': sorted(self.sign_up['hosts'])})
         if not answer.get('ok'):
@@ -716,6 +726,21 @@ class LoginBrowser:
         # Kept when the page is on the account's own sites; a site that waits for the owner's 「加上」 is not.
         self.save_if_logged_in(start)
         return True
+
+    def waits_for_confirmation(self):
+        """Whether this page asks to confirm the new account first (an email, a code). Its address, title or a heading
+        says so, or it says little else: a signed-in page with a 「验证邮箱」 banner is still signed in. A page that cannot
+        be read counts as waiting: it is looked at again on the next call."""
+        try:
+            if CONFIRM_PATH.search(vault_checks.urlsplit(self.page.url).path) or CONFIRM_WORDS.search(self.page.title() or ''):
+                return True
+            for heading in self.page.query_selector_all('h1, h2, [role=heading]'):
+                if heading.is_visible() and CONFIRM_WORDS.search(' '.join((heading.inner_text() or '').split())):
+                    return True
+            text = ' '.join((self.page.inner_text('body') or '').split())
+            return len(text) <= CONFIRM_SHORT_TEXT and bool(CONFIRM_WORDS.search(text))
+        except Exception:
+            return True
 
     def ask_human(self, steps, result):
         """The Bot asks a person to do one step on this page (section 5.5). Nothing on the page changes: the credential host

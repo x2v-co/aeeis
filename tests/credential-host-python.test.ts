@@ -798,6 +798,33 @@ sibling = run(b, SIGN_UP)
 # A cookie of neither (a tracker's) is not.
 b = fresh('https://signup.example.com/join', 'https://app.example.com/welcome', [{'name': 'sid', 'value': 'abc', 'domain': 'tracker.test'}])
 tracked = run(b, SIGN_UP)
+# A first visit to another host sets cookies for anyone. A page that waits for a confirmation is not a login whatever it
+# sets, and cookies any visitor gets prove nothing; a signed-in page with a 「verify your email」 banner is one.
+SESSION = {'name': 'PHPSESSID', 'value': 'anon', 'domain': 'www.example.com'}
+CSRF = {'name': 'csrftoken', 'value': 'x', 'domain': 'www.example.com'}
+def landed(path, cookies, title='Home', body='Welcome', headings=()):
+    b = fresh('https://signup.example.com/join', 'https://www.example.com' + path, cookies)
+    class Heading:
+        def __init__(self, text): self.text = text
+        def is_visible(self): return True
+        def inner_text(self): return self.text
+    find = b.page.query_selector_all
+    b.page.title = lambda: title
+    b.page.inner_text = lambda s: body
+    b.page.query_selector_all = lambda s: [Heading(h) for h in headings] if s.startswith('h1') else find(s)
+    out = run(b, SIGN_UP)
+    return out['result']['signedUp']
+long = 'Projects and settings. ' * 40
+confirming = {
+    'address': landed('/check-your-email', [SESSION, CSRF]),
+    'title': landed('/next', [SESSION], title='Verify your email'),
+    'heading': landed('/next', [SESSION], body=long, headings=['请查收邮件']),
+    'words': landed('/next', [SESSION], body='We sent you a link. Open it to finish.'),
+    'chinese': landed('/next', [SESSION], body='验证码已发送到你的邮箱'),
+    'csrfOnly': landed('/home', [CSRF]),
+    'banner': landed('/home', [SESSION], body=long + 'Please verify your email.', headings=['Projects']),
+    'home': landed('/home', [SESSION, CSRF]),
+}
 # The first browser closed before the sign-up was recognised. A new one, opened for the account still signing up, looks
 # only once it has signed in: opening a page that sets a cookie proves nothing.
 def reopened():
@@ -841,7 +868,7 @@ nameless = run(b, [{**STEP, 'username': ' '}])
 fill_first = run(b, [{'action': 'fill_credential', 'field': 'password', 'selector': '#password'}])
 human_first = run(b, [{'action': 'ask_human', 'kind': 'email', 'reason': ''}])
 refused_needs = [m['need'] for m in asked if m['need'] != 'check']
-login_browser.PROTOCOL_OUT.write(json.dumps({'sibling': sibling, 'tracked': tracked, 'looked': looked, 'lookedAsked': looked_asked, 'resumed': resumed, 'resumedAsked': resumed_asked, 'tried': tried, 'worked': worked, 'workedState': {**worked_state, 'typed': None}, 'pending': pending, 'pendingAsked': pending_asked, 'again': again,
+login_browser.PROTOCOL_OUT.write(json.dumps({'confirming': confirming, 'sibling': sibling, 'tracked': tracked, 'looked': looked, 'lookedAsked': looked_asked, 'resumed': resumed, 'resumedAsked': resumed_asked, 'tried': tried, 'worked': worked, 'workedState': {**worked_state, 'typed': None}, 'pending': pending, 'pendingAsked': pending_asked, 'again': again,
     'failed': failed, 'plain': plain_out, 'http': http, 'nobox': nobox, 'wrongbox': wrongbox, 'nameless': nameless, 'fillFirst': fill_first, 'humanFirst': human_first, 'refusedNeeds': refused_needs}))
 `, null);
     expect(out.worked.result).toMatchObject({ credentialId: `cred_${'5'.repeat(32)}`, weakPassword: true, signedUp: true, signedIn: true });
@@ -856,6 +883,7 @@ login_browser.PROTOCOL_OUT.write(json.dumps({'sibling': sibling, 'tracked': trac
     expect(out.workedState.signUp).toBeNull();
 
     expect(out.sibling.result).toMatchObject({ signedUp: true, signedIn: true });
+    expect(out.confirming).toEqual({ address: false, title: false, heading: false, words: false, chinese: false, csrfOnly: false, banner: true, home: true });
     expect(out.tracked.result).toMatchObject({ signedUp: false, signingUp: true });
     expect(out.looked.result).toMatchObject({ signedIn: false, signingUp: true });
     expect(out.looked.result.signedUp).toBeUndefined();

@@ -161,6 +161,9 @@ describe('a Bot signing up in the vault (§5.6)', () => {
       await vault.signedUpForHost(run(), made.credential.id, { origin: 'https://auth.example-id.com/done' });
       expect(await app.aeeisPushMessages!(alice)).toEqual([expect.objectContaining({ kind: 'credential_site', url: '/#settings=logins', title: '「Example 测试号」注册时到了另一个网站', body: expect.stringContaining('auth.example-id.com') })]);
       expect(await app.aeeisPushMessages!({ owner: 'bob', tenantId: 'team-a' })).toEqual([]);
+      // A read that fails is not 「nothing waiting」: the pump would forget this push and send it again.
+      vi.spyOn(vault, 'list').mockRejectedValueOnce(new Error('connection lost'));
+      await expect(app.aeeisPushMessages!(alice)).rejects.toThrow('connection lost');
       await vault.addSuggestedOrigin(alice, made.credential.id, { origin: 'https://auth.example-id.com' });
       expect(await app.aeeisPushMessages!(alice)).toEqual([]);
     } finally { await app.close(); }
