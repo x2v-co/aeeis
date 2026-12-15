@@ -972,8 +972,14 @@ try {
   const projectionPump = setInterval(() => { if (!closing) trackBackground(runProjectionPump()); }, 1000);
   projectionPump.unref();
   const boardScanner = new RunEventScanner(repository, runScanCursors, 'task-board-controls', 25, { useEventProjection: true, idle: runScanIdle });
-  const boardScanPass = new RunScanIdlePass(runScanIdle);
-  const boardRecoveryPass = new RunScanIdlePass(runScanIdle);
+  // The full relation scan and board rebuild are safety nets: the board scanner above already recovers the boards of
+  // each changed Run's owner, and a board GET repairs itself. Rebuilding every board loads every task's Run in full,
+  // which kept the API at a full core in bursts every minute (2026-12-15, 398 Runs of ~440 kB). So they rest
+  // AEEIS_BOARD_RECOVERY_REST_MS between quiet passes, and Run changes do not cut that short; a replay still does.
+  const boardRecoveryRestMs = Number(process.env.AEEIS_BOARD_RECOVERY_REST_MS ?? 1_800_000);
+  if (!Number.isInteger(boardRecoveryRestMs) || boardRecoveryRestMs < 1000 || boardRecoveryRestMs > 86_400_000) throw new Error('AEEIS_BOARD_RECOVERY_REST_MS must be between 1000 and 86400000 milliseconds');
+  const boardScanPass = new RunScanIdlePass(runScanIdle, { restMs: boardRecoveryRestMs, wakeOnChange: false });
+  const boardRecoveryPass = new RunScanIdlePass(runScanIdle, { restMs: boardRecoveryRestMs, wakeOnChange: false });
   let boardWork: Promise<void> | undefined;
   const boardPump = () => {
     if (boardWork) return boardWork;

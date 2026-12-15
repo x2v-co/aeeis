@@ -390,6 +390,38 @@ describe('Idle passes outside the Run scanners', () => {
     expect(await p.idle.run(async () => true)).toBe(false);
   });
 
+  it('a safety-net pass rests its own length, through Run changes, until a replay', async () => {
+    let now = 1_000_000;
+    const gate = new RunScanIdleGate(() => now);
+    gate.enable(60_000);
+    const idle = new RunScanIdlePass(gate, { restMs: 1_800_000, wakeOnChange: false });
+    const step = vi.fn(async () => true);
+    expect(await idle.run(step)).toBe(true);
+    now += 60_000; expect(await idle.run(step)).toBe(false); // the gate's own rest is over; this one is not
+    gate.wake(); gate.wake(); expect(await idle.run(step)).toBe(false); // Run changes do not end it
+    now += 1_740_000; expect(await idle.run(step)).toBe(true); // 30 minutes after the pass
+    expect(await idle.run(step)).toBe(false);
+    gate.replay(); expect(await idle.run(step)).toBe(true); // a replay does
+    expect(step).toHaveBeenCalledTimes(3);
+  });
+
+  it('a safety-net pass rests even when a Run changed during it, but not after a failure', async () => {
+    let now = 1_000_000;
+    const gate = new RunScanIdleGate(() => now);
+    gate.enable(60_000);
+    const idle = new RunScanIdlePass(gate, { restMs: 1_800_000, wakeOnChange: false });
+    expect(await idle.run(async () => false)).toBe(true);
+    gate.wake();
+    expect(await idle.run(async () => true)).toBe(true);
+    expect(await idle.run(async () => true)).toBe(false);
+    gate.replay();
+    await expect(idle.run(async () => { throw new Error('board unavailable'); })).rejects.toThrow('board unavailable');
+    expect(await idle.run(async () => true)).toBe(true);
+    expect(await idle.run(async () => true)).toBe(true);
+    expect(await idle.run(async () => true)).toBe(false);
+    expect(() => new RunScanIdlePass(gate, { restMs: 999 })).toThrow('between 1000 and 86400000');
+  });
+
   it('never rests while the gate is disabled', async () => {
     const p = pass();
     for (let i = 0; i < 3; i++) expect(await p.idle.run(async () => true)).toBe(true);
