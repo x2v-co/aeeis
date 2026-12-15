@@ -183,6 +183,12 @@ readiness 的 repository/model/dispatcher/knowledge 检查并发执行，等待�
 
 两类 Pump 的 checkpoint 分别名为 `rsi-proposal-pump` 和 `collaboration-trigger-pump`。PostgreSQL 存在 `aeeis_run_scan_cursors` 中；File 默认存在数据目录的 `run-scan-cursors.json`，可用 `AEEIS_RUN_SCAN_CURSOR_PATH` 配置。`revision` 表示已尝试批次的提交版本，`afterId` / `throughId` 表示本轮 Run ID 范围，`resume.offset` / `endOffset` 表示部分 Run 的事件范围。cursor 为 `{}` 表示上一轮已结束、下次从头巡检。正常空闲也会继续巡检，不应把 revision 变化当作产生了新候选或新协作任务。
 
+后台巡检的节奏由三个设置控制（都在 `stack.env` 里设，改了以后用 `bin/deploy.sh` 让 API 重建）：
+
+- `AEEIS_RUN_SCAN_IDLE_MS`（默认 60000，`0` 关闭暂停）：Run 扫描器安静一整轮后暂停多久，Run 变更通知会提前唤醒它们。
+- `AEEIS_RUN_SCAN_REPLAY_MS`（默认 1800000，`0` 只在重启和触发策略变更时）：扫描器多久忘掉已处理过的 Run、整体重读一遍。进程重启也会整体重读；生产上（约 400 个 Run）这一轮要十几分钟、占满一核。
+- `AEEIS_BOARD_RECOVERY_REST_MS`（默认 1800000，范围 1000–86400000）：任务看板两项全量恢复（逐个会话登记任务关联、逐个频道重建看板）安静一整轮后暂停多久。Run 变更不唤醒它们（变更的 Run 由看板扫描器恢复，看板 GET 也会自己修复），只有 replay 或失败会让它们提前再跑。调小会让没人查看的频道更快在后台修好，代价是每次都整份加载所有任务的 Run。
+
 出现处理错误时先查看对应 Run/event 和 Pump 日志。单条错误不会挡住其他 Run，会在下一轮重访；cursor 保存失败会保留旧位置并重放，重复调用由 durable attempt、signal ID 和 Trigger Decision 幂等拦截。不要把 cursor 前移来掩盖处理错误。未知供应商调用仍必须按原有 reconcile 流程核查，清理 checkpoint 不能授予再次调用供应商的权限。
 
 恢复备份时保留 cursor 可继续扫描；丢失 cursor 会从头重放，领域事实和幂等回执必须完整恢复。此实现限制每批读取量，不保证固定发现延迟；持续检查单个 Run 的大小、全轮巡检时长和 Pump 错误，并对实际数据容量验收。
