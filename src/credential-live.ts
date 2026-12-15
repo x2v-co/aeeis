@@ -88,10 +88,15 @@ export class LiveRelay {
     return entry;
   }
 
-  /** The latest picture, for the person's page. Undefined when the viewer is not (or no longer) valid. */
-  frame(runId: string, token: string, person: string): { frame?: LiveFrame; finished?: { signedIn: boolean; at: string } } | undefined {
+  /**
+   * The latest picture, for the person's page. Undefined when the viewer is not (or no longer) valid; `unchanged` when
+   * the page already has it (`since` is the `at` of the picture it shows), so the same picture is not sent again.
+   */
+  frame(runId: string, token: string, person: string, since?: string): { frame?: LiveFrame; finished?: { signedIn: boolean; at: string } } | { unchanged: true } | undefined {
     const entry = this.viewer(runId, token, person);
-    return entry ? { ...(entry.frame ? { frame: entry.frame } : {}), ...(entry.finished ? { finished: entry.finished } : {}) } : undefined;
+    if (!entry) return undefined;
+    if (since && entry.frame?.at === since && !entry.finished) return { unchanged: true };
+    return { ...(entry.frame ? { frame: entry.frame } : {}), ...(entry.finished ? { finished: entry.finished } : {}) };
   }
 
   input(runId: string, token: string, person: string, events: LiveEvent[]): boolean {

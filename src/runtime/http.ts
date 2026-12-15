@@ -3228,8 +3228,11 @@ export function buildApp(options: Options) {
   });
   app.get<{ Params: { id: string } }>('/api/runs/:id/live/frame', async (request, reply) => {
     const principal = principalOf(request);
-    const seen = liveRelay.frame(request.params.id, String(request.headers[LIVE_HEADER] ?? ''), principal.id);
+    const since = request.headers['x-aeeis-live-since'];
+    const seen = liveRelay.frame(request.params.id, String(request.headers[LIVE_HEADER] ?? ''), principal.id, typeof since === 'string' ? since : undefined);
     if (!seen) return reply.code(404).send({ error: '这个画面已经关了，请从 Run 里重新打开' });
+    // The page already has this picture: nothing is sent.
+    if ('unchanged' in seen) return reply.code(204).header('cache-control', 'no-store').send();
     return reply.header('cache-control', 'no-store').send(seen);
   });
   app.post<{ Params: { id: string } }>('/api/runs/:id/live/input', { bodyLimit: 64 * 1024 }, async (request, reply) => {

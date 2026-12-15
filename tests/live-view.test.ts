@@ -154,7 +154,13 @@ describe('the relay between the login browser and the person (§5.5)', () => {
     const token = relay.open('run_1', CRED, 'user_1');
     expect(relay.frame('run_1', token, 'user_2')).toBeUndefined();
     expect(relay.frame('run_1', 'not-it', 'user_1')).toBeUndefined();
-    expect(relay.frame('run_1', token, 'user_1')?.frame).toMatchObject({ frame: 'AAAA', width: 1280 });
+    const first = relay.frame('run_1', token, 'user_1') as { frame: { at: string } };
+    expect(first.frame).toMatchObject({ frame: 'AAAA', width: 1280 });
+    // The page says it has this picture: it is not sent again until a newer one comes.
+    expect(relay.frame('run_1', token, 'user_1', first.frame.at)).toEqual({ unchanged: true });
+    now += 300;
+    relay.fromHost('run_1', CRED, { frame: 'BBBB', url: 'https://mail.example.com/verify', width: 1280, height: 800 });
+    expect((relay.frame('run_1', token, 'user_1', first.frame.at) as { frame: { frame: string } }).frame.frame).toBe('BBBB');
     expect(relay.input('run_1', token, 'user_1', [{ type: 'click', x: 10, y: 20 }, { type: 'text', text: '123456' }])).toBe(true);
     expect(relay.fromHost('run_1', CRED, undefined)).toEqual({ events: [{ type: 'click', x: 10, y: 20 }, { type: 'text', text: '123456' }], waitMs: LIVE_WAIT_WATCHED_MS });
     expect(relay.fromHost('run_1', CRED, undefined).events).toEqual([]);
@@ -217,7 +223,7 @@ describe('the credential host\'s live route (§5.5)', () => {
     expect(watchExpiry).toHaveBeenCalledWith(expect.objectContaining({ runId: 'run_1' }), step.expiresAt);
     expect(signer.verify(first.json().pass).runId).toBe('run_1');
     const token = relay.open('run_1', CRED, 'user_1');
-    expect(relay.frame('run_1', token, 'user_1')?.frame?.frame).toBe('QUJD');
+    expect((relay.frame('run_1', token, 'user_1') as { frame?: { frame: string } })?.frame?.frame).toBe('QUJD');
     relay.input('run_1', token, 'user_1', [{ type: 'key', key: 'Enter' }]);
     expect((await post({ credentialId: CRED })).json().events).toEqual([{ type: 'key', key: 'Enter' }]);
     // One read of the Run answers the pictures for a moment; the general check is not read again.

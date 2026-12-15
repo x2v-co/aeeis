@@ -12199,13 +12199,15 @@ $('channel-noise-form')?.addEventListener('submit', event => {
 async function openLiveViewer(runId: string, step: NonNullable<RunView['humanStep']>, command: (action: string, body?: unknown) => Promise<void>): Promise<void> {
   document.querySelector('.live-viewer')?.remove();
   const { token } = await api<{ token: string }>(`/runs/${encodeURIComponent(runId)}/live/open`, {});
-  const live = async <T>(path: string, body?: unknown): Promise<T> => {
+  /** Undefined when the API had nothing newer than `since` (204). */
+  const live = async <T>(path: string, body?: unknown, since?: string): Promise<T | undefined> => {
     const auth = getToken();
     const response = await fetch(`/api/runs/${encodeURIComponent(runId)}/live/${path}`, {
       method: body === undefined ? 'GET' : 'POST', cache: 'no-store',
-      headers: { 'x-aeeis-live': token, ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(auth ? { authorization: `Bearer ${auth}` } : {}) },
+      headers: { 'x-aeeis-live': token, ...(since ? { 'x-aeeis-live-since': since } : {}), ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(auth ? { authorization: `Bearer ${auth}` } : {}) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
+    if (response.status === 204) return undefined;
     const value = await response.json().catch(() => ({})) as T & { error?: string };
     if (!response.ok) throw new ApiError(value.error ?? `HTTP ${response.status}`, response.status);
     return value;
@@ -12254,8 +12256,9 @@ async function openLiveViewer(runId: string, step: NonNullable<RunView['humanSte
   let shown = '';
   while (!closed && document.body.contains(overlay)) {
     try {
-      const seen = await live<{ frame?: { frame: string; url: string; width: number; height: number; at: string }; finished?: { signedIn: boolean } }>('frame');
-      if (seen.frame && seen.frame.at !== shown) {
+      const seen = await live<{ frame?: { frame: string; url: string; width: number; height: number; at: string }; finished?: { signedIn: boolean } }>('frame', undefined, shown || undefined);
+      if (!seen) { /* The picture on screen is still the latest. */ }
+      else if (seen.frame && seen.frame.at !== shown) {
         shown = seen.frame.at; size = { width: seen.frame.width, height: seen.frame.height };
         screen.src = `data:image/jpeg;base64,${seen.frame.frame}`;
         address.textContent = seen.frame.url;
