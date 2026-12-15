@@ -73,3 +73,38 @@ describe('the saved-login card on the Run page', () => {
     expect(h.posts.find(post => post.url === `/api/runs/${runId}/approve-action`)?.body).toEqual({ idempotencyKey: 'login-key-1', decision: 'once' });
   });
 });
+
+describe('the sign-up card (§5.6)', () => {
+  const signUpReason = '这个 Bot 想在 signup.example.com 注册账号 bot-demo@example.org\n密码由登录浏览器生成，存进你的「密码与登录」，Bot 和模型都看不到。批准只给这一次注册。';
+  it('in the chat: names the site and username, says what a yes means, and offers only 批准 or 不批准', async () => {
+    const view = waitingView();
+    (view.tasks[0] as any).pendingAction = { kind: 'tool', ref: 'signup:signup.example.com', reason: signUpReason, idempotencyKey: 'login-key-1', step: '注册账号' };
+    const h = harness(view, { owned: true, handler: (url: string, init: any) => init?.method === 'POST' && url === `/api/runs/${runId}/approve-action`
+      ? response({ id: runId, status: 'running', actionApproval: { status: 'approved', idempotencyKey: 'login-key-1', decision: 'once' } }) : undefined });
+    start(h.fetch, { local: { 'aeeis.bot': ownedBot.id } });
+    await ready();
+    await vi.waitFor(() => expect(card()).not.toBeNull());
+    expect(card()!.dataset.kind).toBe('sign-up');
+    expect(card()!.querySelector('.decision-card-title')!.textContent).toBe('这个 Bot 想在 signup.example.com 注册账号 bot-demo@example.org');
+    expect(card()!.textContent).toContain('接受网站的条款');
+    expect(card()!.textContent).not.toContain('signup:');
+    expect([...card()!.querySelectorAll('.decision-card-actions button')].map(item => item.textContent)).toEqual(['批准', '不批准']);
+    card()!.querySelector<HTMLButtonElement>('[data-card-decision="once"]')!.click();
+    await vi.waitFor(() => expect(el('conversation-status').textContent).toContain('已批准这一次注册'));
+    expect(h.posts.find(post => post.url === `/api/runs/${runId}/approve-action`)?.body).toEqual({ idempotencyKey: 'login-key-1', decision: 'once' });
+  });
+
+  it('on the Run page: the same words, 批准 or 不批准', async () => {
+    const waiting = { ...runFixture(), status: 'needs_approval', steps: [{ taskId: 'node_report', status: 'running' }],
+      actionApproval: { status: 'pending', kind: 'tool', ref: 'signup:signup.example.com', taskId: 'node_report', idempotencyKey: 'signup-key-1', reason: signUpReason, requestedAt: date } };
+    const h = harness(fixture('bot'), { handler: (url: string) => url === `/api/runs/${runId}` ? response(waiting) : undefined });
+    start(h.fetch, { path: `/runs/${runId}` });
+    const panel = () => el('decision-review-actions');
+    await vi.waitFor(() => expect(panel().querySelectorAll('button')).toHaveLength(2));
+    expect([...panel().querySelectorAll('button')].map(item => item.textContent)).toEqual(['批准', '不批准']);
+    expect(el('decision-review-grid').textContent).toContain('这个 Bot 想在 signup.example.com 注册账号 bot-demo@example.org');
+    panel().querySelector<HTMLButtonElement>('[data-action-decision="deny"]')!.click();
+    await vi.waitFor(() => expect(h.posts.some(post => post.url === `/api/runs/${runId}/approve-action`)).toBe(true));
+    expect(h.posts.find(post => post.url === `/api/runs/${runId}/approve-action`)?.body).toEqual({ idempotencyKey: 'signup-key-1', decision: 'deny' });
+  });
+});

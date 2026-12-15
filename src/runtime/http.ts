@@ -1456,6 +1456,15 @@ export function buildApp(options: Options) {
     try { await vault().clearSessions(conversationScope(request), request.params.id); return reply.code(204).send(); }
     catch (error) { return credentialFailure(reply, error); }
   });
+  // §5.6: 「留下」 on a sign-up nobody confirmed, and 「加上」 for a site a sign-up ended on.
+  app.post<{ Params: { id: string } }>('/api/credentials/:id/keep', { bodyLimit: 1024 }, async (request, reply) => {
+    try { return await vault().keep(conversationScope(request), request.params.id); }
+    catch (error) { return credentialFailure(reply, error); }
+  });
+  app.post<{ Params: { id: string } }>('/api/credentials/:id/origins', { bodyLimit: 4 * 1024 }, async (request, reply) => {
+    try { return await vault().addSuggestedOrigin(conversationScope(request), request.params.id, request.body); }
+    catch (error) { return credentialFailure(reply, error); }
+  });
   app.get<{ Params: { id: string } }>('/api/credentials/:id/uses', async (request, reply) => {
     try {
       const query = z.object({ limit: z.coerce.number().int().min(1).max(200).optional() }).strict().parse(request.query ?? {});

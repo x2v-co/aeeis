@@ -9,7 +9,7 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { credentialFieldSchema, savedLoginSchema, type CredentialVault, type RunUseContext } from './credential-vault.js';
+import { credentialFieldSchema, savedLoginSchema, signedUpSchema, signUpSchema, type CredentialVault, type RunUseContext } from './credential-vault.js';
 import { credentialHostTokenMatches, RunPassProblem, type RunPassClaims } from './run-pass.js';
 import { withTenantScope } from './adapters/postgres-pool.js';
 import type { LiveRelay } from './credential-live.js';
@@ -40,6 +40,11 @@ export interface CredentialHostApiDeps {
   verifyPass(token: string): RunPassClaims;
   /** Whether this Run exists in this tenant for this requester and is not finished. */
   runActive(claims: RunPassClaims): Promise<boolean>;
+  /**
+   * §5.6: the hosts the Run's own computer may reach, which a sign-up's login browser may reach too until the account
+   * exists. Undefined when that computer has no allowlist (open internet, or none at all): no sign-up there.
+   */
+  signUpEgress?(claims: RunPassClaims): Promise<string[] | undefined>;
   /** §5.5: a person doing one step on the site. Absent where the API cannot hand out passes. */
   live?: {
     relay: LiveRelay;
@@ -60,6 +65,8 @@ const bodies = {
   fill: z.object({ credentialId, field: credentialFieldSchema, origin: z.string().min(1).max(2000) }).strict(),
   session: z.object({ credentialId, version: z.number().int().positive(), session: savedLoginSchema }).strict(),
   report: z.object({ credentialId, report: z.unknown() }).strict(),
+  signUp: signUpSchema,
+  signedUp: signedUpSchema.extend({ credentialId }),
   live: z.object({
     credentialId,
     frame: z.string().max(3 * 1024 * 1024).regex(/^[A-Za-z0-9+/]*={0,2}$/).optional(),
@@ -137,6 +144,31 @@ export function registerCredentialHostRoutes(app: FastifyInstance, deps: Credent
     const run = await authenticate(request, reply);
     if (!run) return reply;
     try { const body = bodies.open.parse(request.body); await withTenantScope(run.tenantId, () => deps.vault.dropSessionsForHost(run, body.credentialId)); return { ok: true }; }
+    catch (error) { return failure(reply, error); }
+  });
+  // §5.6: a Bot signing up. `signup/open` before the login browser starts (no credential yet: the Run's own allowlist),
+  // `signup/create` when the page reaches `new_credential`, `signup/done` once the account is seen to work.
+  app.post(`${CREDENTIAL_HOST_PREFIX}signup/open`, { bodyLimit: 4 * 1024 }, async (request, reply) => {
+    const found = await admitted(request, reply);
+    if (!found) return reply;
+    const { run, claims } = found;
+    const refuse = (reason: string) => ({ ok: false, needsApproval: false, reason });
+    if (run.roomId) return refuse('群里的 Run 还不能注册账号');
+    if (run.requester !== run.botOwner) return refuse('别人借用 Bot 的对话里不能注册账号');
+    const hosts = await deps.signUpEgress?.(claims);
+    if (!hosts?.length) return refuse('这台 Bot 电脑没有出口白名单，不能在上面注册账号');
+    return { ok: true, egress: { hosts } };
+  });
+  app.post(`${CREDENTIAL_HOST_PREFIX}signup/create`, { bodyLimit: 8 * 1024 }, async (request, reply) => {
+    const run = await authenticate(request, reply);
+    if (!run) return reply;
+    try { const body = bodies.signUp.parse(request.body); return await withTenantScope(run.tenantId, () => deps.vault.signUpForHost(run, body)); }
+    catch (error) { return failure(reply, error); }
+  });
+  app.post(`${CREDENTIAL_HOST_PREFIX}signup/done`, { bodyLimit: 16 * 1024 }, async (request, reply) => {
+    const run = await authenticate(request, reply);
+    if (!run) return reply;
+    try { const { credentialId: id, ...body } = bodies.signedUp.parse(request.body); return await withTenantScope(run.tenantId, () => deps.vault.signedUpForHost(run, id, body)); }
     catch (error) { return failure(reply, error); }
   });
   // §5.5: the login browser a person is helping in. The host sends its picture about every second (more often while

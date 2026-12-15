@@ -1,5 +1,6 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, randomInt } from 'node:crypto';
 import pg from 'pg';
+import { getDomain } from 'tldts';
 import { z } from 'zod';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { postgresAdvisoryXactLock } from './adapters/postgres-lock.js';
@@ -159,6 +160,15 @@ export const credentialSchema = z.object({
   lastUsedAt: isoDate.optional(),
   /** Set when a value was found where it should not have been (§8): the settings page suggests changing it. */
   rotateSuggested: z.literal(true).optional(),
+  /** §5.6: a Bot's sign-up made the password shorter than 16 because the site said so: 「密码较弱」. */
+  weakPassword: z.literal(true).optional(),
+  /**
+   * §5.6: sites a Bot's sign-up ended up signed in on that are not the sign-up page's registrable domain. Not used
+   * until the owner adds them (「加上」): a page that sets a cookie after a redirect proves nothing about who runs it.
+   */
+  suggestedOrigins: z.array(z.string().url()).max(20).optional(),
+  /** §5.6: when the Run that signed up ended without the sign-up recognised. Deleted 30 days later unless kept. */
+  unconfirmedAt: isoDate.optional(),
 }).strict();
 export type Credential = z.infer<typeof credentialSchema>;
 
@@ -188,7 +198,7 @@ export const credentialGrantSchema = z.object({
 export type CredentialGrant = z.infer<typeof credentialGrantSchema>;
 
 export const credentialActionSchema = z.enum([
-  'create', 'update', 'delete', 'grant', 'revoke', 'fill', 'session_restore',
+  'create', 'update', 'delete', 'grant', 'revoke', 'fill', 'session_restore', 'sign_up', 'signed_up', 'keep',
   'use_denied', 'fill_denied', 'path_denied', 'reveal_denied', 'leak_redacted', 'secret_pattern_redacted', 'session_saved',
 ]);
 export const credentialFieldSchema = z.enum(['username', 'password', 'totp']);
@@ -811,6 +821,7 @@ export interface CredentialView {
   id: string; label: string; kind: Credential['kind']; origins: string[]; auxiliaryHosts: string[]; status: CredentialStatus; policy: CredentialPolicy;
   usernameHint: string; hasTotp: boolean; createdAt: string; updatedAt: string; lastUsedAt?: string; rotateSuggested?: true;
   createdBy: Credential['createdBy'];
+  weakPassword?: true; suggestedOrigins?: string[]; unconfirmedAt?: string;
 }
 /** What `credentials.list` gives the model (§5.2). The masked username only in the owner's own private Runs. */
 export interface RunCredentialView { id: string; label: string; origins: string[]; usernameHint?: string; hasTotp: boolean }
@@ -848,6 +859,11 @@ export interface CredentialVaultDeps {
   now?: () => Date;
   /** Tells a credential's owner something they should know now, e.g. that the hourly login limit refused a fill (§5.2). */
   notifyOwner?(credential: Credential, message: string): Promise<void>;
+  /**
+   * §5.6: whether a Run has ended (or is gone). Lets the settings page show a sign-up as unconfirmed even when the
+   * engine's own notice at the end of that Run was lost (a restart). Missing: only the engine's notice counts.
+   */
+  runEnded?(tenantId: string, runId: string): Promise<boolean>;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -892,6 +908,69 @@ export function totpCode(seed: string, atMs: number, step = 30, digits = 6): str
   return String(number).padStart(digits, '0');
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// A Bot signing up on a site (§5.6)
+
+/** Accounts one Run may sign up for. */
+export const SIGN_UPS_PER_RUN = 3;
+/** How long a sign-up nobody confirmed is kept for the owner to decide (§3). */
+export const UNCONFIRMED_KEEP_DAYS = 30;
+export const SIGN_UP_PASSWORD = { default: 20, min: 16, max: 64 } as const;
+/** No quotes, backslashes or spaces: characters every site takes and no form or shell mangles. */
+const PASSWORD_SYMBOLS = '!#$%&*+-=?@^_~';
+const PASSWORD_SETS = ['abcdefghijkmnopqrstuvwxyz', 'ABCDEFGHJKLMNPQRSTUVWXYZ', '23456789'];
+
+/**
+ * What the model may ask of the password (§5.6). It can only make it stronger, or fit a site that says it takes no
+ * more than `maxLength`: never below 16 otherwise, never below 8 (what the redaction table can hide, §8).
+ */
+export const signUpRulesSchema = z.object({
+  length: z.number().int().min(1).max(128).optional(),
+  symbols: z.boolean().optional(),
+  /** The site's own limit, when it says one. */
+  maxLength: z.number().int().min(1).max(128).optional(),
+}).strict();
+export type SignUpRules = z.infer<typeof signUpRulesSchema>;
+
+/** A password from the operating system's random source, with letters, digits and (unless told not to) symbols. */
+export function generatePassword(rules: SignUpRules = {}, pick: (below: number) => number = randomInt): { password: string; weak: boolean } {
+  let length = Math.min(Math.max(rules.length ?? SIGN_UP_PASSWORD.default, SIGN_UP_PASSWORD.min), SIGN_UP_PASSWORD.max);
+  if (rules.maxLength !== undefined && rules.maxLength < length) length = Math.max(rules.maxLength, SECRET_MIN_CHARS);
+  const sets = rules.symbols === false ? PASSWORD_SETS : [...PASSWORD_SETS, PASSWORD_SYMBOLS];
+  const all = sets.join('');
+  // One of each kind, the rest from all of them, then shuffled so the kinds are not always in front.
+  const chars = [...sets.map(set => set[pick(set.length)]!), ...Array.from({ length: length - sets.length }, () => all[pick(all.length)]!)];
+  for (let index = chars.length - 1; index > 0; index -= 1) {
+    const other = pick(index + 1);
+    [chars[index], chars[other]] = [chars[other]!, chars[index]!];
+  }
+  return { password: chars.join(''), weak: length < SIGN_UP_PASSWORD.min };
+}
+
+/** The registrable domain (eTLD+1), counting private suffixes such as github.io as public: `a.github.io` and `b.github.io` are two sites. */
+export function registrableDomain(url: string): string | undefined {
+  try { return getDomain(new URL(url).hostname, { allowPrivateDomains: true }) ?? undefined; } catch { return undefined; }
+}
+export const sameSite = (a: string, b: string): boolean => { const left = registrableDomain(a); return Boolean(left) && left === registrableDomain(b); };
+
+export const signUpSchema = z.object({
+  label: z.string().trim().min(1).max(LABEL_MAX).refine(noControl),
+  username: z.string().max(400),
+  /** The sign-up page, as the login browser sees it when it reaches `new_credential`. */
+  origin: z.string().max(2000),
+  /** The page the call opened: the site the owner's card named. The account must be on that registrable domain. */
+  asked: z.string().max(2000).optional(),
+  rules: signUpRulesSchema.optional(),
+}).strict();
+export const signedUpSchema = z.object({
+  /** The page on which the login was recognised. */
+  origin: z.string().max(2000),
+  /** Hosts the pages loaded from during the sign-up: the ones that become auxiliary hosts. */
+  hosts: z.array(z.string().max(253)).max(200).default([]),
+}).strict();
+/** What a Run's sign-up gets back. `weakPassword`: tell the model (and the card) the site forced a short one. */
+export type HostSignUp = { ok: true; credential: HostCredential; redact: Array<{ label: string; value: string }>; weakPassword?: true } | UseRefusal;
+
 const originOf = (url: string): string | undefined => { try { const parsed = new URL(url); return parsed.origin === 'null' ? undefined : parsed.origin; } catch { return undefined; } };
 /** The Run's Bot's owner, or its group, owns this credential: the only ones a Run may report about. */
 const reportable = (credential: Credential, run: RunUseContext) => credential.tenantId === run.tenantId && (credential.ownerKind === 'user' ? credential.ownerId === run.botOwner : credential.ownerId === run.roomId);
@@ -935,7 +1014,14 @@ export class CredentialVault {
       policy: structuredClone(credential.policy), usernameHint: credential.usernameHint, hasTotp: credential.hasTotp,
       createdAt: credential.createdAt, updatedAt: credential.updatedAt, createdBy: credential.createdBy,
       ...(credential.lastUsedAt ? { lastUsedAt: credential.lastUsedAt } : {}), ...(credential.rotateSuggested ? { rotateSuggested: true as const } : {}),
+      ...(credential.weakPassword ? { weakPassword: true as const } : {}), ...(credential.suggestedOrigins?.length ? { suggestedOrigins: [...credential.suggestedOrigins] } : {}),
+      ...(credential.unconfirmedAt ? { unconfirmedAt: credential.unconfirmedAt } : {}),
     };
+  }
+
+  /** What the login browser is told about a credential (never the username or a value). */
+  private static hostView(credential: Credential): HostCredential {
+    return { id: credential.id, label: credential.label, origins: [...credential.origins], auxiliaryHosts: [...(credential.auxiliaryHosts ?? [])], blockedPaths: [...credential.policy.blockedPaths], hasTotp: credential.hasTotp, version: credential.version };
   }
 
   private async mine(scope: VaultScope, id: string): Promise<Credential> {
@@ -963,7 +1049,90 @@ export class CredentialVault {
   }
 
   async list(scope: VaultScope): Promise<CredentialView[]> {
-    return (await this.store.list(scope.tenantId, 'user', scope.owner)).map(CredentialVault.view);
+    const settled: Credential[] = [];
+    for (const credential of await this.store.list(scope.tenantId, 'user', scope.owner)) {
+      const current = await this.settleSignUp(credential);
+      if (current) settled.push(current);
+    }
+    return settled.map(CredentialVault.view);
+  }
+
+  /**
+   * §5.6: a sign-up whose Run ended becomes unconfirmed; one nobody kept for 30 days is deleted. Undefined when it was
+   * deleted here.
+   */
+  private async settleSignUp(credential: Credential): Promise<Credential | undefined> {
+    let current = credential;
+    if (current.status === 'signing_up' && current.createdBy.kind === 'bot' && this.deps.runEnded
+      && await this.deps.runEnded(current.tenantId, current.createdBy.runId).catch(() => false)) {
+      current = await this.unconfirm(current) ?? current;
+    }
+    if (current.status === 'unconfirmed' && current.unconfirmedAt
+      && Date.parse(this.now()) - Date.parse(current.unconfirmedAt) > UNCONFIRMED_KEEP_DAYS * 24 * 60 * 60_000) {
+      await this.store.delete(current.tenantId, current.id, { tenantId: current.tenantId, credentialId: current.id, action: 'delete', actor: 'aeeis', outcome: 'ok', reason: `${UNCONFIRMED_KEEP_DAYS} 天没人决定留不留`, at: this.now() });
+      return undefined;
+    }
+    return current;
+  }
+
+  private async unconfirm(credential: Credential): Promise<Credential | undefined> {
+    const at = this.now();
+    const actor = credential.createdBy.kind === 'bot' ? `bot:${credential.createdBy.botId}` : 'aeeis';
+    try {
+      return await this.store.update(credential.tenantId, credential.id, current => current.status !== 'signing_up' ? { credential: current } : {
+        credential: { ...current, status: 'unconfirmed', unconfirmedAt: at, updatedAt: at },
+        // Whatever it signed in to stays with the Run that is gone: a kept account signs in again.
+        dropSessions: true,
+      }, () => ({ tenantId: credential.tenantId, credentialId: credential.id, action: 'update', actor, outcome: 'ok', reason: 'Run 结束了，没认出注册成功', at }));
+    } catch (error) {
+      if (error instanceof CredentialProblem && error.status === 404) return undefined;
+      throw error;
+    }
+  }
+
+  /** §5.6: the Run ended. What it was still signing up for waits for the owner, and nobody may use it meanwhile. */
+  async endSignUps(run: Pick<RunUseContext, 'tenantId' | 'runId' | 'botOwner'>): Promise<number> {
+    const open = (await this.store.list(run.tenantId, 'user', run.botOwner))
+      .filter(credential => credential.status === 'signing_up' && credential.createdBy.kind === 'bot' && credential.createdBy.runId === run.runId);
+    for (const credential of open) await this.unconfirm(credential);
+    return open.length;
+  }
+
+  /** 「留下」 on a sign-up nobody confirmed: it becomes usable, and the Bot that made it may use it without asking (§5.3). */
+  async keep(scope: VaultScope, id: string): Promise<CredentialView> {
+    const credential = await this.mine(scope, id);
+    if (credential.status !== 'unconfirmed') throw new CredentialProblem(409, '只有没确认注册成功的凭据要决定留不留');
+    const at = this.now();
+    const next = await this.store.update(scope.tenantId, id, current => {
+      if (current.status !== 'unconfirmed') throw new CredentialProblem(409, '这条凭据刚被改过，刷新后再试');
+      const { unconfirmedAt: _unconfirmedAt, ...rest } = current;
+      return { credential: { ...rest, status: 'active', updatedAt: at } };
+    }, () => ({ tenantId: scope.tenantId, credentialId: id, action: 'keep', actor: scope.owner, outcome: 'ok', at }));
+    if (next.createdBy.kind === 'bot') {
+      const botId = next.createdBy.botId;
+      await this.store.addGrant({ id: newGrantId(), tenantId: scope.tenantId, credentialId: id, botId, roomId: null, scope: 'lasting', grantedBy: scope.owner, grantedAt: at },
+        { tenantId: scope.tenantId, credentialId: id, action: 'grant', actor: scope.owner, botId, outcome: 'ok', at });
+    }
+    return CredentialVault.view(next);
+  }
+
+  /**
+   * 「加上」 for a site a sign-up ended on (§5.6). Not a change of sites in the sense of §7: the owner says yes to the
+   * site and to the account as it is, so the Bot's permission stays.
+   */
+  async addSuggestedOrigin(scope: VaultScope, id: string, input: unknown): Promise<CredentialView> {
+    const { origin } = z.object({ origin: z.string().max(300) }).strict().parse(input);
+    await this.mine(scope, id);
+    const at = this.now();
+    const next = await this.store.update(scope.tenantId, id, current => {
+      if (!current.suggestedOrigins?.includes(origin)) throw new CredentialProblem(404, '这个网站不在待加的名单里');
+      if (current.origins.length >= 20) throw new CredentialProblem(409, '一条凭据最多 20 个网站');
+      const rest = current.suggestedOrigins.filter(item => item !== origin);
+      const updated: Credential = { ...current, origins: [...current.origins, origin], updatedAt: at };
+      if (rest.length) updated.suggestedOrigins = rest; else delete updated.suggestedOrigins;
+      return { credential: updated };
+    }, () => ({ tenantId: scope.tenantId, credentialId: id, action: 'update', actor: scope.owner, outcome: 'ok', origin, reason: '加上了注册时到过的网站', at }));
+    return CredentialVault.view(next);
   }
 
   async create(scope: VaultScope, input: unknown): Promise<CredentialView> {
@@ -1109,7 +1278,7 @@ export class CredentialVault {
     if (session) await this.store.recordUse(this.use(run, id, 'session_restore', 'ok', { origin: session.origin }));
     return {
       ok: true,
-      credential: { id, label: credential.label, origins: [...credential.origins], auxiliaryHosts: [...(credential.auxiliaryHosts ?? [])], blockedPaths: [...credential.policy.blockedPaths], hasTotp: credential.hasTotp, version: credential.version },
+      credential: CredentialVault.hostView(credential),
       ...(session ? { session } : {}),
       redact: [{ label: credential.label, value: secret.password }],
     };
@@ -1131,7 +1300,10 @@ export class CredentialVault {
     const { credential, secret } = found;
     const pageOrigin = originOf(origin);
     if (!pageOrigin || !credential.origins.includes(pageOrigin)) {
-      const reason = `${(pageOrigin ?? origin).slice(0, 200)} 不是这条凭据的网站`;
+      // §5.6: a site a sign-up ended on, waiting for the owner's 「加上」, says so instead of a bare refusal.
+      const reason = pageOrigin && credential.suggestedOrigins?.includes(pageOrigin)
+        ? `${new URL(pageOrigin).host} 还没加到这个账号上，等主人在设置里加`
+        : `${(pageOrigin ?? origin).slice(0, 200)} 不是这条凭据的网站`;
       await this.store.recordUse(this.use(run, id, 'fill_denied', 'denied', { origin: origin.slice(0, 300), field, reason }));
       return { ok: false, needsApproval: false, reason };
     }
@@ -1193,6 +1365,80 @@ export class CredentialVault {
       return;
     }
     await this.store.recordUse(use);
+  }
+
+  /**
+   * §5.6: a Bot signs up on a site. The password is made here and sealed at once; it reaches the page only through
+   * `fillForHost`, as every saved password does, and the model never sees it. Until the sign-up is recognised only the
+   * Run that made it may use it.
+   */
+  async signUpForHost(run: RunUseContext, input: unknown): Promise<HostSignUp> {
+    const body = signUpSchema.parse(input);
+    const refuse = (reason: string): UseRefusal => ({ ok: false, needsApproval: false, reason });
+    // 6a: private Runs only. An account made in a group would be the group's (a channel credential, 6b).
+    if (run.roomId) return refuse('群里的 Run 还不能注册账号');
+    if (run.requester !== run.botOwner) return refuse('别人借用 Bot 的对话里不能注册账号');
+    const origin = originOf(body.origin);
+    if (!origin?.startsWith('https://')) return refuse('只能在 https 的网站上注册');
+    // The card named the site of the page the call opened; a click since then may not take the account elsewhere.
+    if (body.asked && !sameSite(origin, body.asked)) return refuse(`注册页 ${new URL(origin).host} 不是这次调用打开的网站，在那个网站上注册要另起一次调用`);
+    let username: string;
+    try { username = normalizeUsername(body.username); }
+    catch (error) { return refuse(error instanceof Error ? error.message : '用户名不对'); }
+    const made = (await this.store.list(run.tenantId, 'user', run.botOwner)).filter(credential => credential.createdBy.kind === 'bot' && credential.createdBy.runId === run.runId);
+    if (made.length >= SIGN_UPS_PER_RUN) return refuse(`一个 Run 最多注册 ${SIGN_UPS_PER_RUN} 个账号`);
+    const { password, weak } = generatePassword(body.rules);
+    const at = this.now();
+    const credential: Credential = {
+      schemaVersion: 1, id: newCredentialId(), tenantId: run.tenantId, ownerKind: 'user', ownerId: run.botOwner,
+      label: body.label, kind: 'login', origins: [origin], source: 'builtin',
+      policy: mergePolicy(credentialPolicySchema.parse({}), { bots: [run.botId] }),
+      status: 'signing_up', version: 1, usernameHint: maskUsername(username), hasTotp: false,
+      createdBy: { kind: 'bot', botId: run.botId, runId: run.runId }, createdAt: at, updatedAt: at,
+      ...(weak ? { weakPassword: true as const } : {}),
+    };
+    try { await this.store.insert(credential, { kind: 'login', username, password }, this.use(run, credential.id, 'sign_up', 'ok', { origin })); }
+    catch (error) { if (error instanceof CredentialProblem) return refuse(error.message); throw error; }
+    return { ok: true, credential: CredentialVault.hostView(credential), redact: [{ label: credential.label, value: password }], ...(weak ? { weakPassword: true as const } : {}) };
+  }
+
+  /**
+   * §5.6: the login browser saw the sign-up work. The page it ended on joins the sites only when it is the sign-up
+   * page's registrable domain; another one waits for the owner's 「加上」. The hosts the pages loaded from become
+   * auxiliary hosts, and the Bot that made the account may use it from now on without a card.
+   */
+  async signedUpForHost(run: RunUseContext, id: string, input: unknown): Promise<{ ok: true; credential: HostCredential; suggested?: string } | UseRefusal> {
+    const body = signedUpSchema.parse(input);
+    const landing = originOf(body.origin);
+    const found = credentialIdSchema.safeParse(id).success ? await this.store.get(run.tenantId, id) : undefined;
+    const ours = (credential: Credential) => credential.status === 'signing_up' && credential.createdBy.kind === 'bot' && credential.createdBy.runId === run.runId && credential.ownerId === run.botOwner;
+    if (!found || !ours(found)) return { ok: false, needsApproval: false, reason: '这条凭据不是这个 Run 正在注册的' };
+    const at = this.now();
+    let suggested: string | undefined;
+    const next = await this.store.update(run.tenantId, id, current => {
+      if (!ours(current)) throw new CredentialProblem(409, '这条凭据已经不在注册中');
+      const first = current.origins[0]!;
+      const origins = [...current.origins];
+      const waiting = [...(current.suggestedOrigins ?? [])];
+      if (landing?.startsWith('https://') && !origins.includes(landing)) {
+        if (sameSite(first, landing)) { if (origins.length < 20) origins.push(landing); }
+        else if (!waiting.includes(landing) && waiting.length < 20) { waiting.push(landing); suggested = landing; }
+      }
+      const siteHosts = new Set(origins.map(origin => new URL(origin).hostname));
+      const ownSite = (host: string) => sameSite(`https://${host}`, first);
+      const auxiliary = [...new Set([...(current.auxiliaryHosts ?? []), ...body.hosts.map(host => host.trim().toLowerCase())])]
+        .filter(host => !siteHosts.has(host) && auxiliaryHostSchema.safeParse(host).success)
+        // The site's own hosts first: they are the likeliest to be needed to sign in again.
+        .sort((a, b) => Number(ownSite(b)) - Number(ownSite(a)))
+        .slice(0, 20);
+      const updated: Credential = { ...current, origins, status: 'active', updatedAt: at, ...(auxiliary.length ? { auxiliaryHosts: auxiliary } : {}) };
+      if (waiting.length) updated.suggestedOrigins = waiting;
+      return { credential: updated };
+    }, () => this.use(run, id, 'signed_up', 'ok', landing ? { origin: landing } : {}));
+    await this.store.addGrant({ id: newGrantId(), tenantId: run.tenantId, credentialId: id, botId: run.botId, roomId: null, scope: 'lasting', grantedBy: run.botOwner, grantedAt: at },
+      { ...this.use(run, id, 'grant', 'ok'), actor: run.botOwner, reason: '注册成功，给注册它的 Bot' });
+    if (suggested) await this.deps.notifyOwner?.(next, `「${next.label}」注册时最后到了 ${new URL(suggested).host}，它不在这个账号的网站里。要用的话，在设置的「密码与登录」里点「加上」。`).catch(() => undefined);
+    return { ok: true, credential: CredentialVault.hostView(next), ...(suggested ? { suggested } : {}) };
   }
 
   /** Member removal (§7). Freezing at removal time, with the 30-day wait, comes in stage 6a-3. */

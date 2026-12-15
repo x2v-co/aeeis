@@ -174,6 +174,18 @@ for line in sys.stdin:
         inputs = []
         ask({"need": "check"})
         say({"result": {"askHuman": {"kind": "sms", "reason": "短信验证码"}, "url": m.get("url") or "https://github.com/login"}})
+    elif any(step.get("action") == "new_credential" for step in m.get("steps") or []):
+        # A sign-up (section 5.6): nothing to check or record before the account exists; then the API makes it.
+        before = ask({"need": "check"})
+        ask({"need": "report", "report": {"action": "path_denied", "reason": "挡住的页面：/x"}})
+        made = ask({"need": "new_credential", "label": "Example", "username": "bot-demo@example.org", "origin": m["url"], "rules": {"maxLength": 12}})
+        if "credential" not in made:
+            say({"error": "没注册：" + made.get("reason", ""), "retry": True}); continue
+        got = ask({"need": "fill", "field": "password", "origin": m["url"]})
+        again = ask({"need": "new_credential", "label": "Second", "username": "x@example.org", "origin": m["url"]})
+        done = ask({"need": "signed_up", "origin": "https://app.example.com/", "hosts": ["static.example.com"]})
+        say({"result": {"credentialId": made["credential"]["id"], "checkedBefore": before.get("ok"), "egress": opened.get("signUp"), "typedLength": len(got.get("value", "")),
+            "weak": made.get("weakPassword"), "redactLabels": [r["label"] for r in made.get("redact", [])], "again": again.get("reason"), "signedUp": done.get("ok")}})
     elif "hang" in m["url"]:
         import time; time.sleep(60)
     elif "garbage" in m["url"]:
@@ -227,6 +239,9 @@ describe('host.py (§5.1, §5.3)', () => {
         open: body.credentialId === `cred_${'0'.repeat(32)}` ? { ok: false, needsApproval: true, reason: '这个 Bot 第一次用这条凭据，要主人允许' }
           : { ok: true, credential: { id: body.credentialId, label: 'GitHub 工作号', origins: ['https://github.com'], auxiliaryHosts: [], blockedPaths: [], hasTotp: false, version: 3 }, redact: [{ label: 'GitHub 工作号', value: 'Sup3r-Secret-Pa55' }] },
         fill: { ok: true, value: 'Sup3r-Secret-Pa55' }, report: { ok: true }, session: { ok: true }, 'session/drop': { ok: true },
+        'signup/open': { ok: true, egress: { hosts: ['signup.example.com', '*.example.com'] } },
+        'signup/create': { ok: true, weakPassword: true, credential: { id: `cred_${'5'.repeat(32)}`, label: 'Example', origins: ['https://signup.example.com'], auxiliaryHosts: [], blockedPaths: [], hasTotp: false, version: 1 }, redact: [{ label: 'Example', value: 'Gen3rated-Pw' }] },
+        'signup/done': { ok: true, credential: { id: `cred_${'5'.repeat(32)}`, label: 'Example', origins: ['https://signup.example.com', 'https://app.example.com'], auxiliaryHosts: ['static.example.com'], blockedPaths: [], hasTotp: false, version: 1 } },
       };
       response.setHeader('content-type', 'application/json');
       if (path === 'live' && live) {
@@ -271,6 +286,31 @@ describe('host.py (§5.1, §5.3)', () => {
     await post(port, '/browse', { session: credential, url: 'https://github.com/', steps: [] }, { 'x-aeeis-run-pass': pass });
     expect(calls.filter(call => call.path === 'open')).toHaveLength(1);
     expect(calls.filter(call => call.path === 'alive')).toHaveLength(1);
+  });
+
+  it('signs up in a browser of its own (§5.6): the Run computer\'s allowlist, the API\'s new account, then that account\'s id', async () => {
+    const { calls, port, signer } = await harness();
+    const pass = signer.sign(subject());
+    const made = `cred_${'5'.repeat(32)}`;
+    const signUp = await post(port, '/browse', { session: 'new', url: 'https://signup.example.com/join', steps: [{ action: 'new_credential' }] }, { 'x-aeeis-run-pass': pass });
+    expect(signUp).toEqual({ status: 200, body: { result: { credentialId: made, checkedBefore: true, egress: { egress: { hosts: ['signup.example.com', '*.example.com'] } }, typedLength: 17,
+      weak: true, redactLabels: ['Example'], again: expect.stringContaining('已经注册过一个账号'), signedUp: true } } });
+    // Nothing asked of the API about a credential before there was one; the fill went to the new account.
+    expect(calls.map(call => call.path)).toEqual(['alive', 'signup/open', 'signup/create', 'fill', 'signup/done']);
+    expect(calls.find(call => call.path === 'signup/create')!.body).toEqual({ label: 'Example', username: 'bot-demo@example.org', origin: 'https://signup.example.com/join', asked: 'https://signup.example.com/join', rules: { maxLength: 12 } });
+    expect(calls.find(call => call.path === 'fill')!.body).toMatchObject({ credentialId: made });
+    expect(calls.find(call => call.path === 'signup/done')!.body).toEqual({ credentialId: made, origin: 'https://app.example.com/', hosts: ['static.example.com'] });
+    expect(JSON.stringify(signUp.body)).not.toContain('Gen3rated');
+
+    // The Bot goes on with the account's id: the same browser, no second open.
+    const next = await post(port, '/browse', { session: made, url: 'https://signup.example.com/home', steps: [] }, { 'x-aeeis-run-pass': pass });
+    expect(next.body.result).toMatchObject({ url: 'https://signup.example.com/home', redactLabels: [] });
+    expect(calls.filter(call => call.path === 'open' || call.path === 'signup/open')).toHaveLength(1);
+    // "new" again is a new browser; asking a person needs the account's id.
+    await post(port, '/browse', { session: 'new', url: 'https://signup.example.com/join', steps: [{ action: 'new_credential' }] }, { 'x-aeeis-run-pass': pass });
+    expect(calls.filter(call => call.path === 'signup/open')).toHaveLength(2);
+    const asked = await post(port, '/browse', { session: 'new', url: 'https://signup.example.com/join', steps: [{ action: 'ask_human', kind: 'email' }] }, { 'x-aeeis-run-pass': pass });
+    expect(asked).toMatchObject({ status: 400, body: { error: expect.stringContaining('new_credential 给的 session'), retry: true } });
   });
 
   it('keeps the browser for a person the Bot asked for, relays the page and their clicks with a fresh pass, and keeps the login they made (§5.5)', async () => {
@@ -647,6 +687,128 @@ login_browser.PROTOCOL_OUT.write(json.dumps({'blank': blank, 'helper': helper.ge
     expect(out.finished).toEqual({ result: { signedIn: true } });
     expect(out.savedFrom).toEqual(['https://site.test/verify']);
     expect(out.expired).toEqual({ askHuman: { kind: 'captcha', reason: '' }, sessionExpired: true });
+  });
+});
+
+describe('a Bot signing up in the login browser (§5.6)', () => {
+  it('types a password it never sees into password boxes on the page\'s own https site, and says when the account works', () => {
+    const out = py(`
+import login_browser
+login_browser.EMPTY_PAGE_WAIT_MS = 0
+login_browser.SETTLE_MS = 0
+class PlaywrightError(Exception): pass
+asked = []
+NEW = {'id': 'cred_' + '5' * 32, 'label': 'Example', 'origins': ['https://signup.example.com'], 'auxiliaryHosts': [], 'blockedPaths': [], 'hasTotp': False, 'version': 1}
+def ask(m):
+    asked.append({k: v for k, v in m.items() if k != 'session'})
+    need = m['need']
+    if need == 'new_credential': return {'credential': NEW, 'redact': [{'label': 'Example', 'value': 'Gen3rated-Pw'}], 'weakPassword': True}
+    if need == 'fill': return {'value': 'Gen3rated-Pw'}
+    if need == 'signed_up': return {'ok': True, 'credential': {**NEW, 'origins': NEW['origins'] + ['https://app.example.com'], 'auxiliaryHosts': ['static.example.com']}}
+    return {'ok': True}
+login_browser.ask = ask
+class Handle:
+    def __init__(self, kind): self.kind = kind; self.value = None
+    def evaluate(self, script): return {'tag': 'input', 'type': self.kind, 'editable': True}
+    def is_visible(self): return True
+    def fill(self, value): self.value = value
+    def bounding_box(self): return None
+class Page:
+    def __init__(self, url): self.url = url; self.boxes = {'#password': Handle('password'), '#password2': Handle('password'), '#email': Handle('email')}; self.typed = {}
+    def query_selector_all(self, s): return [h for h in self.boxes.values() if h.kind == 'password'] if s == 'input[type=password]' else []
+    def query_selector(self, s): return self.boxes.get(s)
+    def wait_for_load_state(self, *a, **k): pass
+    def wait_for_timeout(self, ms): pass
+    def wait_for_selector(self, *a, **k): pass
+    def title(self): return 'Join'
+    def inner_text(self, s): return 'Welcome'
+    def fill(self, s, text): self.typed[s] = text
+    def click(self, s):
+        if s == '#missing': raise PlaywrightError('Timeout: #missing')
+        if s == '#submit':
+            self.url = self.after
+            self.boxes = {}
+            context.jar = context.jar + self.cookies
+    def evaluate(self, script, arg=None): return []
+    def screenshot(self, **k): return b'PNG'
+    @property
+    def main_frame(self): return self
+    @property
+    def frames(self): return [self]
+class Context:
+    jar = [{'name': '_ga', 'value': '1', 'domain': '.example.com'}]
+    def cookies(self): return list(self.jar)
+    def storage_state(self): return {'cookies': list(self.jar), 'origins': []}
+context = Context()
+def fresh(url, after, cookies):
+    b = login_browser.LoginBrowser()
+    b.page = Page(url); b.page.after = after; b.page.cookies = cookies
+    b.context = context; context.jar = [{'name': '_ga', 'value': '1', 'domain': '.example.com'}]
+    b.sign_up = {'from': None, 'hosts': {'signup.example.com', 'static.example.com'}}; b.opened_to_sign_up = True
+    return b
+def run(b, steps):
+    b.blocked = {}; b.password_typed = False
+    return b._browse({'steps': steps, 'screenshot': False}, steps, None, {}, None, PlaywrightError)
+STEP = {'action': 'new_credential', 'label': 'Example', 'username': 'bot-demo@example.org', 'selector': '#password', 'confirmSelector': '#password2', 'rules': {'maxLength': 12}}
+SIGN_UP = [{'action': 'type', 'selector': '#email', 'text': 'bot-demo@example.org'}, STEP, {'action': 'click', 'selector': '#submit'}]
+
+b = fresh('https://signup.example.com/join', 'https://app.example.com/welcome', [{'name': 'sid', 'value': 'abc', 'domain': '.example.com'}])
+worked = run(b, SIGN_UP)
+worked_state = {'credential': b.credential['origins'], 'signUp': b.sign_up, 'typed': [b.page.boxes.get('#password')], 'asked': asked[:]}
+del asked[:]
+# A 「请查收邮件」 page: off the form, but no cookie of the site's own changed. Not yet; looked at again next call.
+b = fresh('https://signup.example.com/join', 'https://signup.example.com/check-email', [])
+pending = run(b, SIGN_UP)
+pending_asked = [m['need'] for m in asked]
+again = run(b, [STEP])
+del asked[:]
+# A step after the password fails: the account exists, so the answer still names it, and nothing may be retried.
+b = fresh('https://signup.example.com/join', '', [])
+failed = run(b, [STEP, {'action': 'click', 'selector': '#missing'}])
+del asked[:]
+# Refused before anything is made: not a sign-up browser, not https, no box, not a password box, no username.
+plain = login_browser.LoginBrowser(); plain.page = Page('https://signup.example.com/join'); plain.context = context; plain.credential = dict(NEW)
+plain_out = run(plain, [STEP])
+b = fresh('http://signup.example.com/join', '', [])
+http = run(b, [STEP])
+b = fresh('https://signup.example.com/join', '', [])
+nobox = run(b, [{**STEP, 'selector': '#nope'}])
+wrongbox = run(b, [{**STEP, 'selector': '#email', 'confirmSelector': None}])
+nameless = run(b, [{**STEP, 'username': ' '}])
+fill_first = run(b, [{'action': 'fill_credential', 'field': 'password', 'selector': '#password'}])
+human_first = run(b, [{'action': 'ask_human', 'kind': 'email', 'reason': ''}])
+refused_needs = [m['need'] for m in asked if m['need'] != 'check']
+login_browser.PROTOCOL_OUT.write(json.dumps({'worked': worked, 'workedState': {**worked_state, 'typed': None}, 'pending': pending, 'pendingAsked': pending_asked, 'again': again,
+    'failed': failed, 'plain': plain_out, 'http': http, 'nobox': nobox, 'wrongbox': wrongbox, 'nameless': nameless, 'fillFirst': fill_first, 'humanFirst': human_first, 'refusedNeeds': refused_needs}))
+`, null);
+    expect(out.worked.result).toMatchObject({ credentialId: `cred_${'5'.repeat(32)}`, weakPassword: true, signedUp: true, signedIn: true });
+    expect(out.worked.result.signingUp).toBeUndefined();
+    expect(JSON.stringify(out.worked)).not.toContain('Gen3rated');
+    const needs = out.workedState.asked.map((m: any) => m.need);
+    expect(needs.filter((need: string) => need !== 'check' && need !== 'report')).toEqual(['new_credential', 'fill', 'fill', 'signed_up', 'save']);
+    expect(out.workedState.asked.find((m: any) => m.need === 'new_credential')).toEqual({ need: 'new_credential', label: 'Example', username: 'bot-demo@example.org', origin: 'https://signup.example.com/join', rules: { maxLength: 12 } });
+    expect(out.workedState.asked.find((m: any) => m.need === 'signed_up')).toEqual({ need: 'signed_up', origin: 'https://app.example.com/welcome', hosts: ['signup.example.com', 'static.example.com'] });
+    // From now on the browser is the account's, with the sites the API settled on.
+    expect(out.workedState.credential).toEqual(['https://signup.example.com', 'https://app.example.com']);
+    expect(out.workedState.signUp).toBeNull();
+
+    expect(out.pending.result).toMatchObject({ credentialId: `cred_${'5'.repeat(32)}`, signedUp: false, signingUp: true });
+    expect(out.pendingAsked).not.toContain('signed_up');
+    // A second account in the same browser is refused; the Bot opens session "new" again for that.
+    expect(out.again).toMatchObject({ error: expect.stringContaining('只能在 session "new" 里用一次'), credentialId: `cred_${'5'.repeat(32)}`, retry: true });
+
+    expect(out.failed).toMatchObject({ error: expect.stringContaining('浏览器这一步没做成'), credentialId: `cred_${'5'.repeat(32)}`, signingUp: true });
+    expect(out.failed.retry).toBeUndefined();
+
+    expect(out.plain).toMatchObject({ error: expect.stringContaining('只能在 session "new" 里用一次') });
+    expect(out.plain.credentialId).toBeUndefined();
+    expect(out.http).toMatchObject({ error: expect.stringContaining('https 网站'), retry: true });
+    expect(out.nobox).toMatchObject({ error: expect.stringContaining('找不到输入框'), retry: true });
+    expect(out.wrongbox).toMatchObject({ error: expect.stringContaining('密码只能填进密码框'), retry: true });
+    expect(out.nameless).toMatchObject({ error: expect.stringContaining('要写 label、username'), retry: true });
+    expect(out.fillFirst).toMatchObject({ error: expect.stringContaining('还没有账号'), retry: true });
+    expect(out.humanFirst).toMatchObject({ error: expect.stringContaining('还没有账号'), retry: true });
+    expect(out.refusedNeeds).toEqual([]);
   });
 });
 

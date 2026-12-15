@@ -1881,6 +1881,8 @@ body.gb #chat-queue > details > summary { color: var(--muted); font: 500 11px va
 .credential-row { grid-template-columns: minmax(0, 1fr); }
 .credential-row > strong { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .credential-row > .member-actions { grid-column: 1; }
+.credential-row > .credential-note { grid-column: 1; margin: 0; font-size: 13px; color: var(--muted, #5b6472); }
+.credential-row > .credential-note > button { margin-left: 4px; }
 .credential-add > summary { cursor: pointer; font-weight: 600; margin: 8px 0; }
 .credential-form { max-width: 520px; }
 .credential-bots[hidden] { display: none; }
