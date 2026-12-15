@@ -1859,6 +1859,15 @@ export function buildApp(options: Options) {
       if (!block || block.acknowledgedAt) continue;
       messages.push({ kind: 'derivation_blocked', key: `derivation:${run.id}:${block.at}`, url: `/runs/${run.id}`, title: `自动派生已停止：${clip(run.goal, 60)}`, body: clip(`这条自动派生链已到 ${block.limit} 跳上限，没有再创建${block.kind === 'project_pulse' ? '后续计划' : '协作'}。要继续就手动开始一次。`, 160) });
     }
+    // Credential vault §5.2: a saved login the hourly limit refused in the last hour. The Run that kept logging in is where to look.
+    // A failed read fails this scan, like every other read here: an empty list would make the pump send the same push again.
+    const pushVault = options.credentials && 'vault' in options.credentials ? options.credentials.vault : undefined;
+    if (pushVault) for (const credential of await pushVault.list({ owner: scope.owner, tenantId: scope.tenantId })) {
+      const limited = credential.fillLimited;
+      if (!limited || Date.now() - Date.parse(limited.at) > 60 * 60_000) continue;
+      messages.push({ kind: 'credential_limit', key: `credential-limit:${credential.id}:${limited.at}`, url: `/runs/${limited.runId}`, title: `「${clip(credential.label, 40)}」这一小时登录太多次`,
+        body: 'Bot 又要填密码，被拒绝了。很多网站会因为反复登录锁账号；看看这个 Run 为什么一直在登录。' });
+    }
     if (channelBoard) for (const hold of await channelBoard.holdings(scope.owner, scope.tenantId)) {
       if (!hold.blocked) continue;
       messages.push({ kind: 'blocked', roomId: hold.roomId, key: `block:${hold.roomId}:${hold.conversationId}:${hold.taskId}:${hold.blockedAt ?? ''}`, url: `/#room=${encodeURIComponent(hold.roomId)}`, title: `阻塞：${clip(hold.title ?? '频道里的事', 60)}`, body: clip(`${hold.blocked}${hold.roomTitle ? ` · ${hold.roomTitle}` : ''}`, 160) });

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.js';
 import {
   CredentialProblem, CredentialVault, DEFAULT_BLOCKED_PATHS, InMemoryCredentialStore, decideUse, ineligibility, isBlocked, maskUsername,
@@ -393,6 +393,24 @@ describe('the settings API (§10)', () => {
       expect((await app.inject({ method: 'DELETE', url: `/api/credentials/${id}`, headers: headers('bob') })).statusCode).toBe(404);
       expect((await app.inject({ method: 'DELETE', url: `/api/credentials/${id}`, headers: headers('alice') })).statusCode).toBe(204);
       expect((await app.inject({ method: 'GET', url: '/api/credentials', headers: headers('alice') })).json().credentials).toEqual([]);
+    } finally { await app.close(); }
+  });
+
+  it('tells the owner by push when the hourly login limit refused a fill, with a link to the Run (§5.2)', async () => {
+    const store = new InMemoryCredentialStore(vaultCipher(randomBytes(32)));
+    const vault = new CredentialVault(store, { ownedBotIds: async () => ['bot-a'] });
+    const app = buildApp({ repository: new InMemoryRunRepository(), principalTokens: tokens, credentials: { vault } });
+    try {
+      const created = await vault.create(alice, login({ policy: { approval: 'auto' } }));
+      for (let n = 0; n < 5; n += 1) expect(await vault.fillForHost(privateRun({ runId: `run-${n}` }), created.id, 'password', 'https://github.com/login')).toMatchObject({ ok: true });
+      expect(await app.aeeisPushMessages!({ owner: 'alice', tenantId: 'team-a' })).toEqual([]);
+      expect(await vault.fillForHost(privateRun({ runId: 'run-9' }), created.id, 'password', 'https://github.com/login')).toMatchObject({ ok: false, limited: true });
+      const messages = await app.aeeisPushMessages!({ owner: 'alice', tenantId: 'team-a' });
+      // A read that fails is not 「nothing to tell」: the pump would forget this push and send it again.
+      vi.spyOn(vault, 'list').mockRejectedValueOnce(new Error('connection lost'));
+      await expect(app.aeeisPushMessages!({ owner: 'alice', tenantId: 'team-a' })).rejects.toThrow('connection lost');
+      expect(messages).toEqual([expect.objectContaining({ kind: 'credential_limit', url: '/runs/run-9', title: '「GitHub 工作号」这一小时登录太多次' })]);
+      expect(await app.aeeisPushMessages!({ owner: 'bob', tenantId: 'team-a' })).toEqual([]);
     } finally { await app.close(); }
   });
 

@@ -1839,7 +1839,7 @@ interface CredentialRow {
   weakPassword?: true; suggestedOrigins?: string[]; unconfirmedAt?: string;
   status: 'active' | 'signing_up' | 'unconfirmed' | 'awaiting_acceptance' | 'frozen';
   policy: { bots: string[]; rooms: string[]; approval: 'first_use' | 'each_run' | 'auto'; blockedPaths: string[] };
-  usernameHint: string; hasTotp: boolean; createdAt: string; updatedAt: string; lastUsedAt?: string; rotateSuggested?: true;
+  usernameHint: string; hasTotp: boolean; createdAt: string; updatedAt: string; lastUsedAt?: string; rotateSuggested?: true; fillLimited?: { at: string; runId: string };
 }
 /** How long an unconfirmed sign-up is kept for its owner to decide (src/credential-vault.ts UNCONFIRMED_KEEP_DAYS). */
 const UNCONFIRMED_KEEP_DAYS = 30;
@@ -2105,6 +2105,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
       const tags = element('span', '', 'member-tags');
       if (credential.status !== 'active') tags.append(memberTag(CREDENTIAL_STATUS[credential.status] ?? credential.status, 'pending'));
       if (credential.rotateSuggested) tags.append(memberTag('建议换密码', 'pending'));
+      if (credential.fillLimited && Date.now() - Date.parse(credential.fillLimited.at) < 60 * 60_000) tags.append(memberTag('这一小时登录太多次', 'pending'));
       if (credential.hasTotp) tags.append(memberTag('有两步验证'));
       if (credential.createdBy?.kind === 'bot') tags.append(memberTag(`${credentialBotName(credential.createdBy.botId)} 注册的`));
       if (credential.weakPassword) tags.append(memberTag('密码较弱', 'pending'));

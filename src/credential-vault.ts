@@ -169,6 +169,8 @@ export const credentialSchema = z.object({
   lastUsedAt: isoDate.optional(),
   /** Set when a value was found where it should not have been (§8): the settings page suggests changing it. */
   rotateSuggested: z.literal(true).optional(),
+  /** The last time the hourly login limit refused a password fill (§5.2), and in which Run: the owner is told, by push and in Settings. */
+  fillLimited: z.object({ at: isoDate, runId: z.string().min(1).max(200) }).strict().optional(),
 }).strict();
 export type Credential = z.infer<typeof credentialSchema>;
 
@@ -820,6 +822,7 @@ export interface VaultScope { owner: string; tenantId: string }
 export interface CredentialView {
   id: string; label: string; kind: Credential['kind']; origins: string[]; auxiliaryHosts: string[]; status: CredentialStatus; policy: CredentialPolicy;
   usernameHint: string; hasTotp: boolean; createdAt: string; updatedAt: string; lastUsedAt?: string; rotateSuggested?: true;
+  fillLimited?: { at: string; runId: string };
   createdBy: Credential['createdBy'];
   weakPassword?: true; suggestedOrigins?: string[]; unconfirmedAt?: string;
 }
@@ -1017,6 +1020,7 @@ export class CredentialVault {
       ...(credential.unconfirmedAt ? { unconfirmedAt: credential.unconfirmedAt } : {}),
       createdAt: credential.createdAt, updatedAt: credential.updatedAt, createdBy: credential.createdBy,
       ...(credential.lastUsedAt ? { lastUsedAt: credential.lastUsedAt } : {}), ...(credential.rotateSuggested ? { rotateSuggested: true as const } : {}),
+      ...(credential.fillLimited ? { fillLimited: { ...credential.fillLimited } } : {}),
     };
   }
 
@@ -1329,6 +1333,12 @@ export class CredentialVault {
     if (outcome === 'limited' || outcome === 'limited_first') {
       // Once per hour, not once per refusal: a Run stuck in a loop would otherwise send the owner one notice per try.
       // The store decides which refusal is the first under the credential's lock, so two at once never both tell.
+      if (outcome === 'limited_first') {
+        // Kept on the credential: Settings shows it, and the owner's devices get a push (it is one of their attention items).
+        const at = now.toISOString();
+        await this.store.update(run.tenantId, id, current => ({ credential: { ...current, fillLimited: { at, runId: run.runId } } }),
+          () => this.use(run, id, 'update', 'ok', { reason: '这一小时登录太多次，已告诉主人' })).catch(() => undefined);
+      }
       if (outcome === 'limited_first') await this.deps.notifyOwner?.(credential, `「${credential.label}」这一小时登录太多次：Bot 又要填密码，被拒绝了。很多网站会因为反复登录锁账号；看看是哪个 Run 一直在登录。`).catch(() => undefined);
       return { ok: false, needsApproval: false, reason: FILL_LIMIT_REASON, limited: true };
     }
