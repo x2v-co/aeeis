@@ -60,6 +60,10 @@ SIGNED_OUT_POLL_MS = 500
 CALL_BUDGET_MS = 48000
 # The least a page load at the end of a call gets, even when the budget is spent: enough to notice it already loaded.
 LOAD_FLOOR_MS = 1000
+# A page that has loaded but shows no text yet (a site that redirects and then draws itself with script, run_038a9ce8)
+# gets this long to show some before it is read. Part of the time CALL_BUDGET_MS leaves for reading the page.
+EMPTY_PAGE_WAIT_MS = 3000
+EMPTY_PAGE_POLL_MS = 250
 # Cookies every visit changes (analytics, bot checks): they say nothing about a login.
 NOT_LOGIN_COOKIE = re.compile(r'^(_ga|_gid|_gat|_gcl|_fbp|_fbc|__cf|cf_|_cfuvid|hm_|_clck|_clsk|_hj|__utm|_uet|_tt_|ttwid|_ym)', re.I)
 # The button that sends a login form, for forms that Enter does not send ("继续 →", "登录", "Sign in").
@@ -620,11 +624,22 @@ class LoginBrowser:
             except Exception:
                 pass
             try:
-                return self.page.title(), (self.page.inner_text('body') if self.page.query_selector('body') else '')
+                return self.page.title(), self.text_once_drawn()
             except Exception as error:
                 if attempt == 3 or 'context was destroyed' not in str(error):
                     raise
                 self.page.wait_for_timeout(250)
+
+    def text_once_drawn(self):
+        """The body text, waiting up to EMPTY_PAGE_WAIT_MS while it is still empty: an empty page sends the model off to
+        wait and look again (one call wasted), or to report that the page showed nothing."""
+        deadline = time.monotonic() + EMPTY_PAGE_WAIT_MS / 1000
+        while True:
+            text = self.page.inner_text('body') if self.page.query_selector('body') else ''
+            left = int((deadline - time.monotonic()) * 1000)
+            if text.strip() or left <= 0:
+                return text
+            self.page.wait_for_timeout(min(EMPTY_PAGE_POLL_MS, left))
 
     def view(self, screenshot):
         """What goes back to the model: address, title, text and a screenshot, all through the redaction table."""
