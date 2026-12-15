@@ -328,6 +328,8 @@ export interface RemovalView {
   error?: string; failures?: number;
   /** Waiting, and its time has come by the server's clock (立即删除, or the 30 days are over): deleting starts at the next pump. */
   due?: boolean;
+  /** How many of the person's saved logins are frozen (credential vault §7). A count only. */
+  frozenCredentials?: number;
 }
 
 export interface MemberRemovalOptions {
@@ -338,6 +340,8 @@ export interface MemberRemovalOptions {
   rooms?: { owned(scope: PersonScope): Promise<Room[]>; members(roomId: string, tenantId: string): Promise<RoomMember[]>; setStatus(roomId: string, status: 'active' | 'archived', scope: PersonScope): Promise<void> };
   /** What suspending does at once: cancel Runs, release Bot computers. Set by the HTTP layer. */
   suspend?: (scope: PersonScope) => Promise<unknown>;
+  /** Credential vault §7: the person's saved logins are frozen at 「移出」 and thawed at 「撤回移出」. */
+  credentials?: { freezePerson(scope: PersonScope, actor: string): Promise<number>; unfreezePerson(scope: PersonScope, actor: string): Promise<number>; frozenCount(scope: PersonScope): Promise<number> };
   batchSize?: number;
   graceMs?: number;
   leaseMs?: number;
@@ -412,6 +416,8 @@ export class MemberRemovals {
         ...(deleting && job.lastError ? { error: job.lastError, failures: job.failures ?? 1 } : {}),
         ...(job.status === 'waiting' && job.purgeAfter <= now ? { due: true } : {}),
       };
+      const frozen = job.status === 'waiting' ? await this.options.credentials?.frozenCount({ tenantId: job.tenantId, owner: job.principalId }).catch(() => undefined) : undefined;
+      if (frozen) views[job.principalId]!.frozenCredentials = frozen;
     }
     return views;
   }
@@ -462,6 +468,7 @@ export class MemberRemovals {
     const scope = scopeOf(job);
     const member = await this.options.members.beginRemoval(viewer, job.principalId, now);
     await this.suspend?.(scope);
+    await this.options.credentials?.freezePerson(scope, viewer.id);
     const status = await this.roomStatuses(scope);
     for (const group of job.groups) if (status.get(group.roomId) === 'active') await this.options.rooms!.setStatus(group.roomId, 'archived', scope);
     return member;
@@ -488,6 +495,7 @@ export class MemberRemovals {
       ? await this.options.members.undoRemoval(viewer, principalId, now)
       : (await this.options.members.find(viewer, principalId))!;
     const scope = { tenantId: viewer.tenantId, owner: principalId };
+    await this.options.credentials?.unfreezePerson(scope, viewer.id);
     const status = await this.roomStatuses(scope);
     for (const group of job?.groups ?? []) {
       if (group.reopen && status.get(group.roomId) === 'archived') await this.options.rooms?.setStatus(group.roomId, 'active', scope);

@@ -146,6 +146,8 @@ export const credentialSchema = z.object({
   source: z.literal('builtin'),
   policy: credentialPolicySchema,
   status: credentialStatusSchema,
+  /** Frozen when its owner was removed from the workspace (§7): the status to go back to if the removal is taken back. */
+  frozenFrom: z.enum(['active', 'signing_up', 'unconfirmed', 'awaiting_acceptance']).optional(),
   /** Goes up whenever the value changes. */
   version: z.number().int().positive(),
   /** The masked username; the whole one is sealed with the value. */
@@ -1203,6 +1205,47 @@ export class CredentialVault {
     await this.mine(scope, id);
     const removed = await this.store.delete(scope.tenantId, id, { tenantId: scope.tenantId, credentialId: id, action: 'delete', actor: scope.owner, outcome: 'ok', at: this.now() });
     if (!removed) throw new CredentialProblem(404, '没有这条凭据');
+  }
+
+  /**
+   * Member removal (§7), at 「移出」: every credential of the person is frozen (nobody may use it), its saved logins are
+   * deleted and every permission given for it is withdrawn. Deleting comes 30 days later with the rest of the person.
+   * Each credential is one write, so a removal that stops half way is finished by doing it again. Returns how many
+   * are frozen now.
+   */
+  async freezePerson(scope: PersonScope, actor: string): Promise<number> {
+    const at = this.now();
+    let frozen = 0;
+    for (const credential of await this.store.list(scope.tenantId, 'user', scope.owner)) {
+      if (credential.status === 'frozen') { frozen++; continue; }
+      await this.store.update(scope.tenantId, credential.id, current => current.status === 'frozen' ? { credential: current } : {
+        credential: { ...current, status: 'frozen', frozenFrom: current.status, updatedAt: at },
+        revoke: { match: () => true, reason: '主人被移出工作区' }, dropSessions: true,
+      }, () => ({ tenantId: scope.tenantId, credentialId: credential.id, action: 'update', actor, outcome: 'ok', reason: '主人被移出工作区，已冻结', at }));
+      frozen++;
+    }
+    return frozen;
+  }
+
+  /** 「撤回移出」: the person's frozen credentials go back to what they were. Withdrawn permissions and deleted saved logins stay gone. */
+  async unfreezePerson(scope: PersonScope, actor: string): Promise<number> {
+    const at = this.now();
+    let thawed = 0;
+    for (const credential of await this.store.list(scope.tenantId, 'user', scope.owner)) {
+      if (credential.status !== 'frozen') continue;
+      await this.store.update(scope.tenantId, credential.id, current => {
+        if (current.status !== 'frozen') return { credential: current };
+        const { frozenFrom, ...rest } = current;
+        return { credential: { ...rest, status: frozenFrom ?? 'active', updatedAt: at } };
+      }, () => ({ tenantId: scope.tenantId, credentialId: credential.id, action: 'update', actor, outcome: 'ok', reason: '撤回了移出，已解冻', at }));
+      thawed++;
+    }
+    return thawed;
+  }
+
+  /** How many of the person's credentials are frozen: the 成员 page says so, without names or contents. */
+  async frozenCount(scope: PersonScope): Promise<number> {
+    return (await this.store.list(scope.tenantId, 'user', scope.owner)).filter(credential => credential.status === 'frozen').length;
   }
 
   /**

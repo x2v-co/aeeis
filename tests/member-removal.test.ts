@@ -34,7 +34,9 @@ import { InMemoryPersonalMemoryStore } from '../src/personal-memories.js';
 import { GovernedBrain } from '../src/brain.js';
 import { InMemoryMemberIndex, addressKey } from '../src/member-index.js';
 import { InMemoryTenantMemberStore, MemberDirectory, REMOVED_MEMBER, TenantMembers } from '../src/tenant-members.js';
-import { InMemoryMemberRemovalStore, JsonMemberRemovalStore, MemberRemovals, removalSteps, type RemovalTargets } from '../src/member-removal.js';
+import { InMemoryMemberRemovalStore, JsonMemberRemovalStore, MemberRemovals, removalSteps, type MemberRemovalOptions, type RemovalTargets } from '../src/member-removal.js';
+import { randomBytes } from 'node:crypto';
+import { CredentialVault, InMemoryCredentialStore, vaultCipher } from '../src/credential-vault.js';
 import { buildApp } from '../src/runtime/http.js';
 import { TENANT_POLICIES } from '../src/adapters/postgres-pool.js';
 import type { Conversation } from '../src/conversations.js';
@@ -78,7 +80,7 @@ function rowsOf(store: unknown, who: Who): string[] {
   return found.sort();
 }
 
-async function world() {
+async function world(extra: Partial<MemberRemovalOptions> = {}) {
   quiet();
   const directory = await mkdtemp(join(tmpdir(), 'aeeis-removal-'));
   const memberStore = new InMemoryTenantMemberStore();
@@ -118,7 +120,7 @@ async function world() {
   const targets: RemovalTargets = { ...stores, brain: { forget: async scope => brain.forgetPerson(scope) }, runFiles: async ids => { removedFiles.push(...ids); } };
   const jobs = new InMemoryMemberRemovalStore();
   const removals = new MemberRemovals({
-    members, store: jobs, targets, batchSize: 2, log: line => log.push(line), backupDays: 14,
+    members, store: jobs, targets, batchSize: 2, log: line => log.push(line), backupDays: 14, ...extra,
     rooms: {
       owned: scope => domainStore.getRooms(scope),
       members: (roomId, tenantId) => memberships.list(roomId, tenantId),
@@ -347,6 +349,39 @@ describe('removing a member (§5): the deletion', () => {
     expect((await w.removals.views(carol)).alice).toMatchObject({ status: 'waiting', due: true });
     await w.removals.pump();
     await expect(w.removals.undo(carol, 'alice')).rejects.toThrow(/不能撤回/);
+  });
+
+  it('freezes the person\'s saved logins at 「移出」, says how many, and 「撤回移出」 thaws them (credential vault §7)', async () => {
+    const credentialStore = new InMemoryCredentialStore(vaultCipher(randomBytes(32)));
+    const vault = new CredentialVault(credentialStore, { ownedBotIds: async scope => scope.owner === 'alice' ? ['bot-a'] : ['bot-b'] });
+    const w = await world({ credentials: vault });
+    const alices = { tenantId: T, owner: 'alice' };
+    const github = await vault.create(alices, { label: 'GitHub', origins: ['https://github.com'], username: 'alice@example.com', password: 'Sup3r-Secret-Pa55' });
+    const bobs = await vault.create({ tenantId: T, owner: 'bob' }, { label: 'Bob', origins: ['https://github.com'], username: 'bob@example.com', password: 'Sup3r-Secret-Pa55' });
+    const run = { tenantId: T, runId: 'run-1', botId: 'bot-a', botOwner: 'alice', requester: 'alice' };
+    await vault.grant(alices, github.id, run, 'lasting');
+    const version = (await credentialStore.get(T, github.id))!.version;
+    const session = { origin: 'https://github.com', state: { cookies: [{ name: 's', value: 'COOKIE', domain: 'github.com', expires: -1 }], origins: [] }, savedAt: at() };
+    await credentialStore.saveSession(T, github.id, version, session, { tenantId: T, credentialId: github.id, action: 'session_saved', actor: 'bot:bot-a', outcome: 'ok', at: at() });
+
+    await w.removals.remove(carol, 'alice');
+    expect((await credentialStore.get(T, github.id))?.status).toBe('frozen');
+    expect(await vault.check(run, github.id)).toMatchObject({ ok: false, reason: '这条凭据已冻结' });
+    expect(await credentialStore.loadSession(T, github.id, at())).toBeUndefined();
+    expect((await credentialStore.grants(T, github.id)).every(grant => grant.revokedAt)).toBe(true);
+    expect((await credentialStore.get(T, bobs.id))?.status).toBe('active');
+    expect((await w.removals.views(carol)).alice?.frozenCredentials).toBe(1);
+    // 「移出」 again (or 立即删除) finds them frozen already and changes nothing.
+    await w.removals.remove(carol, 'alice', { immediately: true });
+    expect((await credentialStore.uses(T, github.id, 20)).filter(use => use.reason === '主人被移出工作区，已冻结')).toHaveLength(1);
+
+    await w.removals.undo(carol, 'alice');
+    const thawed = await credentialStore.get(T, github.id);
+    expect(thawed?.status).toBe('active');
+    expect(thawed?.frozenFrom).toBeUndefined();
+    // The withdrawn permission stays withdrawn: the first use after coming back asks again.
+    expect(await vault.check(run, github.id)).toMatchObject({ ok: false, needsApproval: true });
+    expect((await w.removals.views(carol)).alice).toBeUndefined();
   });
 
   it('refuses the last administrator, people on the configured list, yourself, and anyone but an administrator', async () => {

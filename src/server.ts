@@ -754,6 +754,7 @@ try {
   const backupDays = process.env.AEEIS_BACKUP_KEEP_DAYS ? Number(process.env.AEEIS_BACKUP_KEEP_DAYS) : undefined;
   const memberRemovals = new MemberRemovals({
     members: tenantMembers,
+    ...(credentialSetup.vault ? { credentials: credentialSetup.vault } : {}),
     store: memberRemovalStore,
     ...(backupDays && Number.isFinite(backupDays) ? { backupDays } : {}),
     rooms: {
