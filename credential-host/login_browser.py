@@ -51,6 +51,15 @@ SEND_WAIT_MS = 8000
 # The whole sign-in (finding the form, a username-first page, the site's answer, its own button) keeps to this, so a
 # browser call (60 s, less the sandbox's margin) still has room to open the page and send it back.
 SIGN_IN_BUDGET_MS = 40000
+# A signed-in page can first draw itself signed out (登录 / 注册) until the site has asked its server who is there
+# (run_a57f9e91). How long such a page gets to catch up before the login counts as ended, looked at every SIGNED_OUT_POLL_MS.
+SIGNED_OUT_SETTLE_MS = 8000
+SIGNED_OUT_POLL_MS = 500
+# Everything one browser call waits for (settling, signing in, loading) keeps to this: the call has 60 s, the sandbox
+# gives up 5 s before that, and the page still has to be read and sent back.
+CALL_BUDGET_MS = 48000
+# The least a page load at the end of a call gets, even when the budget is spent: enough to notice it already loaded.
+LOAD_FLOOR_MS = 1000
 # Cookies every visit changes (analytics, bot checks): they say nothing about a login.
 NOT_LOGIN_COOKIE = re.compile(r'^(_ga|_gid|_gat|_gcl|_fbp|_fbc|__cf|cf_|_cfuvid|hm_|_clck|_clsk|_hj|__utm|_uet|_tt_|ttwid|_ym)', re.I)
 # The button that sends a login form, for forms that Enter does not send ("继续 →", "登录", "Sign in").
@@ -152,6 +161,7 @@ class LoginBrowser:
         self.auto_sign_in_tried = False  # signed in by itself once; again only when the model asks (fills are counted)
         self.pending_login = None  # where a password went in when the login did not look done yet: looked at again next call
         self.sign_in_deadline = None  # time.monotonic() by which the current sign-in must be done
+        self.call_deadline = None  # time.monotonic() by which this call's waiting must be done
         self.before_login = None  # the cookies as they were when a password was first typed
         self.password_typed = False  # a password went into the page during this browse
         self.blocked = {}  # rule -> refusals this browse; the first is reported at once, the rest in one line at the end
@@ -399,7 +409,7 @@ class LoginBrowser:
     def sign_in(self):
         """Finds the boxes by autocomplete and type (section 5.2). Two-page logins: username, Enter, then password.
         All of it within SIGN_IN_BUDGET_MS."""
-        self.sign_in_deadline = time.monotonic() + SIGN_IN_BUDGET_MS / 1000
+        self.sign_in_deadline = min(time.monotonic() + SIGN_IN_BUDGET_MS / 1000, self.call_deadline or float('inf'))
         try:
             self._sign_in()
         finally:
@@ -418,7 +428,7 @@ class LoginBrowser:
                 self.page.wait_for_selector('input[type=password]', state='visible', timeout=self.left(10000))
         self.fill('password', 'input[type=password]:visible')
         self.page.press('input[type=password]:visible', 'Enter')
-        self.page.wait_for_load_state('load')
+        self.page.wait_for_load_state('load', timeout=self.left(30000))
         self.send_form()
         if self.credential.get('hasTotp'):
             code = self.page.query_selector('input[autocomplete~=one-time-code], input[inputmode=numeric]')
@@ -426,7 +436,7 @@ class LoginBrowser:
                 self.recheck()
                 self.fill('totp', 'input[autocomplete~=one-time-code], input[inputmode=numeric]')
                 self.page.press('input[autocomplete~=one-time-code], input[inputmode=numeric]', 'Enter')
-                self.page.wait_for_load_state('load')
+                self.page.wait_for_load_state('load', timeout=self.left(30000))
 
     # -- one browse -----------------------------------------------------------------------------------------------
 
@@ -444,6 +454,7 @@ class LoginBrowser:
             self.report_blocked()
 
     def _browse(self, message, steps, url, result, password_from, PlaywrightError):
+        self.call_deadline = time.monotonic() + CALL_BUDGET_MS / 1000
         try:
             self.recheck()
             if url:
@@ -471,7 +482,8 @@ class LoginBrowser:
                 # check, then a redirect to /workbench). No password box on the site now: judge it again.
                 # Stronger evidence than right after sending: by now the page has usually moved and analytics cookies
                 # changed whatever happened, so the site's own 登录 link must be gone and a cookie of its own changed.
-                if not self.password_box() and not self.plain_login_link() and self.login_cookies_on_site():
+                # The page may still draw itself signed out for a moment (run_a57f9e91): give it time first.
+                if not self.password_box() and self.signs_of_signed_out(self.call_left(SIGNED_OUT_SETTLE_MS)) is False and self.login_cookies_on_site():
                     result['loggedIn'] = self.save_if_logged_in(self.pending_login)
                 self.pending_login = None
             self.check_still_signed_in()
@@ -492,7 +504,7 @@ class LoginBrowser:
                     result['signInError'] = (str(error) if isinstance(error, Refused) else '自动登录没做成：' + self.table.redact(str(error).split('\n')[0][:200])[0])[:300]
                     if self.page.url != asked_for:
                         # Its steps were written for the page it asked for, not the one a login link led to.
-                        self.page.goto(asked_for, wait_until='load')
+                        self.page.goto(asked_for, wait_until='load', timeout=max(LOAD_FLOOR_MS, self.call_left(30000)))
             for step in steps:
                 self.recheck()
                 action = step.get('action')
@@ -518,7 +530,7 @@ class LoginBrowser:
                 else:
                     raise Refused(f'登录浏览器不认识这一步：{str(action)[:40]}', retry=True)
             try:
-                self.page.wait_for_load_state('load', timeout=10000)
+                self.page.wait_for_load_state('load', timeout=max(LOAD_FLOOR_MS, self.call_left(10000)))
             except PlaywrightError:
                 pass
             if password_from:
@@ -536,13 +548,41 @@ class LoginBrowser:
         result.update(self.view(message.get('screenshot', True)))
         return {'result': result}
 
+    def call_left(self, most):
+        """Milliseconds this call may still wait: at most `most`."""
+        if self.call_deadline is None:
+            return most
+        return int(max(0, min(most, (self.call_deadline - time.monotonic()) * 1000)))
+
+    def signs_of_signed_out(self, settle_ms):
+        """Whether the page shows a login form (a username box with the password box) or a plain 登录 link, given up to
+        settle_ms to stop showing it: a signed-in page can first draw itself signed out until the site has asked its
+        server who is there (run_a57f9e91). True: still showing at the end. False: not showing. None: the page could
+        not be read the whole time, which says nothing either way."""
+        deadline = time.monotonic() + settle_ms / 1000
+        while True:
+            try:
+                password, user = self.login_boxes()
+                signed_out = bool((password and user) or self.plain_login_link())
+            except Exception:
+                signed_out = None  # the page is changing under us: look again
+            if signed_out is False:
+                return False
+            left = int((deadline - time.monotonic()) * 1000)
+            if left <= 0:
+                return signed_out
+            try:
+                self.page.wait_for_timeout(min(SIGNED_OUT_POLL_MS, left))
+            except Exception:
+                pass
+
     def check_still_signed_in(self):
-        """The credential's own site showing a login form (a username box with the password box) or a plain 登录 link
-        means it ended the login. A password box alone does not: signed-in pages have them too (修改密码, confirm to delete)."""
+        """The credential's own site still showing a login form or a plain 登录 link once it had time to catch up means
+        it ended the login. A password box alone does not: signed-in pages have them too (修改密码, confirm to delete).
+        The wait comes out of the call's budget, so a call that already spent it judges at once."""
         if not self.signed_in or vault_checks.origin_of(self.page.url) not in self.credential['origins']:
             return
-        password, user = self.login_boxes()
-        if (password and user) or self.plain_login_link():
+        if self.signs_of_signed_out(self.call_left(SIGNED_OUT_SETTLE_MS)) is True:
             self.signed_in = False
 
     def plain_login_link(self):
