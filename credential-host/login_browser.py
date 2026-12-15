@@ -58,6 +58,8 @@ SIGNED_OUT_POLL_MS = 500
 # Everything one browser call waits for (settling, signing in, loading) keeps to this: the call has 60 s, the sandbox
 # gives up 5 s before that, and the page still has to be read and sent back.
 CALL_BUDGET_MS = 48000
+# The least a page load at the end of a call gets, even when the budget is spent: enough to notice it already loaded.
+LOAD_FLOOR_MS = 1000
 # Cookies every visit changes (analytics, bot checks): they say nothing about a login.
 NOT_LOGIN_COOKIE = re.compile(r'^(_ga|_gid|_gat|_gcl|_fbp|_fbc|__cf|cf_|_cfuvid|hm_|_clck|_clsk|_hj|__utm|_uet|_tt_|ttwid|_ym)', re.I)
 # The button that sends a login form, for forms that Enter does not send ("继续 →", "登录", "Sign in").
@@ -426,7 +428,7 @@ class LoginBrowser:
                 self.page.wait_for_selector('input[type=password]', state='visible', timeout=self.left(10000))
         self.fill('password', 'input[type=password]:visible')
         self.page.press('input[type=password]:visible', 'Enter')
-        self.page.wait_for_load_state('load')
+        self.page.wait_for_load_state('load', timeout=self.left(30000))
         self.send_form()
         if self.credential.get('hasTotp'):
             code = self.page.query_selector('input[autocomplete~=one-time-code], input[inputmode=numeric]')
@@ -434,7 +436,7 @@ class LoginBrowser:
                 self.recheck()
                 self.fill('totp', 'input[autocomplete~=one-time-code], input[inputmode=numeric]')
                 self.page.press('input[autocomplete~=one-time-code], input[inputmode=numeric]', 'Enter')
-                self.page.wait_for_load_state('load')
+                self.page.wait_for_load_state('load', timeout=self.left(30000))
 
     # -- one browse -----------------------------------------------------------------------------------------------
 
@@ -502,7 +504,7 @@ class LoginBrowser:
                     result['signInError'] = (str(error) if isinstance(error, Refused) else '自动登录没做成：' + self.table.redact(str(error).split('\n')[0][:200])[0])[:300]
                     if self.page.url != asked_for:
                         # Its steps were written for the page it asked for, not the one a login link led to.
-                        self.page.goto(asked_for, wait_until='load')
+                        self.page.goto(asked_for, wait_until='load', timeout=max(LOAD_FLOOR_MS, self.call_left(30000)))
             for step in steps:
                 self.recheck()
                 action = step.get('action')
@@ -528,7 +530,7 @@ class LoginBrowser:
                 else:
                     raise Refused(f'登录浏览器不认识这一步：{str(action)[:40]}', retry=True)
             try:
-                self.page.wait_for_load_state('load', timeout=10000)
+                self.page.wait_for_load_state('load', timeout=max(LOAD_FLOOR_MS, self.call_left(10000)))
             except PlaywrightError:
                 pass
             if password_from:

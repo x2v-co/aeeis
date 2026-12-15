@@ -521,6 +521,8 @@ def browse(b, steps=[]):
     b.password_typed = False
     return b._browse({'steps': steps, 'screenshot': False}, steps, None, {}, None, PlaywrightError)
 out = {}
+# The fake pages never redraw by themselves and their waits take no time: a short settle keeps the loops brief.
+login_browser.SIGNED_OUT_SETTLE_MS = 200
 # Ahead of the plain link in page order: a log-out, another site's sign-in button (no href), a teaser and a phone login.
 site = browser([('退出登录', None, 'out'), ('Sign in with Google', None, 'elsewhere'), ('登录后查看更多', 'https://site.test/more', 'more'),
     ('手机号登录', None, 'sms'), ('登录 / 注册', 'https://site.test/login', 'form')])
@@ -593,14 +595,13 @@ out['slowHeaderClicks'], out['slowHeaderFills'] = len(slow_header.page.clicked) 
 login_browser.SIGNED_OUT_SETTLE_MS = 0
 slow_header.page.state, slow_header.page.redraw_after = 'home', 1000
 out['endedLogin'] = browse(slow_header)['result']['signedIn']
-login_browser.SIGNED_OUT_SETTLE_MS = 8000
+login_browser.SIGNED_OUT_SETTLE_MS = 200
 # A page that cannot be read the whole wait says nothing: the browser stays signed in.
 slow_header.signed_in = True
 def unreadable(): raise Exception('Execution context was destroyed')
 slow_header.plain_login_link, slow_header.page.redraw_after = unreadable, 1000
-login_browser.SIGNED_OUT_SETTLE_MS = 50
 slow_header.check_still_signed_in()
-login_browser.SIGNED_OUT_SETTLE_MS = 8000
+login_browser.SIGNED_OUT_SETTLE_MS = 200
 out['unreadable'] = slow_header.signed_in
 del slow_header.plain_login_link
 # A call that has used up its waiting time judges at once: no settling wait.
@@ -608,6 +609,13 @@ login_browser.CALL_BUDGET_MS = 0
 slow_header.page.state, slow_header.page.redraw_after = 'home', 1000
 browse(slow_header)
 out['noBudgetWaits'] = 1000 - slow_header.page.redraw_after
+# The page load at the end of such a call gets only the floor, not its usual 10 s.
+load_waits = []
+real_load = type(slow_header.page).wait_for_load_state
+slow_header.page.wait_for_load_state = lambda *a, **k: load_waits.append(k.get('timeout'))
+browse(slow_header)
+del slow_header.page.wait_for_load_state
+out['noBudgetLoad'] = load_waits
 login_browser.CALL_BUDGET_MS = 48000
 # A late login on a site that first draws its header signed out: it is still picked up on the next call.
 fills.clear()
@@ -627,6 +635,7 @@ def failed_then(state, url, cookies):
 ga = [{'name': '_ga', 'value': 'GA1.1.2', 'domain': '.site.test', 'path': '/'}]
 out['stillLink'] = failed_then('home', 'https://site.test/pricing', ga + [{'name': 'sid', 'value': 'v', 'domain': 'site.test', 'path': '/'}])
 out['onlyAnalytics'] = failed_then('done', 'https://site.test/pricing', ga)
+login_browser.SIGNED_OUT_SETTLE_MS = 200
 # Looking for the form keeps to its share of the call's time, however many links there are.
 login_browser.LOGIN_LINK_BUDGET_MS = 0
 late = browser([('登录', None, 'home'), ('Log in', None, 'home')])
@@ -671,6 +680,8 @@ login_browser.PROTOCOL_OUT.write(json.dumps(out))
     expect(out.endedLogin).toBe(false);
     expect(out.unreadable).toBe(true);
     expect(out.noBudgetWaits).toBe(0);
+    // The first is the wait after the steps; reading the page afterwards keeps its own short waits.
+    expect(out.noBudgetLoad[0]).toBe(1000);
     expect(out.lateHeader).toMatchObject({ signedIn: true, loggedIn: true });
     expect(out.stillLink).toMatchObject({ signedIn: false });
     expect(out.stillLink.loggedIn).toBeUndefined();
