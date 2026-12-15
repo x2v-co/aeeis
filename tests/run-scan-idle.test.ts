@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { FileRunRepository } from '../src/runtime/repository.js';
-import { FileRunScanCursorStore, RunEventScanner, RunScanIdleGate, RunScanIdlePass } from '../src/run-scan-cursor.js';
+import { FileRunScanCursorStore, RunEventScanner, RunScanIdleGate, RunScanIdlePass, RunScanDoneSince } from '../src/run-scan-cursor.js';
 import { FileEvolutionRepository, RsiService } from '../src/rsi.js';
 import { RsiProposalPump } from '../src/rsi-proposal-pump.js';
 import { runWithSignals } from './support/rsi-proposal.js';
@@ -428,5 +428,42 @@ describe('Idle passes outside the Run scanners', () => {
     p.gate.enable(60_000); await p.idle.run(async () => true);
     p.gate.disable();
     expect(await p.idle.run(async () => true)).toBe(true);
+  });
+});
+
+describe('Work a scanner asks for only for new events', () => {
+  it('skips batches of old events, however many, and does it for a newer one', async () => {
+    let now = 1_000_000;
+    const done = new RunScanDoneSince(() => now, 10_000);
+    const work = vi.fn(async () => undefined);
+    expect(await done.run('owner-a', 900_000, work)).toBe(true); // never done: do it
+    now = 2_000_000;
+    // A re-read delivers the same old events again in many batches.
+    for (let batch = 0; batch < 5; batch++) expect(await done.run('owner-a', 950_000, work)).toBe(false);
+    expect(await done.run('owner-b', 950_000, work)).toBe(true);
+    expect(await done.run('owner-a', 1_500_000, work)).toBe(true); // a new event since the last time
+    expect(await done.run('owner-a', 1_500_000, work)).toBe(false);
+    expect(work).toHaveBeenCalledTimes(3);
+  });
+
+  it('counts an event within the clock margin, or of unknown time, as new', async () => {
+    let now = 1_000_000;
+    const done = new RunScanDoneSince(() => now, 10_000);
+    await done.run('owner-a', undefined, async () => undefined);
+    // Stamped 5 s before the last rebuild began, by a process whose clock runs behind: still done.
+    expect(await done.run('owner-a', 995_000, async () => undefined)).toBe(true);
+    expect(await done.run('owner-a', 900_000, async () => undefined)).toBe(false);
+    expect(await done.run('owner-a', undefined, async () => undefined)).toBe(true);
+    expect(await done.run('owner-a', Number.NaN, async () => undefined)).toBe(true);
+  });
+
+  it('does it again after the work failed, and forgets the oldest keys past its limit', async () => {
+    const now = 1_000_000;
+    const done = new RunScanDoneSince(() => now, 0, 2);
+    await expect(done.run('a', 1, async () => { throw new Error('board unavailable'); })).rejects.toThrow('board unavailable');
+    expect(await done.run('a', 1, async () => undefined)).toBe(true);
+    for (const key of ['b', 'c']) await done.run(key, 1, async () => undefined);
+    expect(await done.run('a', 1, async () => undefined)).toBe(true); // forgotten
+    expect(await done.run('c', 1, async () => undefined)).toBe(false);
   });
 });
