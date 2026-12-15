@@ -27,7 +27,7 @@ API（`stack.env` 或 secrets）：
 
 两样都配上、密码库也开着时，API 启动时打 `aeeis-credential-host-api/1`，带公钥。凭据主机调用 API 时用的主机名（`AEEIS_API_URL` 里的，比如 `aeeis-sg`）要加进 API 的 `AEEIS_TRUSTED_HOSTS`：`/credential-host/*` 和 Worker 的 `/internal/*` 一样，只接受内部主机名，公网主机名会得到 `403 Untrusted host`。也可以 `node scripts/run-pass-key.mjs <key file>` 打出公钥。
 
-沙箱配置（`sandbox.json`）：`"credentialHostUrl": "http://<凭据主机的 Tailscale 地址>:8743"`、`"credentialHostName": "aeeis-sandbox-2"`，要 `network: "proxied"`。
+沙箱配置（`sandbox.json`）：`"credentialHostUrl": "http://<凭据主机的 Tailscale 地址>:8743"`、`"credentialHostName": "aeeis-sandbox-2"`，要 `network: "proxied"`。配了多台沙箱主机（`hosts`）时，这两项写在用得上存下的登录的那台主机下面（`hosts.vps.credentialHostUrl` / `credentialHostName`），不写在 `sandbox` 里：凭据主机按名字和地址认每台沙箱主机，几台共用一个名字它分不出来。没写的主机用不了存下的登录。
 
 凭据主机：
 
