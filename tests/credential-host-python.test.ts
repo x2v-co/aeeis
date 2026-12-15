@@ -344,13 +344,25 @@ b.page.broken = 0
 b.page.arriving = 'https://site.test/after'
 arrived = b.view(False)
 # run_038a9ce8: loaded, but the page draws its text a moment later. It is read once there is some.
+b.credential = {'origins': ['https://site.test'], 'blockedPaths': [], 'hasTotp': False}
 b.page.blank = 3
 drawn = b.view(False)
+# A blank page, or one off the credential's sites, is read as it is: no wait.
+b.page.url, b.page.blank = 'about:blank', 3
+blank = [b.view(False)['text'], b.page.blank]
+b.page.url, b.page.blank = 'https://elsewhere.test/', 3
+elsewhere = [b.view(False)['text'], b.page.blank]
+b.page.url, b.page.blank = 'https://site.test/after', 0
 # A page that stays empty is read as empty once the wait is over.
 login_browser.EMPTY_PAGE_WAIT_MS = 20
 b.page.blank = 10 ** 9
 empty = b.view(False)
-login_browser.PROTOCOL_OUT.write(json.dumps({'drawn': drawn['text'], 'empty': empty['text'], 'arrived': arrived['url'], 'reports': [r['action'] for r in reports], 'first': first, 'again': again, 'settled': settled, 'failed': failed}))
+# Reading keeps to its budget, however long the page stays empty.
+login_browser.EMPTY_PAGE_WAIT_MS, login_browser.READ_BUDGET_MS = 10 ** 6, 30
+started = __import__('time').monotonic()
+b.view(False)
+read_seconds = __import__('time').monotonic() - started
+login_browser.PROTOCOL_OUT.write(json.dumps({'blank': blank, 'elsewhere': elsewhere, 'readSeconds': read_seconds, 'drawn': drawn['text'], 'empty': empty['text'], 'arrived': arrived['url'], 'reports': [r['action'] for r in reports], 'first': first, 'again': again, 'settled': settled, 'failed': failed}))
 `, null);
     expect(out.first.text).toBe('your password is [已隐藏：Test site]');
     expect(out.again.hidden).toBe(1);
@@ -363,6 +375,9 @@ login_browser.PROTOCOL_OUT.write(json.dumps({'drawn': drawn['text'], 'empty': em
     expect(out.arrived).toBe('https://site.test/after');
     expect(out.drawn).toBe('your password is [已隐藏：Test site]');
     expect(out.empty).toBe('');
+    expect(out.blank).toEqual(['', 3]);
+    expect(out.elsewhere).toEqual(['', 3]);
+    expect(out.readSeconds).toBeLessThan(1);
   });
 });
 
