@@ -182,6 +182,43 @@ function externalTextReceived(run: AgentRun): boolean {
     return capabilities.length === 0 || capabilities.some(capability => capability === 'read' || capability === 'network');
   });
 }
+/** Credential vault §5.5: a Run may ask a person for a step on a site at most this many times, and waits a day at most. */
+export const HUMAN_STEP_LIMIT = 3;
+export const HUMAN_STEP_WAIT_MS = 24 * 60 * 60 * 1000;
+const HUMAN_KINDS = ['captcha', 'sms', 'app_confirm', 'email', 'other'] as const;
+type HumanKind = typeof HUMAN_KINDS[number];
+/** The login browser's answer to `ask_human`: what the card may show (a known kind, the Bot's words cut to 80). */
+export function askHumanOf(output: unknown): { kind: HumanKind; reason: string } | undefined {
+  if (!output || typeof output !== 'object') return undefined;
+  const value = (output as { askHuman?: unknown; result?: { askHuman?: unknown } }).askHuman ?? (output as { result?: { askHuman?: unknown } }).result?.askHuman;
+  if (!value || typeof value !== 'object') return undefined;
+  const { kind, reason } = value as { kind?: unknown; reason?: unknown };
+  return {
+    kind: HUMAN_KINDS.includes(kind as HumanKind) ? kind as HumanKind : 'other',
+    reason: typeof reason === 'string' ? Array.from(reason.replace(/\s+/g, ' ').trim()).slice(0, 80).join('') : '',
+  };
+}
+function asksHuman(input: unknown): boolean {
+  const steps = input && typeof input === 'object' ? (input as { steps?: unknown }).steps : undefined;
+  return Array.isArray(steps) && steps.some(step => step && typeof step === 'object' && (step as { action?: unknown }).action === 'ask_human');
+}
+/** Ends a person's step (§5.5) and lets the Run go on, telling the Bot what happened. Nothing they typed is recorded. */
+function finishHumanStep(run: AgentRun, outcome: 'done' | 'declined' | 'expired', by: string | undefined): void {
+  const step = run.humanStep;
+  if (!step || step.status !== 'waiting') return;
+  const at = now();
+  run.humanStep = { ...step, status: outcome, finishedAt: at, ...(by ? { by } : {}) };
+  const seconds = Math.max(0, Math.round((Date.parse(at) - Date.parse(step.requestedAt)) / 1000));
+  const result = outcome === 'done'
+    ? { humanStep: 'done', seconds, note: 'The person finished the step the site asked for. Call browser with the same session to look at the page, and carry on from there.' }
+    : { error: { recoverable: true, errorCode: outcome === 'expired' ? 'human_step_expired' : 'human_step_declined',
+      message: outcome === 'expired' ? 'Nobody did the step on the site within a day. Continue without it, or finish with explicit limitations.'
+        : 'The person chose not to do the step on the site. Continue without it, or finish with explicit limitations.' } };
+  run.steps.find(item => item.taskId === step.taskId)?.observations.push({ tool: 'browser', argument: `ask_human ${step.credentialId}`, result });
+  event(run, `credential.human_${outcome}`, { taskId: step.taskId, credentialId: step.credentialId, seconds, ...(by ? { by } : {}) });
+  if (run.status === 'needs_input' && !run.question) run.status = 'running';
+  else if (run.status === 'paused' && run.resumeStatus === 'needs_input') run.resumeStatus = 'running';
+}
 /** Asks the owner instead: used when the approval model is unavailable, unsure, or says no. */
 function holdActionForOwner(current: AgentRun, reason: string): void {
   const pending = current.actionApproval;
@@ -1866,6 +1903,14 @@ export class AgentEngine {
         const grant = input.duration === 'once' ? 'once' as const : undefined;
         run.approval = { planHash, planVersion, approved: true, actor: run.owner, at: now(), ...(grant ? { grant } : {}) };
         run.status = 'running'; event(run, 'plan.approved', { planHash, planVersion, actor: run.owner, grant: input.duration ?? 'task' });
+      } else if (action === 'human-step') {
+        // §5.5: the person finished the step on the site, or chose not to; a day without either ends it as expired.
+        const input = z.object({ decision: z.enum(['done', 'declined', 'expired']) }).strict().parse(body);
+        const step = run.humanStep;
+        if (terminalRunStatuses.has(run.status) || run.status === 'unknown') throw new Conflict('这个 Run 已经结束了');
+        if (step?.status !== 'waiting') throw new Conflict('这个 Run 没有在等人处理登录');
+        if (input.decision === 'expired' && Date.parse(step.expiresAt) > Date.now()) throw new Conflict('还没到一天');
+        finishHumanStep(run, input.decision, input.decision === 'expired' ? undefined : run.owner);
       } else if (action === 'approve-action') {
         const input = approveActionSchema.parse(body);
         const pending = run.actionApproval;
@@ -1966,6 +2011,8 @@ export class AgentEngine {
       } else if (action === 'cancel') {
         if (['succeeded', 'cancelled'].includes(run.status)) throw new Conflict('Run already finished');
         run.status = 'cancelled'; delete run.takeover; event(run, 'run.cancelled');
+        // §5.5: nobody is waited for any more; the expiry timer then finds nothing to end.
+        if (run.humanStep?.status === 'waiting') run.humanStep = { ...run.humanStep, status: 'declined', finishedAt: now() };
       } else if (action === 'retry' || action === 'reconcile') {
         if (action === 'retry' && run.status !== 'failed') throw new Conflict('Only failed runs can be retried; unknown requires reconciliation');
         if (action === 'reconcile') {
@@ -3128,6 +3175,8 @@ export class AgentEngine {
         const duplicate = live.observations.find(observation => {
           if (decision.type === 'tool') return observation.tool === decision.tool && observation.requestHash === digest(decision);
           if (observation.tool !== decision.toolId) return false;
+          // §5.5: a site may want a person twice (a second captcha); HUMAN_STEP_LIMIT is what stops a loop.
+          if (decision.toolId === 'browser' && asksHuman(decision.input)) return false;
           const receiptId = (observation.result as { receiptId?: string } | null)?.receiptId;
           const receipt = current.toolReceipts.find(receipt => receipt.receiptId === receiptId);
           if (receipt?.status !== 'completed' || receipt.authorization?.decision !== 'authorized' || receipt.authorization.toolVersion !== decision.toolVersion
@@ -3730,6 +3779,14 @@ export class AgentEngine {
     const ready = await (this.credentials.ready?.(run.id) ?? Promise.resolve(true)).catch(() => false);
     return ready ? context : undefined;
   }
+  /** Credential vault §5.5: told when a Run starts waiting for a person, so the API can end the wait after a day. */
+  onHumanStepWaiting?: (run: Pick<AgentRun, 'id' | 'owner' | 'tenantId' | 'humanStep'>) => void;
+  /** A saved login's name for a card, when this Run may still see it. */
+  private async credentialLabel(run: AgentRun, id: string): Promise<string | undefined> {
+    const context = runUseContext(run);
+    if (!this.credentials || !context) return undefined;
+    return (await this.credentials.listForRun(context).catch(() => [])).find(item => item.id === id)?.label;
+  }
   /** Records the owner's answer on a credential card as a grant (§7). */
   private async recordCredentialGrant(run: AgentRun, id: string, kind: 'lasting' | 'run'): Promise<'lasting' | 'run'> {
     const runContext = runUseContext(run);
@@ -3788,6 +3845,18 @@ export class AgentEngine {
     if (!previous) await this.verifyTools(run);
     // Stage 6a-3 (§5.3): a saved login is checked right before the call goes out, whatever approved the call itself.
     const session = previous ? undefined : browserSession(initialPending.toolId, initialPending.input);
+    if (session && asksHuman(initialPending.input) && (run.humanStepsAsked ?? 0) >= HUMAN_STEP_LIMIT) {
+      // §5.5: three times per Run. The fourth goes nowhere: the Bot carries on without a person.
+      await this.repository.mutate(run.id, current => {
+        if (current.pendingTool?.idempotencyKey !== initialPending.idempotencyKey || current.pendingTool.executionToken) return;
+        delete current.pendingTool;
+        const message = `Nothing was run: this Run already asked a person ${HUMAN_STEP_LIMIT} times. Continue without it, or finish with explicit limitations.`;
+        current.steps.find(step => step.taskId === initialPending.taskId)?.observations.push({ tool: 'browser', argument: `ask_human ${session}`, result: { error: { recoverable: true, errorCode: 'human_step_limit', message } } });
+        // Its own event: a refusal by rule is not a failed call, and must not use up the Run's retries for those.
+        event(current, 'credential.human_limit', { taskId: initialPending.taskId, credentialId: session, limit: HUMAN_STEP_LIMIT });
+      });
+      return;
+    }
     if (session && !await this.credentialGate(run, initialPending, session)) return;
     const executionToken = randomUUID();
     let claimed = false;
@@ -3870,6 +3939,11 @@ export class AgentEngine {
         status: 'unknown', errorCode: 'transport_or_protocol',
       } };
     }
+    // §5.5: the login browser waits for a person. The card names the login; read before the Run's lock is taken.
+    const askedHuman = result.status === 'completed' && pending.toolId === 'browser' ? askHumanOf(result.output) : undefined;
+    const humanSession = askedHuman ? browserSession(pending.toolId, pending.input) : undefined;
+    const humanLabel = humanSession ? await this.credentialLabel(run, humanSession) : undefined;
+    let waiting: AgentRun['humanStep'];
     await this.repository.mutate(run.id, async current => {
       // A recovered attempt, duplicate delivery, or stale Engine cannot
       // overwrite a final authorization decision or consume usage twice.
@@ -3940,11 +4014,21 @@ export class AgentEngine {
           event(current, budgetError ? 'external.budget_stopped' : 'tool.result_isolated', { taskId: pending.taskId, toolId: pending.toolId, receiptId: settledReceipt.receiptId, reason: budgetError ?? authorization!.reason, authorization: authorization!.decision });
         } else {
           current.status = 'running'; delete current.error;
+          if (askedHuman && humanSession) {
+            const at = now();
+            current.humanStep = { status: 'waiting', credentialId: humanSession, ...(humanLabel ? { label: humanLabel } : {}), kind: askedHuman.kind, reason: askedHuman.reason,
+              taskId: pending.taskId, requestedAt: at, expiresAt: new Date(Date.parse(at) + HUMAN_STEP_WAIT_MS).toISOString() };
+            current.humanStepsAsked = (current.humanStepsAsked ?? 0) + 1;
+            current.status = 'needs_input';
+            event(current, 'credential.human_requested', { taskId: pending.taskId, credentialId: humanSession, kind: askedHuman.kind });
+            waiting = current.humanStep;
+          }
           event(current, previous ? 'tool.reconciled' : 'tool.completed', { taskId: pending.taskId, toolId: pending.toolId, receiptId: settledReceipt.receiptId, outcome: 'completed', outputRefs: result.outputRefs ?? [], authorization: authorization!.decision });
         }
       }
       if (paused) { current.resumeStatus = current.status; current.status = 'paused'; }
     });
+    if (waiting) this.onHumanStepWaiting?.({ id: run.id, owner: run.owner, ...(run.tenantId ? { tenantId: run.tenantId } : {}), humanStep: waiting });
   }
   private async executePendingDelegation(run: AgentRun): Promise<void> {
     let pending = run.pendingDelegation;

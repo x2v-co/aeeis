@@ -10,6 +10,12 @@ import { isFillablePdfArtifact, renderFillablePdf } from './fillable-pdf.js';
 /** Mirrors src/runtime/run-credentials.ts: an approval for a saved login carries `credential:<id>`. */
 const CREDENTIAL_REF_PREFIX = 'credential:';
 /** The card's title is the reason's first line (run-credentials approvalReason puts a line break after it). */
+type HumanStepKind = 'captcha' | 'sms' | 'app_confirm' | 'email' | 'other';
+/** Credential vault §5.5: the card's words are fixed per kind; the Bot's own line is shown only as its claim. */
+const HUMAN_STEP_TITLES: Record<HumanStepKind, string> = { captcha: '网站要过一个人机验证', sms: '网站要短信验证码', app_confirm: '网站要你在手机 App 里确认', email: '网站要邮件里的验证码', other: '网站要人来做一步' };
+const HUMAN_STEP_WARNING = '画面是 Bot 正在用的那个登录浏览器。只在你认得的网站上做这一步；不要在里面输入别的网站的密码。你点的、输入的内容只送到这个浏览器，不会记下来。';
+/** A Run waiting for a person to do one step on a saved login's site, not for an answer (§5.5). */
+function waitsForPerson(run: RunView): boolean { return run.status === 'needs_input' && run.humanStep?.status === 'waiting' && !run.question; }
 function credentialCardTitle(reason: string): string { return reason.split('\n')[0]!.trim() || '这个 Bot 想用你存的一个登录'; }
 
 window.addEventListener('pagehide', releaseArtifactDownloads);
@@ -64,6 +70,7 @@ interface RunView extends RunSummary {
   canEdit?: boolean;
   takeover?: { by: string; at: string; actions?: TakeoverActionView[] };
   actionApproval?: { status: 'pending' | 'approved' | 'denied'; kind: 'tool' | 'agent'; ref: string; taskId: string; idempotencyKey: string; reason: string; decision?: string };
+  humanStep?: { status: 'waiting' | 'done' | 'declined' | 'expired'; credentialId: string; label?: string; kind: HumanStepKind; reason: string; requestedAt: string; expiresAt: string; finishedAt?: string; by?: string };
   evolution?: Array<{ target: string; version: string }>;
   corrections?: Array<{ id: string; text: string; candidateId: string; sourceRefs: string[]; createdAt: string }>;
   revision: number; goalId?: string; domainPlanId?: string; followUpPlanId?: string; taskExecution?: { domainPlanId: string; taskId: string; requestHash?: string };
@@ -10610,7 +10617,7 @@ function updateRunActivity(run: RunView): void {
     needs_approval: ['计划已准备好', '请查看执行图，批准后 Agent 才会继续'],
     running: ['Agent 正在推进', '任务、工具和证据会随着事件流逐步出现'],
     reviewing: ['正在做独立复核', '审核器正在检查结果和证据之间的关系'],
-    needs_input: ['轮到你了', '补充信息后，Agent 会从当前节点继续'],
+    needs_input: waitsForPerson(run) ? ['轮到你了', '在网站上做完那一步后，Bot 会接着做'] : ['轮到你了', '补充信息后，Agent 会从当前节点继续'],
     waiting_external: ['等待外部回执', '调用已经留有凭证，核查后即可恢复'],
     unknown: ['结果需要核查', '这一步没有自动重试，保留原调用以避免重复副作用'],
     paused: ['运行已暂停', '状态和证据已保存，随时可以继续'],
@@ -10671,7 +10678,7 @@ function renderRunDecision(run: RunView): void {
     needs_approval: ['等待批准', '计划已经准备好，批准后才会产生执行副作用。'],
     running: ['执行中', 'Agent 正在推进当前任务，事件流会持续更新。'],
     reviewing: ['复核中', '审核器正在检查结果与证据之间的关系。'],
-    needs_input: ['需要你补充', '回答一个问题后，Agent 会从当前节点继续。'],
+    needs_input: waitsForPerson(run) ? ['需要你来一下', 'Bot 请你在网站上做一步（比如填验证码），做完后它接着做。'] : ['需要你补充', '回答一个问题后，Agent 会从当前节点继续。'],
     waiting_external: ['等待外部回执', '调用已有凭证，核查后可以恢复。'],
     unknown: ['需要核查', '外部结果不明确，先核查再决定是否继续。'],
     paused: ['已暂停', '状态和证据已保存，可以从当前节点继续。'],
@@ -10725,11 +10732,29 @@ function renderRunDecision(run: RunView): void {
   if (review && reviewGrid && reviewTasks && reviewActions) {
     const isReview = run.status === 'needs_approval';
     const pendingAction = run.actionApproval?.status === 'pending' ? run.actionApproval : undefined;
-    review.hidden = !isReview;
+    const humanStep = run.status === 'needs_input' && run.humanStep?.status === 'waiting' ? run.humanStep : undefined;
+    review.hidden = !isReview && !humanStep;
     reviewGrid.replaceChildren();
     reviewTasks.replaceChildren();
     reviewActions.replaceChildren();
-    if (isReview && pendingAction && pendingAction.ref.startsWith(CREDENTIAL_REF_PREFIX)) {
+    if (humanStep) {
+      const what = element('div', '', 'review-fact');
+      what.append(element('small', `「${humanStep.label ?? '存下的登录'}」`), element('strong', HUMAN_STEP_TITLES[humanStep.kind] ?? HUMAN_STEP_TITLES.other));
+      reviewGrid.append(what);
+      if (humanStep.reason) {
+        const said = element('div', '', 'review-fact');
+        said.append(element('small', 'Bot 说的，没有核实'), element('strong', humanStep.reason));
+        reviewGrid.append(said);
+      }
+      reviewTasks.append(element('p', `${HUMAN_STEP_WARNING} ${new Date(humanStep.expiresAt).toLocaleString()} 前没人处理，Bot 会不用它接着做。`, 'muted'));
+      if (!readOnlyShare && run.canEdit !== false) {
+        const open = button('去处理', async () => openLiveViewer(run.id, humanStep, command));
+        open.className = 'decision-primary'; open.dataset.humanStep = 'open';
+        const decline = button('不处理', () => command('human-step', { decision: 'declined' }));
+        decline.dataset.humanStep = 'declined';
+        reviewActions.append(open, decline);
+      }
+    } else if (isReview && pendingAction && pendingAction.ref.startsWith(CREDENTIAL_REF_PREFIX)) {
       const item = element('div', '', 'review-fact');
       item.append(element('small', '想用你存的登录'), element('strong', credentialCardTitle(pendingAction.reason)));
       reviewGrid.append(item);
@@ -10811,7 +10836,7 @@ function renderRunDecision(run: RunView): void {
   }
   const actions: Record<string, [string, string]> = {
     needs_approval: ['批准计划并执行', '先检查任务图、预算和外部调用边界。'],
-    needs_input: ['补充信息', '回答上方问题即可从当前节点继续。'],
+    needs_input: waitsForPerson(run) ? ['去处理', '点上方的「去处理」，在网站上做完那一步。'] : ['补充信息', '回答上方问题即可从当前节点继续。'],
     waiting_external: ['核查外部结果', '确认供应方回执后再恢复，避免重复副作用。'],
     unknown: ['核查不明结果', '先确认原调用是否完成，再决定是否重试。'],
     failed: ['重试或重新规划', '查看错误和证据后选择恢复路径。'],
@@ -10846,6 +10871,7 @@ function renderRunDecision(run: RunView): void {
     if (run.status === 'queued' && taskSchedulerConfigured) installAction('恢复调度', () => command('dispatch'));
     else if (run.status === 'needs_approval' && run.actionApproval?.status === 'pending') { /* The action card above carries the decision. */ }
     else if (run.status === 'needs_approval' && plan && !readOnlyShare && run.canEdit !== false) installAction('批准并执行', planReview(run, command, true).approve);
+    else if (run.status === 'needs_input' && run.humanStep?.status === 'waiting' && !run.question) { /* The card above carries the decision. */ }
     else if (run.status === 'needs_input' || run.status === 'unknown') installAction(run.status === 'unknown' ? '填写核查说明' : '补充信息', async () => {
       openInputPanel(run.status === 'unknown' ? 'reconcile' : 'answer');
     });
@@ -11220,7 +11246,7 @@ function render(run: RunView): void {
   renderTakeoverWorkspace(run);
   renderComputer(run);
   if (run.status === 'waiting_external') controls.append(button('核查外部 Agent 结果', async () => { openInputPanel('reconcile'); }));
-  if (run.status === 'needs_input' || run.status === 'unknown') controls.append(button(run.status === 'unknown' ? '填写核查说明' : '填写补充信息', async () => {
+  if ((run.status === 'needs_input' && !waitsForPerson(run)) || run.status === 'unknown') controls.append(button(run.status === 'unknown' ? '填写核查说明' : '填写补充信息', async () => {
     openInputPanel(run.status === 'unknown' ? 'reconcile' : 'answer');
   }));
   if (run.status === 'cancelled' && (run.pendingTool?.receiptId || run.pendingDelegation?.receiptRef)) controls.append(button('核查已取消运行的外部调用', async () => {
@@ -12164,3 +12190,84 @@ $('channel-noise-form')?.addEventListener('submit', event => {
   }, 'PUT').then(() => { if (roomId === openGroupId) $('channel-noise-note')!.textContent = '已保存'; })
     .catch(error => message(errorMessage(error))).finally(() => { save.disabled = false; });
 });
+
+
+/**
+ * Credential vault §5.5: the login browser's picture, and the person's clicks and keys sent back to it. The picture is
+ * refreshed a few times a second; nothing of it is kept. 好了 lets the Run go on; the site's login is kept if it worked.
+ */
+async function openLiveViewer(runId: string, step: NonNullable<RunView['humanStep']>, command: (action: string, body?: unknown) => Promise<void>): Promise<void> {
+  document.querySelector('.live-viewer')?.remove();
+  const { token } = await api<{ token: string }>(`/runs/${encodeURIComponent(runId)}/live/open`, {});
+  /** Undefined when the API had nothing newer than `since` (204). */
+  const live = async <T>(path: string, body?: unknown, since?: string): Promise<T | undefined> => {
+    const auth = getToken();
+    const response = await fetch(`/api/runs/${encodeURIComponent(runId)}/live/${path}`, {
+      method: body === undefined ? 'GET' : 'POST', cache: 'no-store',
+      headers: { 'x-aeeis-live': token, ...(since ? { 'x-aeeis-live-since': since } : {}), ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(auth ? { authorization: `Bearer ${auth}` } : {}) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    if (response.status === 204) return undefined;
+    const value = await response.json().catch(() => ({})) as T & { error?: string };
+    if (!response.ok) throw new ApiError(value.error ?? `HTTP ${response.status}`, response.status);
+    return value;
+  };
+  const overlay = element('div', '', 'live-viewer');
+  overlay.setAttribute('role', 'dialog'); overlay.setAttribute('aria-modal', 'true');
+  const panel = element('div', '', 'live-viewer-panel');
+  const head = element('div', '', 'live-viewer-head');
+  head.append(element('strong', `${HUMAN_STEP_TITLES[step.kind] ?? HUMAN_STEP_TITLES.other} ·「${step.label ?? '存下的登录'}」`));
+  const address = element('div', '等画面…', 'live-viewer-url');
+  const screen = document.createElement('img');
+  screen.className = 'live-viewer-screen'; screen.alt = '登录浏览器的画面'; screen.tabIndex = 0;
+  const note = element('p', HUMAN_STEP_WARNING, 'muted');
+  const typing = document.createElement('input');
+  typing.type = 'text'; typing.className = 'live-viewer-text'; typing.placeholder = '在这里输入，回车发送到页面上点中的输入框'; typing.autocomplete = 'off'; typing.maxLength = 200;
+  const status = element('p', '', 'live-viewer-status');
+  const actions = element('div', '', 'live-viewer-actions');
+  let closed = false;
+  const close = () => { closed = true; overlay.remove(); };
+  const send = (events: unknown[]) => live('input', { events }).catch(error => { status.textContent = errorMessage(error); });
+  const done = button('好了', async () => { close(); await command('human-step', { decision: 'done' }); });
+  done.className = 'decision-primary';
+  const decline = button('不处理', async () => { close(); await command('human-step', { decision: 'declined' }); });
+  const later = button('先关掉', async () => close());
+  actions.append(done, decline, later);
+  panel.append(head, address, screen, typing, note, status, actions);
+  overlay.append(panel);
+  document.body.append(overlay);
+  let size = { width: 1280, height: 800 };
+  screen.addEventListener('click', event => {
+    const box = screen.getBoundingClientRect();
+    if (!box.width || !box.height) return;
+    void send([{ type: 'click', x: Math.round((event.clientX - box.left) * size.width / box.width), y: Math.round((event.clientY - box.top) * size.height / box.height) }]);
+    typing.focus();
+  });
+  screen.addEventListener('wheel', event => { event.preventDefault(); void send([{ type: 'scroll', dy: Math.max(-2000, Math.min(2000, Math.round(event.deltaY))) }]); }, { passive: false });
+  const KEYS = new Set(['Enter', 'Tab', 'Backspace', 'Delete', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown']);
+  typing.addEventListener('keydown', event => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      const text = typing.value; typing.value = '';
+      void send(text ? [{ type: 'text', text }, { type: 'key', key: 'Enter' }] : [{ type: 'key', key: 'Enter' }]);
+    } else if (!typing.value && KEYS.has(event.key)) { event.preventDefault(); void send([{ type: 'key', key: event.key }]); }
+  });
+  typing.addEventListener('blur', () => { if (typing.value && !closed) { const text = typing.value; typing.value = ''; void send([{ type: 'text', text }]); } });
+  let shown = '';
+  while (!closed && document.body.contains(overlay)) {
+    try {
+      const seen = await live<{ frame?: { frame: string; url: string; width: number; height: number; at: string }; finished?: { signedIn: boolean } }>('frame', undefined, shown || undefined);
+      if (!seen) { /* The picture on screen is still the latest. */ }
+      else if (seen.frame && seen.frame.at !== shown) {
+        shown = seen.frame.at; size = { width: seen.frame.width, height: seen.frame.height };
+        screen.src = `data:image/jpeg;base64,${seen.frame.frame}`;
+        address.textContent = seen.frame.url;
+        status.textContent = '';
+      } else if (!seen.frame) status.textContent = '登录浏览器还没送来画面，稍等几秒…';
+    } catch (error) {
+      status.textContent = errorMessage(error);
+      if (error instanceof ApiError && error.status === 404) break;
+    }
+    await new Promise(resolve => setTimeout(resolve, 400));
+  }
+}

@@ -58,6 +58,10 @@ describe('browser with a saved login', () => {
     ['fill_credential without a session', { url: 'https://example.com/', steps: [{ action: 'fill_credential', field: 'password', selector: '#p' }] }, 'failed'],
     ['a session that is not a credential id', { session: '../../etc', url: 'https://example.com/' }, 'failed'],
     ['an unknown credential field', { session, steps: [{ action: 'fill_credential', field: 'pin', selector: '#p' }] }, 'failed'],
+    // §5.5: a person helps only in a saved login's own browser.
+    ['ask_human with a session', { session, steps: [{ action: 'ask_human', kind: 'sms', reason: 'a code' }] }, 'completed'],
+    ['ask_human without a session', { url: 'https://example.com/', steps: [{ action: 'ask_human', kind: 'sms' }] }, 'failed'],
+    ['ask_human of an unknown kind', { session, steps: [{ action: 'ask_human', kind: 'password' }] }, 'failed'],
   ])('checks the input: %s', async (_label, input, status) => {
     await load(proxied);
     gateway.issueRunPass = async () => 'aeeis-pass.1.claims.sig';

@@ -22,7 +22,7 @@ export interface RunExplanation {
     updatedAt: string;
   };
   attention: {
-    kind: 'none' | 'approve_plan' | 'approve_action' | 'provide_input' | 'reconcile_external' | 'resume' | 'hand_back' | 'review' | 'inspect_failure' | 'inspect_derivation';
+    kind: 'none' | 'approve_plan' | 'approve_action' | 'provide_input' | 'human_step' | 'reconcile_external' | 'resume' | 'hand_back' | 'review' | 'inspect_failure' | 'inspect_derivation';
     nextAction: string;
     blockers: Array<{ kind: string; detail: string; refs: string[] }>;
   };
@@ -90,6 +90,10 @@ function attentionFor(run: AgentRun): RunExplanation['attention'] {
     const asked = run.executionReview === 'auto' && run.approval?.reason ? `模型请求批准（不可信判断）：${run.approval.reason.slice(0, 240)}。` : '';
     return { kind: 'approve_plan', nextAction: `${asked}核对并批准当前计划的精确 hash 后继续执行。`, blockers: [{ kind: 'approval', detail: run.approval ? `等待批准计划 ${run.approval.planHash}` : '当前计划尚未批准', refs: run.approval?.planHash ? [run.approval.planHash] : [] }] };
   }
+  if (run.status === 'needs_input' && run.humanStep?.status === 'waiting' && !run.question) {
+    const step = run.humanStep;
+    return { kind: 'human_step', nextAction: `Bot 请你在「${step.label ?? '存下的登录'}」的网站上做一步（${HUMAN_STEP_TITLES[step.kind]}）。打开画面做完后点“好了”，或者点“不处理”让 Bot 不用它接着做。`, blockers: [{ kind: 'human_step', detail: `等人处理：${HUMAN_STEP_TITLES[step.kind]}，${step.expiresAt} 前有效`, refs: [step.credentialId] }] };
+  }
   if (run.status === 'needs_input') {
     const request = runInputRequest(run);
     const detail = request ? `${request.question} (kind=${request.kind}; missing=${request.missing.join(', ') || 'none'})` : '等待用户输入';
@@ -104,6 +108,9 @@ function attentionFor(run: AgentRun): RunExplanation['attention'] {
   if (block && !block.acknowledgedAt) return { kind: 'inspect_derivation', nextAction: `自动派生链已到 ${block.limit} 跳上限，系统没有继续创建${block.kind === 'project_pulse' ? '后续计划' : '协作'}。检查这条链是否在回环；要继续就手动开始一次（会作为新的起点）。`, blockers: [{ kind: 'derivation_depth', detail: block.reason, refs: [block.lineage.rootId, ...(block.decisionId ? [block.decisionId] : [])] }] };
   return { kind: 'none', nextAction: run.status === 'succeeded' ? '查看交付并决定是否创建后续计划。' : '继续观察执行时间线。', blockers: [] };
 }
+
+/** Fixed words per kind (§5.5): the card's title never comes from the Bot. */
+export const HUMAN_STEP_TITLES = { captcha: '网站要过一个人机验证', sms: '网站要短信验证码', app_confirm: '网站要你在手机 App 里确认', email: '网站要邮件里的验证码', other: '网站要人来做一步' } as const;
 
 export function explainRun(run: AgentRun): RunExplanation {
   const history = run.context.threadHistory;
