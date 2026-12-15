@@ -319,6 +319,18 @@ describe('Settings → 密码与登录', () => {
     expect([...row().querySelectorAll('.member-actions button')].map(item => item.textContent)).not.toContain('留下');
   });
 
+  it('opens this tab from a push link, on a fresh page and on one already open', async () => {
+    const h = harness(undefined, { owned: true, handler: (url: string) => url === '/api/credentials' ? response({ enabled: true, credentials: [login()] }) : undefined });
+    start(h.fetch, { path: '/#settings=logins', local: { 'aeeis.settings-tab': 'account' } });
+    const logins = () => doc().querySelector<HTMLElement>('[data-settings-tab="logins"]')!;
+    await vi.waitFor(() => expect(logins().hidden).toBe(false));
+    expect(dom.window.location.hash).toBe('');
+    doc().querySelector<HTMLButtonElement>('[data-settings-tab-button="members"]')!.click();
+    expect(logins().hidden).toBe(true);
+    dom.window.location.hash = '#settings=logins';
+    await vi.waitFor(() => expect(logins().hidden).toBe(false));
+  });
+
   it('clears the saved login', async () => {
     const { calls } = open();
     await listed();

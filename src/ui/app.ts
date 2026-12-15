@@ -1834,12 +1834,12 @@ loadMyMemory();
 // 「显示密码」, the list shows a masked username only, and a password is typed only into a password box.
 interface CredentialRow {
   id: string; label: string; kind: string; origins: string[]; auxiliaryHosts: string[];
-  status: 'active' | 'signing_up' | 'unconfirmed' | 'awaiting_acceptance' | 'frozen';
-  policy: { bots: string[]; rooms: string[]; approval: 'first_use' | 'each_run' | 'auto'; blockedPaths: string[] };
-  usernameHint: string; hasTotp: boolean; createdAt: string; updatedAt: string; lastUsedAt?: string; rotateSuggested?: true;
   /** §5.6: a Bot's sign-up. */
   createdBy?: { kind: 'person'; id: string } | { kind: 'bot'; botId: string; runId: string };
   weakPassword?: true; suggestedOrigins?: string[]; unconfirmedAt?: string;
+  status: 'active' | 'signing_up' | 'unconfirmed' | 'awaiting_acceptance' | 'frozen';
+  policy: { bots: string[]; rooms: string[]; approval: 'first_use' | 'each_run' | 'auto'; blockedPaths: string[] };
+  usernameHint: string; hasTotp: boolean; createdAt: string; updatedAt: string; lastUsedAt?: string; rotateSuggested?: true;
 }
 /** How long an unconfirmed sign-up is kept for its owner to decide (src/credential-vault.ts UNCONFIRMED_KEEP_DAYS). */
 const UNCONFIRMED_KEEP_DAYS = 30;
@@ -2105,9 +2105,9 @@ function renderCredentialsPanel(host: HTMLElement): void {
       const tags = element('span', '', 'member-tags');
       if (credential.status !== 'active') tags.append(memberTag(CREDENTIAL_STATUS[credential.status] ?? credential.status, 'pending'));
       if (credential.rotateSuggested) tags.append(memberTag('建议换密码', 'pending'));
+      if (credential.hasTotp) tags.append(memberTag('有两步验证'));
       if (credential.createdBy?.kind === 'bot') tags.append(memberTag(`${credentialBotName(credential.createdBy.botId)} 注册的`));
       if (credential.weakPassword) tags.append(memberTag('密码较弱', 'pending'));
-      if (credential.hasTotp) tags.append(memberTag('有两步验证'));
       if (credential.policy.approval !== 'first_use') tags.append(memberTag(credential.policy.approval === 'auto' ? '不问' : '每个 Run 都问'));
       if (credential.policy.bots.length) tags.append(memberTag(`只给 ${credential.policy.bots.map(credentialBotName).join('、')}`));
       title.append(tags);
@@ -9153,6 +9153,17 @@ async function openLinkedRoom(): Promise<void> {
   window.history.replaceState(null, '', window.location.pathname + window.location.search);
   await openGroup(decodeURIComponent(roomId)).catch(error => message(errorMessage(error)));
 }
+/** A push about a saved login links to `/#settings=logins`: that Settings tab. */
+function openLinkedSettings(): void {
+  const tab = /^#settings=([a-z]+)$/.exec(window.location.hash)?.[1];
+  if (!isSettingsTab(tab)) return;
+  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  setDetailsMode(true, { reveal: true });
+  setFocusMode(false);
+  showSettingsTab(tab, { load: true });
+}
+// On a page already open, following the push changes only the hash: nothing reloads.
+if (!readOnlyShare) window.addEventListener('hashchange', openLinkedSettings);
 function syncNotifyToggle(): void {
   const toggle = $<HTMLInputElement>('attention-notify');
   const note = $('attention-notify-note');
@@ -12041,6 +12052,7 @@ async function initialize(): Promise<void> {
     }
     await refresh(); message('');
     await openLinkedRoom();
+    openLinkedSettings();
     const pendingBot = localStorage.getItem(PENDING_BOT);
     if (pendingBot) {
       localStorage.removeItem(PENDING_BOT);

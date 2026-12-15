@@ -155,11 +155,6 @@ export const credentialSchema = z.object({
     z.object({ kind: z.literal('person'), id: identity }).strict(),
     z.object({ kind: z.literal('bot'), botId: identity, runId: z.string().min(1).max(200) }).strict(),
   ]),
-  createdAt: isoDate,
-  updatedAt: isoDate,
-  lastUsedAt: isoDate.optional(),
-  /** Set when a value was found where it should not have been (§8): the settings page suggests changing it. */
-  rotateSuggested: z.literal(true).optional(),
   /** §5.6: a Bot's sign-up made the password shorter than 16 because the site said so: 「密码较弱」. */
   weakPassword: z.literal(true).optional(),
   /**
@@ -169,6 +164,11 @@ export const credentialSchema = z.object({
   suggestedOrigins: z.array(z.string().url()).max(20).optional(),
   /** §5.6: when the Run that signed up ended without the sign-up recognised. Deleted 30 days later unless kept. */
   unconfirmedAt: isoDate.optional(),
+  createdAt: isoDate,
+  updatedAt: isoDate,
+  lastUsedAt: isoDate.optional(),
+  /** Set when a value was found where it should not have been (§8): the settings page suggests changing it. */
+  rotateSuggested: z.literal(true).optional(),
 }).strict();
 export type Credential = z.infer<typeof credentialSchema>;
 
@@ -876,7 +876,8 @@ export const FILL_LIMIT_REASON = '这个账号这一小时登录太多次';
 export interface HostCredential { id: string; label: string; origins: string[]; auxiliaryHosts: string[]; blockedPaths: string[]; hasTotp: boolean; version: number }
 export type UseRefusal = { ok: false; needsApproval: boolean; reason: string; limited?: true };
 /** `redact`: the values this Run must hide from now on (§8), with the label the placeholder shows. Restoring alone fetches them too. */
-export type HostOpen = { ok: true; credential: HostCredential; session?: SavedLogin; redact: Array<{ label: string; value: string }> } | UseRefusal;
+/** `signingUp`: the account was made by this Run and its sign-up is not recognised yet (§5.6), so the browser goes on looking. */
+export type HostOpen = { ok: true; credential: HostCredential; session?: SavedLogin; redact: Array<{ label: string; value: string }>; signingUp?: true } | UseRefusal;
 export type HostFill = { ok: true; value: string } | UseRefusal;
 /** What the login browser may report about a credential it has open (§5.3, §5.4, §8). */
 export const hostReportSchema = z.object({
@@ -1012,10 +1013,10 @@ export class CredentialVault {
     return {
       id: credential.id, label: credential.label, kind: credential.kind, origins: [...credential.origins], auxiliaryHosts: [...(credential.auxiliaryHosts ?? [])], status: credential.status,
       policy: structuredClone(credential.policy), usernameHint: credential.usernameHint, hasTotp: credential.hasTotp,
-      createdAt: credential.createdAt, updatedAt: credential.updatedAt, createdBy: credential.createdBy,
-      ...(credential.lastUsedAt ? { lastUsedAt: credential.lastUsedAt } : {}), ...(credential.rotateSuggested ? { rotateSuggested: true as const } : {}),
       ...(credential.weakPassword ? { weakPassword: true as const } : {}), ...(credential.suggestedOrigins?.length ? { suggestedOrigins: [...credential.suggestedOrigins] } : {}),
       ...(credential.unconfirmedAt ? { unconfirmedAt: credential.unconfirmedAt } : {}),
+      createdAt: credential.createdAt, updatedAt: credential.updatedAt, createdBy: credential.createdBy,
+      ...(credential.lastUsedAt ? { lastUsedAt: credential.lastUsedAt } : {}), ...(credential.rotateSuggested ? { rotateSuggested: true as const } : {}),
     };
   }
 
@@ -1281,6 +1282,7 @@ export class CredentialVault {
       credential: CredentialVault.hostView(credential),
       ...(session ? { session } : {}),
       redact: [{ label: credential.label, value: secret.password }],
+      ...(credential.status === 'signing_up' ? { signingUp: true as const } : {}),
     };
   }
 
@@ -1405,13 +1407,20 @@ export class CredentialVault {
   /**
    * §5.6: the login browser saw the sign-up work. The page it ended on joins the sites only when it is the sign-up
    * page's registrable domain; another one waits for the owner's 「加上」. The hosts the pages loaded from become
-   * auxiliary hosts, and the Bot that made the account may use it from now on without a card.
+   * auxiliary hosts, and the Bot that made the account may use it from now on without a card. Asking again after it
+   * worked (the first answer was lost, or the permission was not written) gets the same answer.
    */
   async signedUpForHost(run: RunUseContext, id: string, input: unknown): Promise<{ ok: true; credential: HostCredential; suggested?: string } | UseRefusal> {
     const body = signedUpSchema.parse(input);
     const landing = originOf(body.origin);
     const found = credentialIdSchema.safeParse(id).success ? await this.store.get(run.tenantId, id) : undefined;
-    const ours = (credential: Credential) => credential.status === 'signing_up' && credential.createdBy.kind === 'bot' && credential.createdBy.runId === run.runId && credential.ownerId === run.botOwner;
+    const madeHere = (credential: Credential) => credential.createdBy.kind === 'bot' && credential.createdBy.runId === run.runId && credential.ownerId === run.botOwner;
+    const ours = (credential: Credential) => credential.status === 'signing_up' && madeHere(credential);
+    if (found?.status === 'active' && madeHere(found)) {
+      await this.grantSignUp(run, id, this.now());
+      const waiting = landing && found.suggestedOrigins?.includes(landing) ? landing : undefined;
+      return { ok: true, credential: CredentialVault.hostView(found), ...(waiting ? { suggested: waiting } : {}) };
+    }
     if (!found || !ours(found)) return { ok: false, needsApproval: false, reason: '这条凭据不是这个 Run 正在注册的' };
     const at = this.now();
     let suggested: string | undefined;
@@ -1435,10 +1444,16 @@ export class CredentialVault {
       if (waiting.length) updated.suggestedOrigins = waiting;
       return { credential: updated };
     }, () => this.use(run, id, 'signed_up', 'ok', landing ? { origin: landing } : {}));
+    await this.grantSignUp(run, id, at);
+    // The owner hears of a suggested site by push: it is one of their attention items (pushMessages in runtime/http.ts).
+    return { ok: true, credential: CredentialVault.hostView(next), ...(suggested ? { suggested } : {}) };
+  }
+
+  /** The lasting permission a sign-up gives the Bot that made it: once. One the owner withdrew since is not given back. */
+  private async grantSignUp(run: RunUseContext, id: string, at: string): Promise<void> {
+    if ((await this.store.grants(run.tenantId, id)).some(grant => grant.botId === run.botId)) return;
     await this.store.addGrant({ id: newGrantId(), tenantId: run.tenantId, credentialId: id, botId: run.botId, roomId: null, scope: 'lasting', grantedBy: run.botOwner, grantedAt: at },
       { ...this.use(run, id, 'grant', 'ok'), actor: run.botOwner, reason: '注册成功，给注册它的 Bot' });
-    if (suggested) await this.deps.notifyOwner?.(next, `「${next.label}」注册时最后到了 ${new URL(suggested).host}，它不在这个账号的网站里。要用的话，在设置的「密码与登录」里点「加上」。`).catch(() => undefined);
-    return { ok: true, credential: CredentialVault.hostView(next), ...(suggested ? { suggested } : {}) };
   }
 
   /** Member removal (§7). Freezing at removal time, with the 30-day wait, comes in stage 6a-3. */

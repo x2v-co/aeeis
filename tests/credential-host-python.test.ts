@@ -186,6 +186,8 @@ for line in sys.stdin:
         done = ask({"need": "signed_up", "origin": "https://app.example.com/", "hosts": ["static.example.com"]})
         say({"result": {"credentialId": made["credential"]["id"], "checkedBefore": before.get("ok"), "egress": opened.get("signUp"), "typedLength": len(got.get("value", "")),
             "weak": made.get("weakPassword"), "redactLabels": [r["label"] for r in made.get("redact", [])], "again": again.get("reason"), "signedUp": done.get("ok")}})
+    elif "/resumed" in (m.get("url") or ""):
+        say({"result": {"signUp": opened.get("signUp"), "credential": opened["credential"]["id"]}})
     elif "hang" in m["url"]:
         import time; time.sleep(60)
     elif "garbage" in m["url"]:
@@ -237,7 +239,7 @@ describe('host.py (§5.1, §5.3)', () => {
       const answers: Record<string, unknown> = {
         alive: { alive: true }, check: checkOk() ? { ok: true, via: 'auto' } : { ok: false, needsApproval: false, reason: '主人撤回了允许' },
         open: body.credentialId === `cred_${'0'.repeat(32)}` ? { ok: false, needsApproval: true, reason: '这个 Bot 第一次用这条凭据，要主人允许' }
-          : { ok: true, credential: { id: body.credentialId, label: 'GitHub 工作号', origins: ['https://github.com'], auxiliaryHosts: [], blockedPaths: [], hasTotp: false, version: 3 }, redact: [{ label: 'GitHub 工作号', value: 'Sup3r-Secret-Pa55' }] },
+          : { ok: true, credential: { id: body.credentialId, label: 'GitHub 工作号', origins: ['https://github.com'], auxiliaryHosts: [], blockedPaths: [], hasTotp: false, version: 3 }, ...(body.credentialId === `cred_${'6'.repeat(32)}` ? { signUp: { egress: { hosts: ['*.example.com'] } } } : {}), redact: [{ label: 'GitHub 工作号', value: 'Sup3r-Secret-Pa55' }] },
         fill: { ok: true, value: 'Sup3r-Secret-Pa55' }, report: { ok: true }, session: { ok: true }, 'session/drop': { ok: true },
         'signup/open': { ok: true, egress: { hosts: ['signup.example.com', '*.example.com'] } },
         'signup/create': { ok: true, weakPassword: true, credential: { id: `cred_${'5'.repeat(32)}`, label: 'Example', origins: ['https://signup.example.com'], auxiliaryHosts: [], blockedPaths: [], hasTotp: false, version: 1 }, redact: [{ label: 'Example', value: 'Gen3rated-Pw' }] },
@@ -311,6 +313,40 @@ describe('host.py (§5.1, §5.3)', () => {
     expect(calls.filter(call => call.path === 'signup/open')).toHaveLength(2);
     const asked = await post(port, '/browse', { session: 'new', url: 'https://signup.example.com/join', steps: [{ action: 'ask_human', kind: 'email' }] }, { 'x-aeeis-run-pass': pass });
     expect(asked).toMatchObject({ status: 400, body: { error: expect.stringContaining('new_credential 给的 session'), retry: true } });
+  });
+
+  it('opens a browser again for an account still signing up as a sign-up, with the account and the Run computer\'s allowlist (§5.6)', async () => {
+    const { port, signer } = await harness();
+    const still = `cred_${'6'.repeat(32)}`;
+    const pass = signer.sign(subject());
+    const resumed = await post(port, '/browse', { session: still, url: 'https://github.com/resumed', steps: [] }, { 'x-aeeis-run-pass': pass });
+    expect(resumed.body.result).toEqual({ credential: still, signUp: { egress: { hosts: ['*.example.com'] } } });
+    const ordinary = await post(port, '/browse', { session: credential, url: 'https://github.com/resumed', steps: [] }, { 'x-aeeis-run-pass': pass });
+    expect(ordinary.body.result).toEqual({ credential, signUp: null });
+
+    const reached = py(`
+import types, login_browser
+sys.modules['playwright'] = types.ModuleType('playwright')
+api = types.ModuleType('playwright.sync_api'); api.sync_playwright = None; sys.modules['playwright.sync_api'] = api
+class Stop(Exception): pass
+NEW = {'id': 'cred_1', 'origins': ['https://signup.example.com'], 'auxiliaryHosts': ['static.example.net'], 'blockedPaths': []}
+def opened(message):
+    b = login_browser.LoginBrowser()
+    def proxy(hosts, ports):
+        b.reached = hosts
+        raise Stop()
+    b.start_proxy = proxy
+    try: b.open(message)
+    except Stop: pass
+    return {'hosts': b.reached, 'signUp': b.sign_up is not None, 'held': b.auto_sign_in_held, 'credential': bool(b.credential)}
+egress = {'egress': {'hosts': ['*.Example.com']}}
+print(json.dumps([opened({'signUp': egress}), opened({'signUp': egress, 'credential': NEW}), opened({'credential': NEW})]), file=login_browser.PROTOCOL_OUT)
+`, null);
+    expect(reached).toEqual([
+      { hosts: ['*.example.com'], signUp: true, held: true, credential: false },
+      { hosts: ['*.example.com', 'signup.example.com', 'static.example.net'], signUp: true, held: false, credential: true },
+      { hosts: ['signup.example.com', 'static.example.net'], signUp: false, held: false, credential: true },
+    ]);
   });
 
   it('keeps the browser for a person the Bot asked for, relays the page and their clicks with a fresh pass, and keeps the login they made (§5.5)', async () => {
@@ -756,6 +792,33 @@ b = fresh('https://signup.example.com/join', 'https://app.example.com/welcome', 
 worked = run(b, SIGN_UP)
 worked_state = {'credential': b.credential['origins'], 'signUp': b.sign_up, 'typed': [b.page.boxes.get('#password')], 'asked': asked[:]}
 del asked[:]
+# The cookie belongs to the page it landed on alone, a sibling of the sign-up page's host: that is a login too.
+b = fresh('https://signup.example.com/join', 'https://app.example.com/welcome', [{'name': 'sid', 'value': 'abc', 'domain': 'app.example.com'}])
+sibling = run(b, SIGN_UP)
+# A cookie of neither (a tracker's) is not.
+b = fresh('https://signup.example.com/join', 'https://app.example.com/welcome', [{'name': 'sid', 'value': 'abc', 'domain': 'tracker.test'}])
+tracked = run(b, SIGN_UP)
+# The first browser closed before the sign-up was recognised. A new one, opened for the account still signing up, looks
+# only once it has signed in: opening a page that sets a cookie proves nothing.
+def reopened():
+    b = fresh('https://signup.example.com/join', 'https://signup.example.com/home', [{'name': 'sid', 'value': 'abc', 'domain': 'signup.example.com'}])
+    b.credential = dict(NEW)
+    return b
+del asked[:]
+b = reopened(); b.auto_sign_in_tried = True
+looked = run(b, [{'action': 'click', 'selector': '#submit'}])
+looked_asked = [m['need'] for m in asked]
+del asked[:]
+b = reopened(); b.auto_sign_in_tried = True
+resumed = run(b, [{'action': 'fill_credential', 'field': 'password', 'selector': '#password'}, {'action': 'click', 'selector': '#submit'}])
+resumed_asked = [m['need'] for m in asked]
+# By itself: only the browser the sign-up began in holds back from signing in unasked.
+tried = []
+for held in (True, False):
+    b = reopened(); b.auto_sign_in_held = held
+    b.sign_in = lambda held=held: tried.append(held)
+    run(b, [])
+del asked[:]
 # A 「请查收邮件」 page: off the form, but no cookie of the site's own changed. Not yet; looked at again next call.
 b = fresh('https://signup.example.com/join', 'https://signup.example.com/check-email', [])
 pending = run(b, SIGN_UP)
@@ -778,7 +841,7 @@ nameless = run(b, [{**STEP, 'username': ' '}])
 fill_first = run(b, [{'action': 'fill_credential', 'field': 'password', 'selector': '#password'}])
 human_first = run(b, [{'action': 'ask_human', 'kind': 'email', 'reason': ''}])
 refused_needs = [m['need'] for m in asked if m['need'] != 'check']
-login_browser.PROTOCOL_OUT.write(json.dumps({'worked': worked, 'workedState': {**worked_state, 'typed': None}, 'pending': pending, 'pendingAsked': pending_asked, 'again': again,
+login_browser.PROTOCOL_OUT.write(json.dumps({'sibling': sibling, 'tracked': tracked, 'looked': looked, 'lookedAsked': looked_asked, 'resumed': resumed, 'resumedAsked': resumed_asked, 'tried': tried, 'worked': worked, 'workedState': {**worked_state, 'typed': None}, 'pending': pending, 'pendingAsked': pending_asked, 'again': again,
     'failed': failed, 'plain': plain_out, 'http': http, 'nobox': nobox, 'wrongbox': wrongbox, 'nameless': nameless, 'fillFirst': fill_first, 'humanFirst': human_first, 'refusedNeeds': refused_needs}))
 `, null);
     expect(out.worked.result).toMatchObject({ credentialId: `cred_${'5'.repeat(32)}`, weakPassword: true, signedUp: true, signedIn: true });
@@ -791,6 +854,15 @@ login_browser.PROTOCOL_OUT.write(json.dumps({'worked': worked, 'workedState': {*
     // From now on the browser is the account's, with the sites the API settled on.
     expect(out.workedState.credential).toEqual(['https://signup.example.com', 'https://app.example.com']);
     expect(out.workedState.signUp).toBeNull();
+
+    expect(out.sibling.result).toMatchObject({ signedUp: true, signedIn: true });
+    expect(out.tracked.result).toMatchObject({ signedUp: false, signingUp: true });
+    expect(out.looked.result).toMatchObject({ signedIn: false, signingUp: true });
+    expect(out.looked.result.signedUp).toBeUndefined();
+    expect(out.lookedAsked).not.toContain('signed_up');
+    expect(out.resumed.result).toMatchObject({ signedUp: true, signedIn: true });
+    expect(out.resumedAsked).toContain('signed_up');
+    expect(out.tried).toEqual([false]);
 
     expect(out.pending.result).toMatchObject({ credentialId: `cred_${'5'.repeat(32)}`, signedUp: false, signingUp: true });
     expect(out.pendingAsked).not.toContain('signed_up');

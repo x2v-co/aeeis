@@ -99,7 +99,7 @@ describe('a Bot signing up in the vault (§5.6)', () => {
   });
 
   it('once it works: the same domain joins the sites, another waits for 「加上」, helpers are kept, and the Bot may go on using it', async () => {
-    const { vault, told } = setup();
+    const { vault } = setup();
     const made = await vault.signUpForHost(run(), signUp());
     if (!made.ok) throw new Error(made.reason);
     const id = made.credential.id;
@@ -113,16 +113,12 @@ describe('a Bot signing up in the vault (§5.6)', () => {
     expect(view!.suggestedOrigins).toBeUndefined();
     // A later Run of the same Bot uses it without a card (§5.3: the grant goes with the account).
     expect(await vault.check(run({ runId: 'run-9' }), id)).toEqual({ ok: true, via: 'lasting' });
-    expect(told).toEqual([]);
-    // Twice is not a thing.
-    expect(await vault.signedUpForHost(run(), id, { origin: 'https://app.example.com/' })).toMatchObject({ ok: false });
 
-    // Ending on another domain (a sign-in service, a page that set a cookie after a redirect): not added, the owner is told.
+    // Ending on another domain (a sign-in service, a page that set a cookie after a redirect): not added.
     const other = await vault.signUpForHost(run(), signUp({ label: '第二个' }));
     if (!other.ok) throw new Error(other.reason);
     const crossed = await vault.signedUpForHost(run(), other.credential.id, { origin: 'https://auth.example-id.com/done' });
     expect(crossed).toMatchObject({ ok: true, suggested: 'https://auth.example-id.com', credential: { origins: ['https://signup.example.com'] } });
-    expect(told[0]).toContain('auth.example-id.com');
     expect(await vault.fillForHost(run(), other.credential.id, 'password', 'https://auth.example-id.com/login'))
       .toMatchObject({ ok: false, reason: 'auth.example-id.com 还没加到这个账号上，等主人在设置里加' });
     const added = await vault.addSuggestedOrigin(alice, other.credential.id, { origin: 'https://auth.example-id.com' });
@@ -132,6 +128,42 @@ describe('a Bot signing up in the vault (§5.6)', () => {
     expect(await vault.check(run({ runId: 'run-9' }), other.credential.id)).toEqual({ ok: true, via: 'lasting' });
     await expect(vault.addSuggestedOrigin(alice, other.credential.id, { origin: 'https://auth.example-id.com' })).rejects.toThrow('不在待加的名单里');
     await expect(vault.addSuggestedOrigin({ owner: 'bob', tenantId: 'team-a' }, other.credential.id, { origin: 'https://x.test' })).rejects.toThrow('没有这条凭据');
+  });
+
+  it('answers the same when the first answer was lost, writes a permission that is missing, and never gives back one the owner withdrew', async () => {
+    const { store, vault } = setup();
+    const made = await vault.signUpForHost(run(), signUp());
+    if (!made.ok) throw new Error(made.reason);
+    const id = made.credential.id;
+    const landing = { origin: 'https://auth.example-id.com/done' };
+    // The account became usable, then writing the permission failed.
+    vi.spyOn(store, 'addGrant').mockRejectedValueOnce(new Error('connection lost'));
+    await expect(vault.signedUpForHost(run(), id, landing)).rejects.toThrow('connection lost');
+    expect(await store.grants('team-a', id)).toEqual([]);
+    expect(await vault.signedUpForHost(run(), id, landing)).toMatchObject({ ok: true, suggested: 'https://auth.example-id.com', credential: { id } });
+    expect(await vault.signedUpForHost(run(), id, landing)).toMatchObject({ ok: true });
+    expect(await store.grants('team-a', id)).toHaveLength(1);
+    expect((await vault.list(alice))[0]!.suggestedOrigins).toEqual(['https://auth.example-id.com']);
+    // Another Run has nothing to say about it.
+    expect(await vault.signedUpForHost(run({ runId: 'run-2' }), id, landing)).toMatchObject({ ok: false });
+    await vault.revokeGrant(alice, id, (await store.grants('team-a', id))[0]!.id);
+    expect(await vault.signedUpForHost(run(), id, landing)).toMatchObject({ ok: true });
+    expect((await store.grants('team-a', id)).every(grant => grant.revokedAt)).toBe(true);
+  });
+
+  it('tells the owner by push about a site waiting for 「加上」, until it is added', async () => {
+    const { vault } = setup();
+    const app = buildApp({ repository: new InMemoryRunRepository(), principalTokens: { alice: { id: 'alice', tenantId: 'team-a', roles: ['owner'] } }, credentials: { vault } });
+    try {
+      const made = await vault.signUpForHost(run(), signUp());
+      if (!made.ok) throw new Error(made.reason);
+      expect(await app.aeeisPushMessages!(alice)).toEqual([]);
+      await vault.signedUpForHost(run(), made.credential.id, { origin: 'https://auth.example-id.com/done' });
+      expect(await app.aeeisPushMessages!(alice)).toEqual([expect.objectContaining({ kind: 'credential_site', url: '/#settings=logins', title: '「Example 测试号」注册时到了另一个网站', body: expect.stringContaining('auth.example-id.com') })]);
+      expect(await app.aeeisPushMessages!({ owner: 'bob', tenantId: 'team-a' })).toEqual([]);
+      await vault.addSuggestedOrigin(alice, made.credential.id, { origin: 'https://auth.example-id.com' });
+      expect(await app.aeeisPushMessages!(alice)).toEqual([]);
+    } finally { await app.close(); }
   });
 
   it('a sign-up whose Run ended waits for the owner: nobody uses it, 「留下」 makes it usable, 30 days without an answer deletes it', async () => {
@@ -189,8 +221,13 @@ describe('the credential host\'s sign-up routes (§5.6)', () => {
       expect(made).toMatchObject({ ok: true, weakPassword: true, credential: { origins: ['https://signup.example.com'] } });
       expect(made.redact[0].value).toHaveLength(12);
       expect((await call('signup/create', { ...signUp(), rules: { length: 'long' } })).statusCode).toBe(400);
+      // Its browser closed before the sign-up was recognised: the next one is told to go on with it, on the same allowlist.
+      const reopened = (await call('open', { credentialId: made.credential.id })).json();
+      expect(reopened).toMatchObject({ ok: true, credential: { id: made.credential.id }, signUp: { egress: { hosts: ['signup.example.com', '*.example.com'] } } });
+      expect(reopened.signingUp).toBeUndefined();
       const done = (await call('signup/done', { credentialId: made.credential.id, origin: 'https://signup.example.com/home', hosts: [] })).json();
       expect(done).toMatchObject({ ok: true, credential: { id: made.credential.id } });
+      expect((await call('open', { credentialId: made.credential.id })).json().signUp).toBeUndefined();
       // The owner sees it, keeps nothing to decide, and 留下 is refused for an account that works.
       const listed = (await server.inject({ method: 'GET', url: '/api/credentials', headers: { authorization: 'Bearer alice' } })).json();
       expect(listed.credentials[0]).toMatchObject({ status: 'active', weakPassword: true, createdBy: { kind: 'bot' } });

@@ -117,9 +117,17 @@ export function registerCredentialHostRoutes(app: FastifyInstance, deps: Credent
     return run ? { alive: true, runId: run.runId } : reply;
   });
   app.post(`${CREDENTIAL_HOST_PREFIX}open`, { bodyLimit: 4 * 1024 }, async (request, reply) => {
-    const run = await authenticate(request, reply);
-    if (!run) return reply;
-    try { const body = bodies.open.parse(request.body); return await withTenantScope(run.tenantId, () => deps.vault.openForHost(run, body.credentialId)); }
+    const found = await admitted(request, reply);
+    if (!found) return reply;
+    const { run, claims } = found;
+    try {
+      const body = bodies.open.parse(request.body);
+      const opened = await withTenantScope(run.tenantId, () => deps.vault.openForHost(run, body.credentialId));
+      if (!opened.ok || !opened.signingUp) return opened;
+      // §5.6: its first browser closed before the sign-up was recognised. The new one goes on with it, on the same allowlist.
+      const { signingUp: _signingUp, ...rest } = opened;
+      return { ...rest, signUp: { egress: { hosts: await deps.signUpEgress?.(claims) ?? [] } } };
+    }
     catch (error) { return failure(reply, error); }
   });
   app.post(`${CREDENTIAL_HOST_PREFIX}check`, { bodyLimit: 4 * 1024 }, async (request, reply) => {

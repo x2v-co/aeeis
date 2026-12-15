@@ -195,6 +195,7 @@ class LoginBrowser:
         # Section 5.6, a browser opened to sign up: {'from': the page the new password went in on (None before
         # new_credential), 'hosts': every host the pages loaded from}. None once the sign-up is recognised.
         self.sign_up = None
+        self.auto_sign_in_held = False  # the browser the sign-up began in: the account may not exist yet, so no signing in unasked
         self.opened_to_sign_up = False  # the Bot names this browser by the credential it made: every answer says which
         self.weak_password = False
 
@@ -203,14 +204,17 @@ class LoginBrowser:
     def open(self, message):
         from playwright.sync_api import sync_playwright
         sign_up = message.get('signUp')
-        self.credential = None if sign_up else message['credential']
+        # With both, the account exists and its sign-up is not recognised yet: its first browser closed before that.
+        self.credential = message.get('credential') if sign_up else message['credential']
         for item in message.get('redact', []):
             self.table.add(item['label'], item['value'])
         if sign_up:
             # Section 5.6: no account yet. Until there is one, this browser reaches what the Run's own computer may.
             self.sign_up = {'from': None, 'hosts': set()}
             self.opened_to_sign_up = True
-            hosts, ports = sorted({str(host).lower() for host in (sign_up.get('egress') or {}).get('hosts', [])}), []
+            self.auto_sign_in_held = self.credential is None
+            hosts, ports = self.credential_hosts() if self.credential else ([], [])
+            hosts = sorted({*hosts, *(str(host).lower() for host in (sign_up.get('egress') or {}).get('hosts', []))})
         else:
             hosts, ports = self.credential_hosts()
         proxy = self.start_proxy(hosts, ports)
@@ -420,10 +424,12 @@ class LoginBrowser:
             return most
         return int(max(1, min(most, (self.sign_in_deadline - time.monotonic()) * 1000)))
 
-    def login_cookies_on_site(self):
-        """Cookies on the credential's own hosts that changed since the password went in, leaving out the ones every
-        visit changes. Evidence of a login when judging one long after it was sent."""
+    def login_cookies_on_site(self, page_url=None):
+        """Cookies on the credential's own hosts (and `page_url`'s, when given) that changed since the password went in,
+        leaving out the ones every visit changes. Evidence of a login when judging one long after it was sent."""
         hosts = {vault_checks.urlsplit(origin).hostname for origin in self.credential['origins']}
+        if page_url:
+            hosts.add(vault_checks.urlsplit(page_url).hostname or '')
         changed = vault_checks.login_cookies(self.before_login or [], self.context.cookies())
         def on_site(domain):
             domain = str(domain or '').lstrip('.').lower()
@@ -568,8 +574,9 @@ class LoginBrowser:
             self.check_still_signed_in()
             # Opening a saved login is asking to be signed in: do it here instead of counting on the model to add the
             # step (run_908aa7db opened the home page, saw 登录 / 注册 and took that for done).
-            # Not while signing up (section 5.6): the account may not exist yet, or wait on a confirmation email.
-            if on_site and self.sign_up is None and not self.signed_in and not self.auto_sign_in_tried and not any(step.get('action') in ('fill_credential', 'sign_in') for step in steps):
+            # Not in the browser a sign-up began in (section 5.6): the account may not exist yet, or wait on a confirmation
+            # email. One opened again later has nothing else to go on than signing in.
+            if on_site and not (self.sign_up is not None and self.auto_sign_in_held) and not self.signed_in and not self.auto_sign_in_tried and not any(step.get('action') in ('fill_credential', 'sign_in') for step in steps):
                 self.auto_sign_in_tried = True
                 asked_for = self.page.url
                 try:
@@ -619,6 +626,9 @@ class LoginBrowser:
                 self.page.wait_for_load_state('load', timeout=max(LOAD_FLOOR_MS, self.call_left(10000)))
             except PlaywrightError:
                 pass
+            if self.sign_up is not None and self.credential is not None and not self.sign_up['from']:
+                # Opened again for a sign-up not recognised yet: signing in to the account shows that it exists.
+                self.sign_up['from'] = password_from or self.pending_login or (self.page.url if self.signed_in else None)
             if self.sign_up is not None and self.sign_up['from']:
                 # Section 5.6: judged after every call until it shows, since a site may want a person first (an email).
                 result['signedUp'] = self.judge_sign_up()
@@ -688,13 +698,14 @@ class LoginBrowser:
     def judge_sign_up(self):
         """Section 5.6: once the new password went in, an account the site shows as signed in exists. Judged on stronger
         evidence than a login right after sending (no login form or 登录 link once the page settled, and a cookie of
-        the site's own changed), since moving off the form alone also happens on a 「请查收邮件」 page."""
+        the site's own, or of the page it landed on, changed), since moving off the form alone also happens on a
+        「请查收邮件」 page. Landing elsewhere only makes the account usable: the API decides whether that site is its own."""
         start = self.sign_up['from']
         cookies = self.context.cookies()
         changed = bool(vault_checks.login_cookies(self.before_login or [], cookies))
         if not vault_checks.looks_logged_in(start, self.page.url, self.password_box() is not None, len(cookies), changed):
             return False
-        if self.signs_of_signed_out(self.call_left(SIGNED_OUT_SETTLE_MS)) is not False or not self.login_cookies_on_site():
+        if self.signs_of_signed_out(self.call_left(SIGNED_OUT_SETTLE_MS)) is not False or not self.login_cookies_on_site(self.page.url):
             return False
         answer = ask({'need': 'signed_up', 'origin': self.page.url, 'hosts': sorted(self.sign_up['hosts'])})
         if not answer.get('ok'):
@@ -774,6 +785,8 @@ class LoginBrowser:
             pass
         # Tried even when a saved login was restored: the site may have asked to confirm it again, and the confirmed
         # login is the one to keep.
+        if self.sign_up is not None and not self.sign_up['from']:
+            self.sign_up['from'] = self.human_from  # opened again, and the person signed in by themselves
         if self.sign_up is not None and self.sign_up['from']:
             # Section 5.6: what the person did (a code, a confirmation link) may be what finishes the sign-up.
             signed_up = self.judge_sign_up()

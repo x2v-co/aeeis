@@ -354,7 +354,9 @@ class Host:
         # A login is saved under the version it was made with; a password changed meanwhile drops it (API side).
         browser.credential_version = opened['credential']['version']
         try:
-            browser.send({'op': 'open', 'credential': opened['credential'], 'session': opened.get('session'), 'redact': opened.get('redact', [])})
+            browser.send({'op': 'open', 'credential': opened['credential'], 'session': opened.get('session'), 'redact': opened.get('redact', []),
+                # Still signing up (section 5.6): the browser that started it closed before the sign-up was recognised.
+                **({'signUp': opened['signUp']} if isinstance(opened.get('signUp'), dict) else {})})
             if not browser.receive(time.monotonic() + OPEN_SECONDS).get('ok'):
                 raise Refusal(502, '登录浏览器没打开')
         except BaseException:
