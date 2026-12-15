@@ -39,6 +39,22 @@ describe('sandbox host configuration', () => {
     expect(() => localToolsConfigSchema.parse({ ...named, assign: undefined })).toThrow(/go together/);
     expect(() => localToolsConfigSchema.parse({ ...named, hosts: { instabox: {} } })).toThrow();
   });
+  it('gives saved logins only to a host that names its own credential host', () => {
+    const credentialHost = { credentialHostUrl: 'http://100.64.0.20:8743', credentialHostName: 'aeeis-sandbox-2' };
+    const hosts = hostConfigs(localToolsConfigSchema.parse({ ...named, hosts: { instabox: { ssh: 'instabox-box' }, vps: { ssh: 'aeeis-sandbox-2', ...credentialHost } } }));
+    expect(hosts.get('vps')).toMatchObject(credentialHost);
+    expect(hosts.get('instabox')?.credentialHostUrl).toBeUndefined();
+    expect(hosts.get('instabox')?.credentialHostName).toBeUndefined();
+    // A deployment-wide credential host would give every host the same name: refused, so the config says which host is which.
+    expect(() => localToolsConfigSchema.parse({ ...named, sandbox: { ...base.sandbox, ...credentialHost } })).toThrow(/each host/);
+    // Nor may two hosts carry one name: the credential host knows each by its name and address.
+    const twice = { instabox: { ssh: 'instabox-box', ...credentialHost }, vps: { ssh: 'aeeis-sandbox-2', ...credentialHost } };
+    expect(() => localToolsConfigSchema.parse({ ...named, hosts: twice })).toThrow(/same credentialHostName/);
+    expect(() => localToolsConfigSchema.parse({ ...named, hosts: { ...twice, instabox: { ...twice.instabox, credentialHostName: 'instabox' } } })).not.toThrow();
+    // Without hosts, the deployment sandbox is the one host and keeps its own.
+    expect(hostConfigs(localToolsConfigSchema.parse({ ...base, sandbox: { ...base.sandbox, ...credentialHost } })).get('default')).toMatchObject(credentialHost);
+  });
+
   it('lets a host with no preview command share previews through AEEIS when the deployment names a preview domain', () => {
     const instabox = { ssh: 'instabox-box', previewPorts: [3000], previewCommand: base.sandbox.previewCommand };
     const hosts = hostConfigs(localToolsConfigSchema.parse({ ...named, sandbox: { ...base.sandbox, previewDomain: 'aeeis.link' }, hosts: { instabox, vps: { ssh: 'aeeis-sandbox-2', previewPorts: [3000] } } }));

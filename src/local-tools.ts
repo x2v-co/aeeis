@@ -25,6 +25,10 @@ const hostOverrideSchema = z.object({
   memoryMiB: z.number().int().min(128).max(16384).optional(),
   cpus: z.number().min(0.25).max(16).optional(),
   pids: z.number().int().min(16).max(4096).optional(),
+  /** Saved logins (credential vault §5.1): this host's way to the credential host, and its name there. Each host has
+   * its own address, so each names its own; a host without them cannot use saved logins. */
+  credentialHostUrl: z.string().url().optional(),
+  credentialHostName: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}$/).optional(),
 }).strict();
 /** Which host each user's machines run on. A key is "<tenant>/<principal>", or "<principal>" for any tenant. */
 const assignSchema = z.object({
@@ -62,6 +66,11 @@ export const localToolsConfigSchema = z.object({
 }).strict().refine(config => config.defaultAllowedTools.every(name => config.tools.includes(name)), 'Default tools must be enabled')
   .refine(config => !config.executor || config.sandbox.modelRelay, 'The executor needs sandbox.modelRelay')
   .refine(config => !config.hosts === !config.assign, 'hosts and assign go together')
+  .refine(config => !config.hosts || !config.sandbox.credentialHostUrl, 'With hosts, each host that uses saved logins names its own credentialHostUrl and credentialHostName')
+  .refine(config => {
+    const names = Object.values(config.hosts ?? {}).flatMap(host => host.credentialHostName ?? []);
+    return new Set(names).size === names.length;
+  }, 'Two hosts have the same credentialHostName: the credential host cannot tell them apart')
   .refine(config => !config.hosts || !config.assign || [config.assign.default, config.assign.existing ?? config.assign.default, ...Object.values(config.assign.principals)].every(host => host in config.hosts!), 'assign names a host that is not in hosts');
 export type LocalToolsConfig = z.infer<typeof localToolsConfigSchema>;
 const pathInput = z.string().min(1).max(1000);
@@ -136,6 +145,9 @@ export function hostConfigs(config: LocalToolsConfig): Map<string, SandboxConfig
     const merged = { ...config.sandbox, ...host };
     // A host that publishes no previews shares none, whatever the deployment lists.
     if (!host.previewCommand) { delete (merged as Partial<SandboxConfig>).previewCommand; merged.previewPorts = host.previewPorts ?? []; }
+    // Nor does a host use saved logins on the deployment's say-so: the credential host knows each sandbox host by its
+    // own name and address, and two hosts under one name would sign Run passes the credential host cannot tell apart.
+    if (!host.credentialHostName) { delete (merged as Partial<SandboxConfig>).credentialHostUrl; delete (merged as Partial<SandboxConfig>).credentialHostName; }
     const parsed = sandboxConfigSchema.safeParse(merged);
     if (!parsed.success) throw new Error(`Sandbox host ${id}: ${parsed.error.issues.map(issue => issue.message).join('; ')}`);
     return [id, parsed.data];
