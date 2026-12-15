@@ -594,6 +594,29 @@ login_browser.SIGNED_OUT_SETTLE_MS = 0
 slow_header.page.state, slow_header.page.redraw_after = 'home', 1000
 out['endedLogin'] = browse(slow_header)['result']['signedIn']
 login_browser.SIGNED_OUT_SETTLE_MS = 8000
+# A page that cannot be read the whole wait says nothing: the browser stays signed in.
+slow_header.signed_in = True
+def unreadable(): raise Exception('Execution context was destroyed')
+slow_header.plain_login_link, slow_header.page.redraw_after = unreadable, 1000
+login_browser.SIGNED_OUT_SETTLE_MS = 50
+slow_header.check_still_signed_in()
+login_browser.SIGNED_OUT_SETTLE_MS = 8000
+out['unreadable'] = slow_header.signed_in
+del slow_header.plain_login_link
+# A call that has used up its waiting time judges at once: no settling wait.
+login_browser.CALL_BUDGET_MS = 0
+slow_header.page.state, slow_header.page.redraw_after = 'home', 1000
+browse(slow_header)
+out['noBudgetWaits'] = 1000 - slow_header.page.redraw_after
+login_browser.CALL_BUDGET_MS = 48000
+# A late login on a site that first draws its header signed out: it is still picked up on the next call.
+fills.clear()
+late_header = browser([('登录 / 注册', 'https://site.test/login', 'form')], page=SlowHeaderPage([('登录 / 注册', 'https://site.test/login', 'form')]))
+late_header.page.redraw_after = 1000
+browse(late_header)
+late_header.page.state, late_header.page.redraw_after = 'home', 3
+late_header.page.url, late_header.page.cookies = 'https://site.test/workbench', [{'name': 'sid', 'value': 'v', 'domain': 'site.test', 'path': '/'}]
+out['lateHeader'] = browse(late_header)['result']
 # A login that did not work, judged on the next call: the page moved and an analytics cookie changed, but the site's
 # 登录 link is still there, or no cookie of its own changed. Neither is a login.
 def failed_then(state, url, cookies):
@@ -646,6 +669,9 @@ login_browser.PROTOCOL_OUT.write(json.dumps(out))
     expect(out.slowHeaderClicks).toBe(0);
     expect(out.slowHeaderFills).toEqual(['username', 'password']);
     expect(out.endedLogin).toBe(false);
+    expect(out.unreadable).toBe(true);
+    expect(out.noBudgetWaits).toBe(0);
+    expect(out.lateHeader).toMatchObject({ signedIn: true, loggedIn: true });
     expect(out.stillLink).toMatchObject({ signedIn: false });
     expect(out.stillLink.loggedIn).toBeUndefined();
     expect(out.onlyAnalytics).toMatchObject({ signedIn: false });
