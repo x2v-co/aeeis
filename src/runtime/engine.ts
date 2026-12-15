@@ -1907,6 +1907,7 @@ export class AgentEngine {
         // §5.5: the person finished the step on the site, or chose not to; a day without either ends it as expired.
         const input = z.object({ decision: z.enum(['done', 'declined', 'expired']) }).strict().parse(body);
         const step = run.humanStep;
+        if (terminalRunStatuses.has(run.status) || run.status === 'unknown') throw new Conflict('这个 Run 已经结束了');
         if (step?.status !== 'waiting') throw new Conflict('这个 Run 没有在等人处理登录');
         if (input.decision === 'expired' && Date.parse(step.expiresAt) > Date.now()) throw new Conflict('还没到一天');
         finishHumanStep(run, input.decision, input.decision === 'expired' ? undefined : run.owner);
@@ -2010,6 +2011,8 @@ export class AgentEngine {
       } else if (action === 'cancel') {
         if (['succeeded', 'cancelled'].includes(run.status)) throw new Conflict('Run already finished');
         run.status = 'cancelled'; delete run.takeover; event(run, 'run.cancelled');
+        // §5.5: nobody is waited for any more; the expiry timer then finds nothing to end.
+        if (run.humanStep?.status === 'waiting') run.humanStep = { ...run.humanStep, status: 'declined', finishedAt: now() };
       } else if (action === 'retry' || action === 'reconcile') {
         if (action === 'retry' && run.status !== 'failed') throw new Conflict('Only failed runs can be retried; unknown requires reconciliation');
         if (action === 'reconcile') {
@@ -3849,7 +3852,8 @@ export class AgentEngine {
         delete current.pendingTool;
         const message = `Nothing was run: this Run already asked a person ${HUMAN_STEP_LIMIT} times. Continue without it, or finish with explicit limitations.`;
         current.steps.find(step => step.taskId === initialPending.taskId)?.observations.push({ tool: 'browser', argument: `ask_human ${session}`, result: { error: { recoverable: true, errorCode: 'human_step_limit', message } } });
-        event(current, 'tool.failed_recoverable', { taskId: initialPending.taskId, toolId: 'browser', errorCode: 'human_step_limit', message });
+        // Its own event: a refusal by rule is not a failed call, and must not use up the Run's retries for those.
+        event(current, 'credential.human_limit', { taskId: initialPending.taskId, credentialId: session, limit: HUMAN_STEP_LIMIT });
       });
       return;
     }

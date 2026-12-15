@@ -584,6 +584,9 @@ class LoginBrowser:
         keeps this browser open for the person, and the Run waits for them."""
         if len(steps) != 1:
             raise Refused('ask_human 要单独一次调用：先做完别的步骤，再只发 ask_human 这一步', retry=True)
+        if vault_checks.origin_of(self.page.url) not in self.credential['origins']:
+            # A blank page, or one off the login's sites, gives the person nothing to do.
+            raise Refused('先打开这个登录的网站（用 url），再在那一页上请人处理', retry=True)
         step = steps[0]
         kind = step.get('kind') if step.get('kind') in HUMAN_KINDS else 'other'
         reason = re.sub(r'\s+', ' ', str(step.get('reason') or '')).strip()[:HUMAN_REASON_MAX]

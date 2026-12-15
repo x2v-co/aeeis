@@ -1478,10 +1478,12 @@ export function buildApp(options: Options) {
   const watchHumanStep = (run: Pick<AgentRun, 'id' | 'owner' | 'tenantId' | 'humanStep'>) => {
     const engine = options.engine;
     if (!engine || run.humanStep?.status !== 'waiting') return;
+    // Only these go into the timer: the Run itself (events and all) must not stay in memory for a day.
+    const runId = run.id;
     const scope = { owner: run.owner ?? 'owner', tenantId: run.tenantId ?? 'local' };
-    humanStepExpiry.watch(run.id, run.humanStep.expiresAt, async () => {
-      await withTenantScope(scope.tenantId, () => engine.command(run.id, 'human-step', { decision: 'expired' }, scope)).catch(() => undefined);
-      await notify(run.id);
+    humanStepExpiry.watch(runId, run.humanStep.expiresAt, async () => {
+      await withTenantScope(scope.tenantId, () => engine.command(runId, 'human-step', { decision: 'expired' }, scope)).catch(() => undefined);
+      await notify(runId);
     });
   };
   if (options.engine) options.engine.onHumanStepWaiting = run => watchHumanStep(run);

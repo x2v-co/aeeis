@@ -98,7 +98,18 @@ describe('a person doing one step on a saved login\'s site (§5.5)', () => {
     expect(await settle(run.id)).toBe('succeeded');
     // The Bot was told the person finished, and to look at the page again.
     expect(JSON.stringify(seenByModel.at(-1))).toContain('The person finished the step');
-    await expect(engine.command(run.id, 'human-step', { decision: 'done' })).rejects.toThrow('没有在等人处理登录');
+    await expect(engine.command(run.id, 'human-step', { decision: 'done' })).rejects.toThrow('这个 Run 已经结束了');
+  });
+
+  it('stops waiting when the Run is cancelled, and changes nothing on a Run that ended', async () => {
+    const { repository, engine, create, settle } = harness();
+    const run = await create();
+    await settle(run.id);
+    await engine.command(run.id, 'cancel', {});
+    const cancelled = await repository.get(run.id);
+    expect(cancelled.humanStep?.status).toBe('declined');
+    await expect(engine.command(run.id, 'human-step', { decision: 'expired' })).rejects.toThrow('这个 Run 已经结束了');
+    expect((await repository.get(run.id)).revision).toBe(cancelled.revision);
   });
 
   it('tells the Bot when the person says no, and lets the Run go on without it', async () => {
@@ -107,6 +118,7 @@ describe('a person doing one step on a saved login\'s site (§5.5)', () => {
     await settle(run.id);
     await engine.command(run.id, 'human-step', { decision: 'declined' });
     expect((await repository.get(run.id)).humanStep?.status).toBe('declined');
+    await expect(engine.command(run.id, 'human-step', { decision: 'done' })).rejects.toThrow('没有在等人处理登录');
     expect(await settle(run.id)).toBe('succeeded');
     expect(JSON.stringify(seenByModel.at(-1))).toContain('human_step_declined');
   });
@@ -122,6 +134,10 @@ describe('a person doing one step on a saved login\'s site (§5.5)', () => {
     expect((await repository.get(run.id)).humanStepsAsked).toBe(HUMAN_STEP_LIMIT);
     expect(invoke).toHaveBeenCalledTimes(HUMAN_STEP_LIMIT);
     expect(JSON.stringify(seenByModel.at(-1))).toContain('human_step_limit');
+    // A refusal by rule, recorded as such: it does not use up the Run's retries for failed calls.
+    const events = (await repository.get(run.id)).events;
+    expect(events.some(event => event.type === 'credential.human_limit')).toBe(true);
+    expect(events.some(event => event.type === 'tool.failed_recoverable' && event.data.errorCode === 'human_step_limit')).toBe(false);
   });
 
   it('reads only a known kind and 80 characters of the Bot\'s reason', () => {

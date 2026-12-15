@@ -602,6 +602,9 @@ def run(steps):
     b.password_typed = False
     return b._browse({'steps': steps}, steps, None, {}, None, PlaywrightError)
 mixed = run([{'action': 'click', 'selector': '#a'}, {'action': 'ask_human', 'kind': 'sms', 'reason': 'x'}])
+b.page.url = 'about:blank'
+blank = run([{'action': 'ask_human', 'kind': 'sms', 'reason': ''}])
+b.page.url = 'https://site.test/verify'
 asked = run([{'action': 'ask_human', 'kind': 'teleport', 'reason': '  请输入   短信验证码 ' + 'x' * 200}])
 frame = b.human('frame', {})
 events = [{'type': 'click', 'x': 10, 'y': 20}, {'type': 'click', 'x': 99999, 'y': 1}, {'type': 'key', 'key': 'Enter'}, {'type': 'key', 'key': 'Control+W'},
@@ -616,11 +619,13 @@ finished = b.human('finish', {})
 b.signed_in, b.restored = False, True
 b.password_box = lambda: object()
 expired = run([{'action': 'ask_human', 'kind': 'captcha', 'reason': ''}])
-login_browser.PROTOCOL_OUT.write(json.dumps({'mixed': mixed, 'asked': asked['result']['askHuman'], 'clicked': b.page.clicked, 'from': b.human_from,
+login_browser.PROTOCOL_OUT.write(json.dumps({'blank': blank, 'mixed': mixed, 'asked': asked['result']['askHuman'], 'clicked': b.page.clicked, 'from': b.human_from,
     'frame': frame, 'applied': applied, 'done': b.page.mouse.done, 'painted': b.page.painted, 'finished': finished, 'savedFrom': saved_from,
     'expired': {k: expired.get('result', {}).get(k) for k in ('askHuman', 'sessionExpired')} if 'result' in expired else expired}))
 `, null);
     expect(out.mixed).toMatchObject({ error: expect.stringContaining('ask_human 要单独一次调用'), retry: true });
+    // A blank page gives the person nothing to do: the Bot opens the site first.
+    expect(out.blank).toMatchObject({ error: expect.stringContaining('先打开这个登录的网站'), retry: true });
     // Nothing on the page moved, and the kind and reason are what the card may show: a known kind, 80 characters at most.
     expect(out.clicked).toEqual([]);
     expect(out.asked.kind).toBe('other');
