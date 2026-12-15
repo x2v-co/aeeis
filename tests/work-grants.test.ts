@@ -789,14 +789,15 @@ describe('a slip in naming a tool', () => {
     expect(outcome).toBe('succeeded');
     expect(h.invoke.mock.calls[0]![0].toolId).toBe('edit');
   });
-  it('lets the model correct a wrong version instead of ending the Run', async () => {
+  it('runs the approved version when the model names a wrong one, instead of handing it back', async () => {
     const h = harness({ wrongVersionFirst: true, calls: ['edit', 'edit'] });
     const grant = await h.grants.create(scope, grantInput);
     const run = await h.engine.create({ goal: 'Add a footer', materials: h.materials, workGrantId: grant.grantId, origin: 'channel' });
     expect(await h.settle(run.id)).toBe('succeeded');
-    const slip = (await h.repository.get(run.id)).events.find(item => item.type === 'tool.failed_recoverable');
-    expect(JSON.stringify(slip?.data)).toContain('toolVersion');
-    expect(h.invoke).toHaveBeenCalledTimes(1);
+    const events = (await h.repository.get(run.id)).events;
+    expect(events.find(item => item.type === 'tool.version_corrected')?.data).toMatchObject({ toolId: 'edit', toolVersion: '1' });
+    expect(events.some(item => item.type === 'tool.failed_recoverable')).toBe(false);
+    expect(h.invoke.mock.calls[0]![0]).toMatchObject({ toolId: 'edit', toolVersion: '1' });
   });
   it('hands back a tool name that was never approved, with the approved names, instead of ending the Run', async () => {
     const h = harness({ unknownTool: 1, calls: ['edit', 'edit'] });
