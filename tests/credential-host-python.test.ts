@@ -825,6 +825,8 @@ confirming = {
     'codeBox': landed('/next', [SESSION], body='Código', code_boxes=1),
     'sixBoxes': landed('/next', [SESSION], body='Código', digit_boxes=6),
     'ownHost': run(fresh('https://signup.example.com/join', 'https://signup.example.com/signup/verify', [{'name': 'sid', 'value': 'new', 'domain': 'signup.example.com'}]), SIGN_UP)['result']['signedUp'],
+    'ownCsrf': run(fresh('https://signup.example.com/join', 'https://signup.example.com/register/success', [{'name': n, 'value': 'new', 'domain': 'signup.example.com'} for n in ('XSRF-TOKEN', 'locale')]), SIGN_UP)['result']['signedUp'],
+    'ownSession': run(fresh('https://signup.example.com/join', 'https://signup.example.com/home', [{'name': n, 'value': 'new', 'domain': 'signup.example.com'} for n in ('XSRF-TOKEN', 'sid')]), SIGN_UP)['result']['signedUp'],
     'namedLikeASetting': landed('/home', [{'name': 'langfuse_session', 'value': 'v', 'domain': 'www.example.com'}]),
     'csrfOnly': landed('/home', [CSRF]),
     'banner': landed('/home', [SESSION], body=long + 'Please verify your email.', headings=['Projects']),
@@ -888,7 +890,7 @@ login_browser.PROTOCOL_OUT.write(json.dumps({'confirming': confirming, 'sibling'
     expect(out.workedState.signUp).toBeNull();
 
     expect(out.sibling.result).toMatchObject({ signedUp: true, signedIn: true });
-    expect(out.confirming).toEqual({ address: false, title: false, heading: false, words: false, chinese: false, codeBox: false, sixBoxes: false, ownHost: false, namedLikeASetting: true, csrfOnly: false, banner: true, home: true });
+    expect(out.confirming).toEqual({ address: false, title: false, heading: false, words: false, chinese: false, codeBox: false, sixBoxes: false, ownHost: false, ownCsrf: false, ownSession: true, namedLikeASetting: true, csrfOnly: false, banner: true, home: true });
     expect(out.tracked.result).toMatchObject({ signedUp: false, signingUp: true });
     expect(out.looked.result).toMatchObject({ signedIn: false, signingUp: true });
     expect(out.looked.result.signedUp).toBeUndefined();
@@ -929,15 +931,15 @@ print(json.dumps([test(t) for t in v['values']]), file=lb.PROTOCOL_OUT)`, { kind
   it('knows the usual words of a page waiting for a confirmation, and leaves signed-in pages alone', () => {
     const waiting = ['Check your email', "We've sent a confirmation email to a@b.co", 'Verify email', 'Verify your email address', 'Enter the code we sent to a@b.co', 'A confirmation email has been sent to a@b.co',
       'An email has been sent to you', 'Enter confirmation code', 'Enter the 6-digit code', 'Please confirm your registration', 'Confirm email address', 'Verify your phone number', 'We emailed a link to a@b.co',
-      '请输入验证码', '我们已向 a@b.co 发送了一封邮件', '请前往邮箱完成验证', '激活邮件已发送', '请查收验证邮件', '邮箱验证', '验证手机号'];
+      'We sent a 6-digit code to a@b.co', 'Please verify your account', '请到邮箱查收', '请输入验证码', '我们已向 a@b.co 发送了一封邮件', '请前往邮箱完成验证', '激活邮件已发送', '请查收验证邮件', '邮箱验证', '验证手机号'];
     expect(judge('words', waiting)).toEqual(waiting);
-    expect(judge('words', ['Your email is verified', 'Welcome to Acme', 'Account settings', '查看邮件', 'Account confirmed', 'Enter promo code', 'Enter your invite code', '邮箱验证成功', '验证邮箱成功', '邮箱已验证', '项目 设置 退出登录'])).toEqual([]);
+    expect(judge('words', ['Your email is verified', 'Welcome to Acme', 'Account settings', '查看邮件', 'Account confirmed', 'Enter promo code', 'Enter your invite code', 'Enter ZIP code', 'Enter your postal code', 'Enter country code', 'Your message was sent', 'We sent an invite to Bob', 'Check account balance', 'Confirm account deletion', '绑定到邮箱', '邮箱验证成功', '验证邮箱成功', '邮箱已验证', '项目 设置 退出登录'])).toEqual([]);
   });
 
   it('knows the usual addresses of one', () => {
     const waiting = ['/verify-email', '/email/verify', '/signup/verify', '/verify', '/confirm', '/users/confirmation', '/account_verifications', '/check-inbox'];
     expect(judge('path', waiting)).toEqual(waiting);
-    expect(judge('path', ['/', '/home', '/dashboard', '/settings/account', '/confirmed', '/inbox', '/verified-users'])).toEqual([]);
+    expect(judge('path', ['/', '/home', '/dashboard', '/settings/account', '/confirmed', '/inbox', '/verified-users', '/apps/verify/dashboard'])).toEqual([]);
   });
 
   it('ignores cookies any visitor gets by whole parts of their name, never a login\'s', () => {

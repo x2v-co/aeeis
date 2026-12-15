@@ -76,7 +76,7 @@ EMPTY_PAGE_POLL_MS = 250
 READ_BUDGET_MS = 6000
 # Cookies every visit changes (analytics, bot checks): they say nothing about a login.
 NOT_LOGIN_COOKIE = re.compile(r'^(_ga|_gid|_gat|_gcl|_fbp|_fbc|__cf|cf_|_cfuvid|hm_|_clck|_clsk|_hj|__utm|_uet|_tt_|ttwid|_ym)', re.I)
-# Cookies a first visit sets for anyone: no evidence when only the page a sign-up landed on changed (section 5.6). Whole
+# Cookies a site sets, and may renew on every response, for anyone: no evidence that a sign-up worked (section 5.6). Whole
 # parts of a name, so that `langfuse_session` is not taken for a language setting.
 NOBODY_PARTS = {'anon', 'anonymous', 'visitor', 'guest'}
 SETTING_PARTS = {'consent', 'cookieconsent', 'locale', 'lang', 'language', 'i18n', 'theme', 'device', 'timezone', 'tz'}
@@ -86,18 +86,18 @@ CODE_BOXES = ', '.join(['input[autocomplete~="one-time-code" i]', *(f'input[{at}
     *(f'input[{at}*="{word}" i]' for at in ('placeholder', 'aria-label') for word in ('verification code', 'confirmation code', 'one-time', '6-digit', '验证码'))])
 DIGIT_BOXES = 'input[maxlength="1"]'
 CONFIRM_WORDS = re.compile('|'.join([
-    r"\b(?:check|verify|confirm|activate) (?:your )?(?:e-?mail|inbox|account|registration|sign-?up|phone|mobile)\b",
+    r"\bcheck (?:your )?(?:e-?mail|inbox)\b", r"\b(?:verify|confirm|activate) (?:your )?(?:e-?mail|registration|sign-?up|phone|mobile)\b", r"\b(?:verify|confirm|activate) your account\b",
     r"\b(?:verification|confirmation|activation) (?:e-?mail|link|code)\b",
-    r"\b(?:e-?mail|link|code|message) (?:has been|was|we(?:'ve|’ve| have)?(?: just)?) (?:e-?mailed|sent)\b",
-    r"\bwe(?:'ve|’ve| have)? (?:just )?(?:sent|e-?mailed) (?:you )?an? ",
-    r"\benter (?:the |your |a |an )?(?!(?:promo|coupon|invit|referral|gift|discount))(?:[\w-]+ )?code\b",
+    r"\b(?:e-?mail|link|code) (?:has been|was|we(?:'ve|’ve| have)?(?: just)?) (?:e-?mailed|sent)\b",
+    r"\bwe(?:'ve|’ve| have)? (?:just )?(?:sent|e-?mailed) (?:you )?an? (?:[\w-]+ ){0,3}(?:e-?mail|link|code|message)\b",
+    r"\benter (?:the |your |a |an )?(?!(?:promo|coupon|invit|referral|gift|discount|zip|post|country|area|source|qr))(?:[\w-]+ )?code\b",
     r"查收.{0,8}(?:邮件|邮箱)", r"请.{0,4}查看.{0,8}(?:邮件|邮箱)",
     r"(?:验证|确认|激活)(?:你的|您的)?(?:邮箱|邮件|电子邮件|手机|账号|账户|帐号|注册)(?!.{0,2}(?:成功|通过|完成))",
     r"(?:邮箱|邮件|手机号?|账号|账户)验证(?!成功|通过|完成)", r"输入.{0,10}验证码",
-    r"(?:邮件|验证码|链接)已经?(?:发送|发到|寄)", r"向.{1,80}(?:发送|发)了?.{0,8}(?:邮件|验证码|链接)", r"(?:前往|去|到|打开)(?:你的|您的)?邮箱",
+    r"(?:邮件|验证码|链接)已经?(?:发送|发到|寄)", r"向.{1,80}(?:发送|发)了?.{0,8}(?:邮件|验证码|链接)", r"(?:前往|去|请到|打开)(?:你的|您的)?邮箱",
 ]), re.I)
 CONFIRM_PATH = re.compile(r'(?:verify|confirm|check|activate)[-_]?(?:your[-_]?)?(?:e?mail|inbox|account)|(?:email|account)[-_]?(?:verification|confirmation|activation)'
-    r'|/(?:verify|verification|confirm|confirmation|activate|activation)(?:/|$)', re.I)
+    r'|/(?:verify|verification|confirm|confirmation|activate|activation)/?$', re.I)
 CONFIRM_SHORT_TEXT = 400
 # The button that sends a login form, for forms that Enter does not send ("继续 →", "登录", "Sign in").
 SUBMIT_BUTTON = re.compile(r'^(继续|登录|登入|下一步|确定|log\s*-?\s*in|sign\s*-?\s*in|continue|next|submit)\b', re.I)
@@ -731,8 +731,8 @@ class LoginBrowser:
         """Section 5.6: once the new password went in, an account the site shows as signed in exists. Judged on stronger
         evidence than a login right after sending (no login form or 登录 link once the page settled, and a cookie of
         the site's own, or of the page it landed on, changed), since moving off the form alone also happens on a
-        「请查收邮件」 page, and so does a first cookie: a page that asks to confirm the account is never enough, and on
-        the landing page's host the cookies any visitor gets do not count. Landing elsewhere only makes the account usable: the API decides whether that site is its own."""
+        「请查收邮件」 page, and so does a first cookie: a page that asks to confirm the account is never enough,
+        and the cookies any visitor gets do not count. Landing elsewhere only makes the account usable: the API decides whether that site is its own."""
         start = self.sign_up['from']
         cookies = self.context.cookies()
         changed = bool(vault_checks.login_cookies(self.before_login or [], cookies))
@@ -740,7 +740,7 @@ class LoginBrowser:
             return False
         if self.signs_of_signed_out(self.call_left(SIGNED_OUT_SETTLE_MS)) is not False or self.waits_for_confirmation():
             return False
-        if not self.login_cookies_on_site() and not any(not anonymous_cookie(c.get('name')) for c in self.login_cookies_on_site(self.page.url)):
+        if all(anonymous_cookie(cookie.get('name')) for cookie in self.login_cookies_on_site(self.page.url)):
             return False
         answer = ask({'need': 'signed_up', 'origin': self.page.url, 'hosts': sorted(self.sign_up['hosts'])})
         if not answer.get('ok'):
