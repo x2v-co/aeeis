@@ -1,8 +1,10 @@
-"""The text of a page as the model gets it, with open pop-ups first. Both browsers use it: runner.py in the Run container
-and login_browser.py on the credential host.
+"""The text of a page as the model gets it, with open pop-ups first, and whether a bot check stands on it. Both
+browsers use it: runner.py in the Run container and login_browser.py on the credential host.
 
 A site often adds its pop-up at the very end of the page, so on a long page a plain cut at the limit loses exactly what
 covers the screen: the login box, the site's answer, a bot check (toolkit.fun, 2026-12-16)."""
+import re
+import time
 
 TEXT_LIMIT = 4000
 DIALOG_HEAD = '[页面上打开着的弹窗]\n'
@@ -43,3 +45,72 @@ def compose(dialogs, rest, limit=TEXT_LIMIT):
     room = limit - len(DIALOG_HEAD) - len(PAGE_HEAD)
     dialogs = dialogs[:max(room // 2, room - len(rest))]
     return (DIALOG_HEAD + dialogs + (PAGE_HEAD + rest if rest.strip() else ''))[:limit]
+
+
+# Bot checks by the address of their frame, and the hidden field each fills in once passed.
+BOT_CHECKS = (
+    ('Cloudflare', re.compile(r'^https://challenges\.cloudflare\.com/'), 'cf-turnstile-response'),
+    # Not size=invisible: that badge shows nothing to do (a puzzle it opens is a bframe of its own).
+    ('reCAPTCHA', re.compile(r'^https://(?:www\.)?(?:google\.com|recaptcha\.net)/recaptcha/(?:api2|enterprise)/(?:anchor\?(?!.*\bsize=invisible\b)|bframe)'), 'g-recaptcha-response'),
+    ('hCaptcha', re.compile(r'^https://(?:[a-z0-9-]+\.)*hcaptcha\.com/'), 'h-captcha-response'),
+    ('Arkose', re.compile(r'^https://(?:[a-z0-9-]+\.)+(?:arkoselabs|funcaptcha)\.com/'), 'fc-token'),
+    ('DataDome', re.compile(r'^https://geo\.captcha-delivery\.com/'), ''),
+)
+BOT_CHECK_MIN_PX = 30
+BOT_CHECK_SETTLE_MS = 5000
+BOT_CHECK_POLL_MS = 500
+# Whether each field of this name is filled in, never what is in it.
+PASSED_SCRIPT = "name => [...document.getElementsByName(name)].map(field => Boolean(field.value))"
+# Cloudflare made room for its check and drew nothing there (toolkit.fun, 2026-12-16): about the size of the check.
+EMPTY_CHECK_SCRIPT = """() => [...document.getElementsByName('cf-turnstile-response')].some(field => {
+  if (field.value) return false;
+  return [field.parentElement, field.parentElement && field.parentElement.parentElement].some(el => {
+    if (!el || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+    const box = el.getBoundingClientRect();
+    return box.width >= 120 && box.height >= 40 && box.height <= 160;
+  });
+})"""
+
+
+def bot_check(page):
+    """The name of a bot check that shows on the page and is not passed yet, or ''. Found by the browser's own list of
+    frames: Cloudflare puts its frame in a closed shadow root, where no selector reaches. Nothing in a check is read or
+    touched. A page that cannot be asked has none."""
+    try:
+        for frame in list(page.frames):
+            if frame == page.main_frame:
+                continue
+            try:
+                element = frame.frame_element()
+                # A frame the allowlist refused shows an error page; the address it was given still says what it is.
+                addresses = [frame.url or '', element.get_attribute('src') or '']
+                found = next(((name, field) for name, address, field in BOT_CHECKS if any(address.match(each) for each in addresses)), None)
+                if not found or not element.is_visible():
+                    continue
+                box = element.bounding_box()
+                if not box or box['width'] < BOT_CHECK_MIN_PX or box['height'] < BOT_CHECK_MIN_PX:
+                    continue
+                passed = page.evaluate(PASSED_SCRIPT, found[1]) if found[1] else []
+                if passed and all(value is True for value in passed):
+                    continue
+                return found[0]
+            except Exception:
+                continue  # this frame just went away
+        return 'Cloudflare' if page.evaluate(EMPTY_CHECK_SCRIPT) is True else ''
+    except Exception:
+        return ''
+
+
+def settled_bot_check(page, most_ms=BOT_CHECK_SETTLE_MS):
+    """bot_check, after giving one that passes by itself (「Verifying…」, 「Just a moment…」) up to `most_ms`."""
+    deadline = time.monotonic() + min(most_ms, BOT_CHECK_SETTLE_MS) / 1000
+    while True:
+        name = bot_check(page)
+        left = int((deadline - time.monotonic()) * 1000)
+        if not name or left <= 0:
+            return name
+        page.wait_for_timeout(min(BOT_CHECK_POLL_MS, left))
+
+
+def bot_check_note(name, what_next):
+    return f'这一页上有人机验证（{name}），还没通过。它要由人来做：不要点它，不要想办法绕过，也不要反复重试。{what_next}'

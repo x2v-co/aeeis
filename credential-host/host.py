@@ -394,7 +394,7 @@ class Host:
                 # retry: a step the Bot can change (section 5.2), never once the credential was revoked mid-browse.
                 return {'error': line.get('error', '登录浏览器没做成'), **({'reason': line['reason']} if line.get('reason') else {}),
                     **({'retry': True} if line.get('retry') is True and not revoked else {}),
-                    **{k: line[k] for k in ('url', 'title', 'text', 'screenshot', 'hidden', 'credentialId', 'weakPassword', 'signingUp') if k in line}, **({'revoked': True} if revoked else {})}
+                    **{k: line[k] for k in ('url', 'title', 'text', 'screenshot', 'hidden', 'credentialId', 'weakPassword', 'signingUp', 'botCheck') if k in line}, **({'revoked': True} if revoked else {})}
             credential_id = browser.credential_id
             if credential_id is None and need in ('check', 'report'):
                 # A sign-up before its account exists: nothing to check (the pass and the Run were) or record against.

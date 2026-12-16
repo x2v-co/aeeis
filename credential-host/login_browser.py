@@ -661,6 +661,8 @@ class LoginBrowser:
                 self.page.wait_for_load_state('load', timeout=max(LOAD_FLOOR_MS, self.call_left(10000)))
             except PlaywrightError:
                 pass
+            # A check that passes by itself gets its moment before the page is judged and read.
+            page_text.settled_bot_check(self.page, self.call_left(page_text.BOT_CHECK_SETTLE_MS))
             if self.sign_up is not None and self.credential is not None and not self.sign_up['from']:
                 # Opened again for a sign-up not recognised yet: signing in to the account shows that it exists.
                 self.sign_up['from'] = password_from or self.pending_login or (self.page.url if self.signed_in else None)
@@ -675,13 +677,27 @@ class LoginBrowser:
             result['signedIn'] = self.signed_in
         except Refused as refused:
             retry = refused.retry and not self.password_typed
-            return {'error': str(refused)[:500], 'reason': refused.reason[:300], **({'retry': True} if retry else {}), **self.made(), **self.view(False)}
+            return {'error': str(refused)[:500], 'reason': refused.reason[:300], **({'retry': True} if retry else {}), **self.made(), **self.view(False), **self.bot_check()}
         except PlaywrightError as error:
             retry = not self.password_typed
-            return {'error': '浏览器这一步没做成：' + self.table.redact(str(error).split('\n')[0][:300])[0], **({'retry': True} if retry else {}), **self.made(), **self.view(False)}
+            return {'error': '浏览器这一步没做成：' + self.table.redact(str(error).split('\n')[0][:300])[0], **({'retry': True} if retry else {}), **self.made(), **self.view(False), **self.bot_check()}
         result.update(self.made())
         result.update(self.view(message.get('screenshot', True)))
+        result.update(self.bot_check())
         return {'result': result}
+
+    def bot_check(self):
+        """Says when a bot check stands on the page, and how to ask the person: the check's own words are in a frame the
+        page text never has, so the Bot would go on blind (toolkit.fun, 2026-12-16)."""
+        name = page_text.bot_check(self.page)
+        if not name:
+            return {}
+        if self.credential is None:
+            next_step = '现在还没有账号，请不了人：照常填表，用 new_credential 建账号，再用它返回的 session 请人来做。'
+        else:
+            next_step = ('它挡住下一步时，马上单独调用一次 browser 请人来做：同一个 session，不带 url（带了会刷新掉），steps 只有一步 '
+                '{"action":"ask_human","kind":"captcha","reason":"<一句话>"}。已经请人做过、它还在，就停下来如实告诉主人。')
+        return {'botCheck': page_text.bot_check_note(name, next_step)}
 
     def made(self):
         """Section 5.6: a browser opened to sign up names the account it made in every answer, failed steps included,
