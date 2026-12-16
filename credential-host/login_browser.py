@@ -33,6 +33,9 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# One file for both browsers: beside this one in the image, in sandbox/ in the repository.
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'sandbox'))
+import page_text  # noqa: E402
 import vault_checks  # noqa: E402
 
 PROXY = os.environ.get('AEEIS_LOGIN_PROXY_SCRIPT', '/opt/aeeis/proxy.py')
@@ -101,7 +104,7 @@ CONFIRM_PATH = re.compile(r'(?:verify|confirm|check|activate)[-_]?(?:your[-_]?)?
 CONFIRM_SHORT_TEXT = 400
 # The button that sends a login form, for forms that Enter does not send ("继续 →", "登录", "Sign in").
 SUBMIT_BUTTON = re.compile(r'^(继续|登录|登入|下一步|确定|log\s*-?\s*in|sign\s*-?\s*in|continue|next|submit)\b', re.I)
-TEXT_LIMIT = 4000
+TEXT_LIMIT = page_text.TEXT_LIMIT
 MAX_STEPS = 30
 # A person doing one step the site wants (credential vault section 5.5): what the Bot may ask for, and the frames and
 # input the credential host relays between this browser and the person's screen.
@@ -979,9 +982,13 @@ class LoginBrowser:
                 raise unread
             out['title'], found = self.table.redact(title[:300])
             hits.extend(found)
-            out['text'], found = self.table.redact(body[:TEXT_LIMIT * 2])
-            out['text'] = out['text'][:TEXT_LIMIT]
-            hits.extend(found)
+            # Hidden first and cut after: a cut in the middle of a value would let its first half out.
+            parts = []
+            for part in page_text.split_dialogs(self.page, body):
+                part, found = self.table.redact(part[:TEXT_LIMIT * 2])
+                parts.append(part)
+                hits.extend(found)
+            out['text'] = page_text.compose(*parts, TEXT_LIMIT)
             if screenshot:
                 out['screenshot'] = base64.b64encode(self.painted(lambda: self.page.screenshot(type='png'))).decode()
         except Exception as error:
