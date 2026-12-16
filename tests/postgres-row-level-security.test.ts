@@ -18,6 +18,7 @@ import { materialContentHash } from '../src/runtime/materials.js';
 import type { ModelRequest } from '../src/runtime/model.js';
 import { PostgresRunRepository } from '../src/runtime/repository.js';
 import { isolatedPostgres } from './support/postgres.js';
+import { runWithSignals } from './support/rsi-proposal.js';
 
 const databaseUrl = process.env.AEEIS_TEST_DATABASE_URL;
 const cleanup: Array<() => Promise<void>> = [];
@@ -183,6 +184,65 @@ describe('PostgreSQL row-level security and content encryption', () => {
     expect(everything).toContain('aeeis-enc/1:');
     expect((await withTenantScope('team-a', () => conversations.get(a.id, { owner: 'alice', tenantId: 'team-a' }))).messages[0]!.text).toBe(SECRET.conversation);
   }, 60_000);
+
+  it.skipIf(!databaseUrl)('reuses Run projections only for the exact stored row, inside the reader\'s scope, and filters without opening a Run', async () => {
+    const { ownerUrl, appUrl } = await splitRoles();
+    const security = await prepareDatabaseSecurity({ DATABASE_URL: appUrl, AEEIS_CONTENT_ENCRYPTION_KEY: randomBytes(32).toString('base64') });
+    cleanup.push(async () => { configureContentEncryption(undefined); await security.close(); });
+    const runs = new PostgresRunRepository(appUrl), elsewhere = new PostgresRunRepository(appUrl);
+    await runs.init(); await elsewhere.init(); await security.finalize();
+    const owner = new pg.Pool({ connectionString: ownerUrl });
+    cleanup.push(async () => { await runs.close(); await elsewhere.close(); await owner.end(); });
+    const alice = { owner: 'alice', tenantId: 'team-a' };
+    const add = async (n: number, scope = alice) => {
+      const at = new Date(Date.UTC(2026, 0, 1, 0, n)).toISOString();
+      const run = { ...runWithSignals(), ...scope, id: `run_00000000-0000-4000-8000-0000000000${10 + n}`, goal: `goal ${n}`, createdAt: at, updatedAt: at };
+      await withTenantScope(scope.tenantId, () => runs.create(run));
+      return run.id;
+    };
+    const ids = [await add(1), await add(2), await add(3)];
+    await add(4, { owner: 'bob', tenantId: 'team-a' }); await add(5, { owner: 'alice', tenantId: 'team-b' });
+    const project = vi.fn((run: { id: string; goal: string }) => ({ id: run.id, goal: run.goal }));
+    const goals = { name: 'goals', project };
+    const inTeam = <T>(work: () => Promise<T>) => withTenantScope('team-a', work);
+
+    // Same Runs, order and cursors as page(); the second read opens nothing.
+    const first = await inTeam(() => runs.projectedPage(goals, alice, 2)), plain = await inTeam(() => runs.page(alice, 2));
+    expect(first.items.map(item => item.id)).toEqual([ids[2], ids[1]]);
+    expect(first.items.map(item => item.id)).toEqual(plain.runs.map(run => run.id));
+    expect(first.nextCursor).toBe(plain.nextCursor);
+    expect((await inTeam(() => runs.projectedPage(goals, alice, 2, first.nextCursor))).items.map(item => item.id)).toEqual([ids[0]]);
+    expect(project).toHaveBeenCalledTimes(3);
+    await inTeam(() => runs.projectedPage(goals, alice, 50)); await inTeam(() => runs.projected(goals, ids[0]!, alice));
+    expect(project).toHaveBeenCalledTimes(3);
+
+    // A change made by another process is seen at once, with no notice; only that Run is opened again.
+    await inTeam(() => elsewhere.mutate(ids[0]!, run => { run.status = 'failed'; run.goal = 'changed elsewhere'; }, alice));
+    expect((await inTeam(() => runs.projected(goals, ids[0]!, alice))).goal).toBe('changed elsewhere');
+    expect((await inTeam(() => runs.projectedPage(goals, alice, 50))).items[0]).toEqual({ id: ids[0], goal: 'changed elsewhere' });
+    expect(project).toHaveBeenCalledTimes(4);
+    // Even a write that forgot to raise the revision.
+    await owner.query('UPDATE aeeis_runs SET state=state WHERE id=$1', [ids[1]]);
+    await inTeam(() => runs.projectedPage(goals, alice, 50));
+    expect(project).toHaveBeenCalledTimes(5);
+
+    // A remembered value is never handed to someone who may not read the Run, and not after the Run is gone.
+    await expect(inTeam(() => runs.projected(goals, ids[0]!, { owner: 'bob', tenantId: 'team-a' }))).rejects.toThrow(/Unknown run/);
+    await expect(withTenantScope('team-b', () => runs.projected(goals, ids[0]!, alice))).rejects.toThrow(/Unknown run/);
+    expect((await withTenantScope('team-b', () => runs.projectedPage(goals, alice, 50))).items).toEqual([]);
+    await owner.query('DELETE FROM aeeis_run_events WHERE run_id=$1', [ids[0]]); await owner.query('DELETE FROM aeeis_runs WHERE id=$1', [ids[0]]);
+    await expect(inTeam(() => runs.projected(goals, ids[0]!, alice))).rejects.toThrow(/Unknown run/);
+    expect((await inTeam(() => runs.projectedPage(goals, alice, 50))).items.map(item => item.id)).toEqual([ids[2], ids[1]]);
+
+    // The policy reads the stored tenant, so neither it nor an owner filter decompresses a Run it only looks at.
+    const policy = await owner.query<{ using: string; check: string }>(`SELECT pg_get_expr(polqual, polrelid) AS using, pg_get_expr(polwithcheck, polrelid) AS check FROM pg_policy WHERE polrelid='aeeis_runs'::regclass`);
+    expect(policy.rows).toHaveLength(1);
+    for (const text of [policy.rows[0]!.using, policy.rows[0]!.check]) { expect(text).toContain('scan_tenant_id'); expect(text).not.toMatch(/state/); }
+    // And it still refuses a Run written for another tenant.
+    const foreign = { ...runWithSignals(), ...alice, id: 'run_00000000-0000-4000-8000-000000000099' };
+    await expect(withTenantScope('team-b', () => runs.create(foreign))).rejects.toThrow(/row-level security/);
+    await expect(withTenantScope('team-b', () => runs.mutate(ids[2]!, run => { run.goal = 'x'; }))).rejects.toThrow(/Unknown run/);
+  });
 
   it.skipIf(!databaseUrl)('seals rows written before the key existed, and still reads both forms meanwhile', async () => {
     const { ownerUrl, appUrl } = await splitRoles();

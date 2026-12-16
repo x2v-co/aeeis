@@ -73,7 +73,9 @@ export const TENANT_POLICIES: ReadonlyArray<{ table: string; using: string }> = 
     'aeeis_project_source_checkpoints', 'aeeis_channel_noise_settings', 'aeeis_channel_metadata', 'aeeis_bot_dialogues', 'aeeis_memory_proposals', 'aeeis_bot_dialogue_room_aliases', 'aeeis_bot_dialogue_operations', 'aeeis_room_tasks', 'aeeis_task_board_controls', 'aeeis_conversation_threads', 'aeeis_chat_summaries', 'aeeis_chat_reads', 'aeeis_tenant_members', 'aeeis_tenant_invites', 'aeeis_open_bot_usage', 'aeeis_tenant_settings', 'aeeis_person_usage', 'aeeis_personal_memories', 'aeeis_member_removals', 'aeeis_memory_usage',
     'aeeis_credentials', 'aeeis_credential_sessions', 'aeeis_credential_grants', 'aeeis_credential_uses'].map(table => ({ table, using: visible('tenant_id') })),
   ...['aeeis_rooms', 'aeeis_memories', 'aeeis_context_manifests'].map(table => ({ table, using: visible("COALESCE(tenant_id, 'local')") })),
-  ...['aeeis_runs', 'aeeis_goals'].map(table => ({ table, using: visible("COALESCE(state->>'tenantId', 'local')") })),
+  // A stored copy of the Run's own tenantId: reading it from `state` decompresses every Run a query looks at.
+  { table: 'aeeis_runs', using: visible('scan_tenant_id') },
+  { table: 'aeeis_goals', using: visible("COALESCE(state->>'tenantId', 'local')") },
   // Knowledge without a tenant is shared by the installation.
   { table: 'aeeis_knowledge_records', using: `tenant_id IS NULL OR ${visible('tenant_id')}` },
   { table: 'aeeis_plans', using: child('aeeis_goals', 'aeeis_plans', 'goal_id') },

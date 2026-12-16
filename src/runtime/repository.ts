@@ -16,6 +16,7 @@ import { assertFollowupCheckpoint, assertFollowupCommit, assertSameFollowup, Fol
 import { createPostgresPool } from '../adapters/postgres-pool.js';
 import { batchLimit, deleteOwned } from '../person-purge.js';
 import { openAggregate, pick, sealAggregate } from '../content-encryption.js';
+import { RunProjectionCache, type RunProjection, type RunProjectionPage } from './run-projections.js';
 
 export interface RunRepository extends ThreadRepository {
   readonly shares?: RunShareStore;
@@ -33,6 +34,10 @@ export interface RunRepository extends ThreadRepository {
    * privacy predicates before LIMIT so Room-shared history does not require
    * loading the entire tenant into the API process. */
   pageVisible?(scope: Ownership, readableGoalIds: readonly string[], limit: number, cursor?: string): Promise<RunPage>;
+  /** Small values computed from Runs, reused while the Run's row is unchanged (see run-projections.ts). The rows and
+   * their versions are read from storage on every call, with the same scope and order as `get`, `page` and `pageVisible`. */
+  projected?<T>(projection: RunProjection<T>, id: string, scope: Ownership): Promise<T>;
+  projectedPage?<T>(projection: RunProjection<T>, scope: Ownership, limit: number, cursor?: string, readableGoalIds?: readonly string[]): Promise<RunProjectionPage<T>>;
   /** Paginated event projection for timeline/changefeed consumers. */
   eventsPage?(id: string, scope: Ownership, limit: number, cursor?: string): Promise<RunEventsPage>;
   /** Bounded cyclic background scan; immutable IDs avoid chasing own writes. */
@@ -681,8 +686,10 @@ export class PostgresRunRepository implements RunRepository {
         ADD COLUMN IF NOT EXISTS scan_tenant_id text GENERATED ALWAYS AS (COALESCE(state->>'tenantId', 'local')) STORED,
         ADD COLUMN IF NOT EXISTS scan_event_count integer GENERATED ALWAYS AS (jsonb_array_length(COALESCE(state->'events', '[]'::jsonb))) STORED,
         ADD COLUMN IF NOT EXISTS scan_last_event_seq integer GENERATED ALWAYS AS (COALESCE((state->'events'->-1->>'seq')::integer, 0)) STORED`);
-      await client.query(`CREATE INDEX IF NOT EXISTS aeeis_runs_owner_idx ON aeeis_runs ((COALESCE(state->>'tenantId', 'local')), (COALESCE(state->>'owner', 'owner')))`);
-      await client.query(`CREATE INDEX IF NOT EXISTS aeeis_runs_recent_idx ON aeeis_runs ((COALESCE(state->>'tenantId', 'local')), (COALESCE(state->>'owner', 'owner')), updated_at DESC, id)`);
+      // Owner and tenant filters use the stored copies: `state->>'owner'` decompresses the whole Run for every row it
+      // looks at (4 s of Postgres per list in production, 2026-12-16). The expression indexes they replace are unused.
+      await client.query('CREATE INDEX IF NOT EXISTS aeeis_runs_scan_recent_idx ON aeeis_runs (scan_tenant_id, scan_owner, updated_at DESC, id)');
+      await client.query('DROP INDEX IF EXISTS aeeis_runs_owner_idx, aeeis_runs_recent_idx');
       await client.query(`CREATE INDEX IF NOT EXISTS aeeis_runs_shared_recent_idx ON aeeis_runs ((COALESCE(state->>'tenantId', 'local')), (state->>'goalId'), updated_at DESC, id) WHERE COALESCE(state->>'privacy', 'internal') IN ('public', 'internal')`);
       // Older builds stamped the row with transaction time independently of
       // the canonical Run. Align existing rows before using SQL top-N order.
@@ -797,7 +804,7 @@ export class PostgresRunRepository implements RunRepository {
   }
   async get(id: string, scope?: Ownership): Promise<AgentRun> {
     validateId(id);
-    const result = await this.pool.query(`SELECT state FROM aeeis_runs WHERE id=$1${scope ? " AND COALESCE(state->>'owner', 'owner')=$2 AND COALESCE(state->>'tenantId', 'local')=$3" : ''}`, scope ? [id, scope.owner, scope.tenantId] : [id]);
+    const result = await this.pool.query(`SELECT state FROM aeeis_runs WHERE id=$1${scope ? " AND scan_owner=$2 AND scan_tenant_id=$3" : ''}`, scope ? [id, scope.owner, scope.tenantId] : [id]);
     if (!result.rows[0]) throw new NotFound('Unknown run');
     return openRun(result.rows[0].state);
   }
@@ -839,12 +846,12 @@ export class PostgresRunRepository implements RunRepository {
     if (afterSequence > 0) values.push(afterSequence);
     const cursorClause = afterSequence > 0 ? ' AND thread_sequence > $4' : '';
     if (limit !== undefined) values.push(limit);
-    const result = await this.pool.query<{ state: AgentRun }>(`SELECT state FROM aeeis_runs WHERE thread_id=$1 AND COALESCE(state->>'owner','owner')=$2 AND COALESCE(state->>'tenantId','local')=$3${cursorClause} ORDER BY thread_sequence ASC${limit === undefined ? '' : ` LIMIT $${values.length}`}`, values);
+    const result = await this.pool.query<{ state: AgentRun }>(`SELECT state FROM aeeis_runs WHERE thread_id=$1 AND scan_owner=$2 AND scan_tenant_id=$3${cursorClause} ORDER BY thread_sequence ASC${limit === undefined ? '' : ` LIMIT $${values.length}`}`, values);
     return openRuns(result.rows);
   }
   async latestRunByThread(id: string, scope?: Ownership): Promise<AgentRun | undefined> {
     const thread = await this.getThread(id, scope);
-    const result = await this.pool.query<{ state: AgentRun }>("SELECT state FROM aeeis_runs WHERE thread_id=$1 AND COALESCE(state->>'owner','owner')=$2 AND COALESCE(state->>'tenantId','local')=$3 ORDER BY thread_sequence DESC LIMIT 1", [id, thread.owner, thread.tenantId]);
+    const result = await this.pool.query<{ state: AgentRun }>("SELECT state FROM aeeis_runs WHERE thread_id=$1 AND scan_owner=$2 AND scan_tenant_id=$3 ORDER BY thread_sequence DESC LIMIT 1", [id, thread.owner, thread.tenantId]);
     return openMaybe(result.rows[0]?.state);
   }
   async createRunInThread(input: AgentRun, threadId: string, parentRunId?: string, scope?: Ownership, parentSnapshot?: string | number, followup?: ThreadFollowup): Promise<AgentRun> {
@@ -959,59 +966,67 @@ export class PostgresRunRepository implements RunRepository {
     validateCollectionLimit(limit);
     const values: unknown[] = scope ? [scope.owner, scope.tenantId] : [];
     if (limit !== undefined) values.push(limit);
-    const result = await this.pool.query(`SELECT state FROM aeeis_runs${scope ? " WHERE COALESCE(state->>'owner', 'owner')=$1 AND COALESCE(state->>'tenantId', 'local')=$2" : ''} ORDER BY updated_at DESC, id${limit === undefined ? '' : ` LIMIT $${values.length}`}`, values);
+    const result = await this.pool.query(`SELECT state FROM aeeis_runs${scope ? " WHERE scan_owner=$1 AND scan_tenant_id=$2" : ''} ORDER BY updated_at DESC, id${limit === undefined ? '' : ` LIMIT $${values.length}`}`, values);
     return openRuns(result.rows);
   }
   async listByTenant(tenantId: string, limit?: number): Promise<AgentRun[]> {
     validateCollectionLimit(limit);
     const values: unknown[] = [tenantId];
     if (limit !== undefined) values.push(limit);
-    const result = await this.pool.query<{ state: AgentRun }>(`SELECT state FROM aeeis_runs WHERE COALESCE(state->>'tenantId', 'local')=$1 ORDER BY updated_at DESC, id${limit === undefined ? '' : ` LIMIT $${values.length}`}`, values);
+    const result = await this.pool.query<{ state: AgentRun }>(`SELECT state FROM aeeis_runs WHERE scan_tenant_id=$1 ORDER BY updated_at DESC, id${limit === undefined ? '' : ` LIMIT $${values.length}`}`, values);
     return openRuns(result.rows);
   }
-  async page(scope: Ownership, limit: number, cursor?: string): Promise<RunPage> {
+  /** One page of the owner's Runs, or with `readableGoalIds` also the shared ones they may read, newest first. */
+  private async pageRows<Row extends pg.QueryResultRow>(select: string, scope: Ownership, limit: number, cursor: string | undefined, readableGoalIds: readonly string[] | undefined): Promise<{ rows: Array<Row & { id: string; updated_at: Date }>; nextCursor?: string }> {
     validateCollectionLimit(limit);
     const pageKey = decodePageKey(cursor);
     const values: unknown[] = [scope.owner, scope.tenantId];
-    const cursorClause = pageKey ? ` AND (updated_at < $3::timestamptz OR (updated_at = $3::timestamptz AND id > $4))` : '';
-    if (pageKey) values.push(pageKey.updatedAt, pageKey.id);
+    let visible = 'scan_owner=$1';
+    if (readableGoalIds) {
+      values.push([...new Set(readableGoalIds)]);
+      visible = `(scan_owner=$1 OR (COALESCE(state->>'goalId', '') = ANY($3::text[]) AND COALESCE(state->>'privacy', 'internal') IN ('public', 'internal')))`;
+    }
+    let after = '';
+    if (pageKey) {
+      values.push(pageKey.updatedAt, pageKey.id);
+      after = ` AND (updated_at < $${values.length - 1}::timestamptz OR (updated_at = $${values.length - 1}::timestamptz AND id > $${values.length}))`;
+    }
     values.push(limit + 1);
-    const result = await this.pool.query<{ state: AgentRun }>(
-      `SELECT state FROM aeeis_runs WHERE COALESCE(state->>'owner', 'owner')=$1 AND COALESCE(state->>'tenantId', 'local')=$2${cursorClause} ORDER BY updated_at DESC, id ASC LIMIT $${values.length}`,
-      values,
-    );
-    const hasMore = result.rows.length > limit;
-    const visible = hasMore ? result.rows.slice(0, limit) : result.rows;
-    return { runs: await openRuns(visible), ...(hasMore && visible.length ? { nextCursor: encodePageKey({ id: visible.at(-1)!.state.id, updatedAt: visible.at(-1)!.state.updatedAt }) } : {}) };
+    const result = await this.pool.query<Row & { id: string; updated_at: Date }>(
+      `SELECT id, updated_at, ${select} FROM aeeis_runs WHERE scan_tenant_id=$2 AND ${visible}${after} ORDER BY updated_at DESC, id ASC LIMIT $${values.length}`, values);
+    const rows = result.rows.slice(0, limit), last = rows.at(-1);
+    return { rows, ...(result.rows.length > limit && last ? { nextCursor: encodePageKey({ id: last.id, updatedAt: last.updated_at.toISOString() }) } : {}) };
+  }
+  async page(scope: Ownership, limit: number, cursor?: string): Promise<RunPage> {
+    const { rows, nextCursor } = await this.pageRows<{ state: AgentRun }>('state', scope, limit, cursor, undefined);
+    return { runs: await openRuns(rows), ...(nextCursor ? { nextCursor } : {}) };
   }
   async pageVisible(scope: Ownership, readableGoalIds: readonly string[], limit: number, cursor?: string): Promise<RunPage> {
-    validateCollectionLimit(limit);
-    const pageKey = decodePageKey(cursor);
-    const values: unknown[] = [scope.owner, scope.tenantId, [...new Set(readableGoalIds)]];
-    const cursorClause = pageKey ? ` AND (updated_at < $4::timestamptz OR (updated_at = $4::timestamptz AND id > $5))` : '';
-    if (pageKey) values.push(pageKey.updatedAt, pageKey.id);
-    values.push(limit + 1);
-    const result = await this.pool.query<{ state: AgentRun }>(
-      `SELECT state FROM aeeis_runs
-        WHERE COALESCE(state->>'tenantId', 'local')=$2
-          AND (
-            COALESCE(state->>'owner', 'owner')=$1
-            OR (
-              COALESCE(state->>'goalId', '') = ANY($3::text[])
-              AND COALESCE(state->>'privacy', 'internal') IN ('public', 'internal')
-            )
-          )${cursorClause}
-        ORDER BY updated_at DESC, id ASC LIMIT $${values.length}`,
-      values,
-    );
-    const hasMore = result.rows.length > limit;
-    const visible = hasMore ? result.rows.slice(0, limit) : result.rows;
-    return { runs: await openRuns(visible), ...(hasMore && visible.length ? { nextCursor: encodePageKey({ id: visible.at(-1)!.state.id, updatedAt: visible.at(-1)!.state.updatedAt }) } : {}) };
+    const { rows, nextCursor } = await this.pageRows<{ state: AgentRun }>('state', scope, limit, cursor, readableGoalIds);
+    return { runs: await openRuns(rows), ...(nextCursor ? { nextCursor } : {}) };
+  }
+  private readonly projections = new RunProjectionCache();
+  private async loadVersions(ids: string[]): Promise<Array<{ version: string; run: AgentRun }>> {
+    const result = await this.pool.query<{ version: string; state: unknown }>(`SELECT ${ROW_VERSION} AS version, state FROM aeeis_runs WHERE id = ANY($1::text[])`, [ids]);
+    return Promise.all(result.rows.map(async row => ({ version: row.version, run: await openRun(row.state) })));
+  }
+  async projected<T>(projection: RunProjection<T>, id: string, scope: Ownership): Promise<T> {
+    validateId(id);
+    const result = await this.pool.query<{ id: string; version: string }>(`SELECT id, ${ROW_VERSION} AS version FROM aeeis_runs WHERE id=$1 AND scan_owner=$2 AND scan_tenant_id=$3`, [id, scope.owner, scope.tenantId]);
+    const found = await this.projections.read(projection, result.rows, ids => this.loadVersions(ids));
+    if (!found.has(id)) throw new NotFound('Unknown run');
+    return found.get(id)!;
+  }
+  async projectedPage<T>(projection: RunProjection<T>, scope: Ownership, limit: number, cursor?: string, readableGoalIds?: readonly string[]): Promise<RunProjectionPage<T>> {
+    const { rows, nextCursor } = await this.pageRows<{ version: string }>(`${ROW_VERSION} AS version`, scope, limit, cursor, readableGoalIds);
+    const found = await this.projections.read(projection, rows, ids => this.loadVersions(ids));
+    // A Run deleted between the two reads is left out.
+    return { items: rows.flatMap(row => found.has(row.id) ? [found.get(row.id)!] : []), ...(nextCursor ? { nextCursor } : {}) };
   }
   async eventsPage(id: string, scope: Ownership, limit: number, cursor?: string): Promise<RunEventsPage> {
     validateId(id); validateCollectionLimit(limit);
     const afterSeq = decodeEventCursor(cursor);
-    const visibleRun = await this.pool.query('SELECT 1 FROM aeeis_runs WHERE id=$1 AND COALESCE(state->>\'owner\',\'owner\')=$2 AND COALESCE(state->>\'tenantId\',\'local\')=$3', [id, scope.owner, scope.tenantId]);
+    const visibleRun = await this.pool.query('SELECT 1 FROM aeeis_runs WHERE id=$1 AND scan_owner=$2 AND scan_tenant_id=$3', [id, scope.owner, scope.tenantId]);
     if (!visibleRun.rows[0]) throw new NotFound('Unknown run');
     const values: unknown[] = [id, scope.owner, scope.tenantId, afterSeq, limit + 1];
     const result = await this.pool.query<{ seq: number; event_id: string; type: string; at: string; data: Record<string, unknown> }>(
@@ -1148,6 +1163,8 @@ export class PostgresRunRepository implements RunRepository {
   async close(): Promise<void> { if (this.closed) return; this.closed = true; const entries = [...this.changeSubscribers.entries()]; await Promise.all(entries.map(([handler, subscription]) => this.stopChangeSubscription(handler, subscription))); await Promise.all([this.pool.end(), this.followupLockPool.end()]); }
 }
 
+/** The physical row version: every write of a Run's row makes another one, whoever wrote it and whatever it changed. */
+const ROW_VERSION = `(xmin::text || ':' || ctid::text)`;
 
 /** Columns the Run SQL filters on stay plain; everything else is sealed (see content-encryption.ts). */
 function runPlain(run: AgentRun): Record<string, unknown> {

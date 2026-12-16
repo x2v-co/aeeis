@@ -73,6 +73,7 @@ import { RoutineConflict, RoutineNotFound, RoutineRateLimitError, RoutineService
 import type { HermesDebateIngress } from '../hermes-debate-ingress.js';
 import { collaborationTriggerEventSchema, collaborationTriggerReconcileSchema, CollaborationTriggerNotFound, type CollaborationTriggerService } from '../collaboration-triggers.js';
 import { improvementSignalsForRun } from '../rsi-proposal-pump.js';
+import { projectRuns, type RunProjection, type RunProjectionPage } from './run-projections.js';
 import { synthesisAttempts, type DurableRsiProposalSynthesis } from '../rsi-proposal-synthesizer.js';
 import { ReminderConflict, ReminderNotFound, reminderRecurrenceSchema, type ReminderPump, type ReminderStatus, type ReminderStore } from '../reminders.js';
 import type { PrincipalDirectory } from '../security/principal-directory.js';
@@ -2246,16 +2247,7 @@ export function buildApp(options: Options) {
   app.get<{ Querystring: { limit?: string } }>('/api/evolution/signals', async request => {
     const limit = collectionLimit(request.query);
     const principal = principalOf(request);
-    const runs = await options.repository.list({ owner: principal.id, tenantId: principal.tenantId }, limit);
-    const signals = runs.flatMap(run => improvementSignalsForRun(run)).map(signal => ({
-      ...signal,
-      candidateId: runs.find(run => run.id === signal.runId)?.events.find(event => event.type === 'rsi.proposal.created' && event.data.signalId === signal.id)?.data.candidateId,
-      synthesis: (() => {
-        const run = runs.find(run => run.id === signal.runId)!;
-        const attempt = synthesisAttempts(run).find(item => item.signalId === signal.id);
-        return attempt ? { id: attempt.id, state: attempt.state, inputHash: attempt.inputHash, idempotencyKey: attempt.idempotencyKey, usage: attempt.usage, error: attempt.error ?? attempt.settlementError, settled: attempt.settled, hasProposal: Boolean(attempt.proposal) } : undefined;
-      })(),
-    }));
+    const signals = (await projectRuns(options.repository, runSignalsProjection, { owner: principal.id, tenantId: principal.tenantId }, limit)).flat();
     return limit === undefined ? signals : signals.slice(0, limit);
   });
   app.post<{ Params: { id: string } }>('/api/runs/:id/rsi-proposal-synthesis-reconcile', async request => {
@@ -2610,16 +2602,15 @@ export function buildApp(options: Options) {
     if (!options.brain || !options.brainStore) throw new Error('Brain is not configured');
     options.brain.deleteScope(request.params.scope, principalOf(request)); await options.brainStore.save(options.brain); return { status: 'deleted' };
   });
-  app.get<{ Querystring: { limit?: string } }>('/api/runs', async request => { const principal = principalOf(request); const limit = collectionLimit(request.query); const runs = await listReadableRuns(options.repository, options.domain, principal, limit); return runs.map(runSummary); });
+  app.get<{ Querystring: { limit?: string } }>('/api/runs', async request => {
+    const principal = principalOf(request); const limit = collectionLimit(request.query);
+    if (options.repository.projectedPage && limit !== undefined) return (await pageRunSummaries(options.repository, options.domain, principal, limit)).items;
+    return (await listReadableRuns(options.repository, options.domain, principal, limit)).map(runSummary);
+  });
   app.get<{ Querystring: { limit?: string; cursor?: string } }>('/api/runs/page', async request => {
     const principal = principalOf(request); const limit = cursorCollectionLimit(request.query);
     if (limit === undefined) throw new RangeError('limit is required for cursor pagination');
-    if (options.repository.page && (!options.domain || !(await options.domain.hasSharedReadableGoals(principal.id, principal.tenantId)))) {
-      const result = await options.repository.page({ owner: principal.id, tenantId: principal.tenantId }, limit, request.query.cursor);
-      return { items: result.runs.map(runSummary), ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}) };
-    }
-    const result = await pageReadableRuns(options.repository, options.domain, principal, limit, request.query.cursor);
-    return { items: result.runs.map(runSummary), ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}) };
+    return pageRunSummaries(options.repository, options.domain, principal, limit, request.query.cursor);
   });
   app.get<{ Params: { id: string }; Querystring: { limit?: string; cursor?: string } }>('/api/runs/:id/events', async request => {
     const eventsPage = options.repository.eventsPage;
@@ -3450,6 +3441,23 @@ function runSummary(run: AgentRun): Pick<AgentRun, 'id' | 'goal' | 'goalId' | 'd
   const inputRequest = runInputRequest(run);
   return { id: run.id, goal: run.goal, ...(run.goalId ? { goalId: run.goalId } : {}), ...(run.domainPlanId ? { domainPlanId: run.domainPlanId } : {}), ...(run.taskExecution ? { taskExecution: run.taskExecution } : {}), ...(run.followUpPlanId ? { followUpPlanId: run.followUpPlanId } : {}), status: run.status, updatedAt: run.updatedAt, ...(inputRequest ? { inputRequest } : {}), ...(run.lineage ? { lineage: run.lineage } : {}), ...(run.derivationBlocked ? { derivationBlocked: run.derivationBlocked } : {}), ...(run.archived && ARCHIVABLE_RUN_STATUSES.has(run.status) ? { archived: run.archived } : {}) };
 }
+const runSummaryProjection: RunProjection<ReturnType<typeof runSummary>> = { name: 'run-summary/1', project: runSummary };
+async function pageRunSummaries(repository: RunRepository, domain: AeeisService | undefined, principal: Principal, limit: number, cursor?: string): Promise<RunProjectionPage<ReturnType<typeof runSummary>>> {
+  const scope = { owner: principal.id, tenantId: principal.tenantId };
+  const shared = domain !== undefined && await domain.hasSharedReadableGoals(principal.id, principal.tenantId);
+  if (repository.projectedPage) return repository.projectedPage(runSummaryProjection, scope, limit, cursor, shared ? [...await domain.readableGoalIds(principal.id, principal.tenantId)] : undefined);
+  const result = repository.page && !shared ? await repository.page(scope, limit, cursor) : await pageReadableRuns(repository, domain, principal, limit, cursor);
+  return { items: result.runs.map(runSummary), ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}) };
+}
+/** A Run's improvement signals with the candidate and the synthesis attempt its own events record. */
+const runSignalsProjection = { name: 'run-improvement-signals/1', project: (run: AgentRun) => improvementSignalsForRun(run).map(signal => {
+  const attempt = synthesisAttempts(run).find(item => item.signalId === signal.id);
+  return {
+    ...signal,
+    candidateId: run.events.find(event => event.type === 'rsi.proposal.created' && event.data.signalId === signal.id)?.data.candidateId,
+    synthesis: attempt ? { id: attempt.id, state: attempt.state, inputHash: attempt.inputHash, idempotencyKey: attempt.idempotencyKey, usage: attempt.usage, error: attempt.error ?? attempt.settlementError, settled: attempt.settled, hasProposal: Boolean(attempt.proposal) } : undefined,
+  };
+}) };
 async function readableRunCandidates(repository: RunRepository, domain: AeeisService | undefined, principal: Principal): Promise<AgentRun[]> {
   const all = principal.roles.includes('operator')
     ? await repository.list(undefined)
