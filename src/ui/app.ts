@@ -18,6 +18,10 @@ type HumanStepKind = 'captcha' | 'sms' | 'app_confirm' | 'email' | 'other';
 const HUMAN_STEP_TITLES: Record<HumanStepKind, string> = { captcha: '网站要过一个人机验证', sms: '网站要短信验证码', app_confirm: '网站要你在手机 App 里确认', email: '网站要邮件里的验证码', other: '网站要人来做一步' };
 const HUMAN_STEP_WARNING = '画面是 Bot 正在用的那个登录浏览器。只在你认得的网站上做这一步；不要在里面输入别的网站的密码。你点的、输入的内容只送到这个浏览器，不会记下来。';
 /** A Run waiting for a person to do one step on a saved login's site, not for an answer (§5.5). */
+/** What the live view needs to know of the step a person is asked to do (credential vault §5.5). */
+interface HumanStepView { kind: HumanStepKind; label?: string; reason: string; requestedAt: string; expiresAt: string }
+/** The line of a sign-up card's reason that says why to look twice: outside text, or a Run started by something else. */
+function signUpCaution(reason: string): string | undefined { return reason.split('\n')[2]?.trim() || undefined; }
 function waitsForPerson(run: RunView): boolean { return run.status === 'needs_input' && run.humanStep?.status === 'waiting' && !run.question; }
 function credentialCardTitle(reason: string): string { return reason.split('\n')[0]!.trim() || '这个 Bot 想用你存的一个登录'; }
 
@@ -110,7 +114,7 @@ type ProjectPulseArtifact = {
   nextActions: ProjectPulseItem[];
   unknowns: ProjectPulseItem[];
 };
-interface ConversationTaskView { column?: string; autoColumn?: string; id: string; threadId: string; title: string; createdAt?: string; latestRunId?: string; runId?: string; pendingMessageId?: string; priority?: number; status: string; memory?: { originals: number; activeSummaries: number }; pendingApproval?: { planVersion: number; planHash: string; summary: string }; pendingQuestion?: { text: string }; takenOver?: { at: string }; pendingAction?: { kind: 'tool' | 'agent'; ref: string; reason: string; idempotencyKey: string; step?: string }; putDown?: true; handoff?: TaskHandoffView; machine?: { state: 'absent' | 'present' | 'released' | 'unknown'; ready: boolean }; execution?: { steps: Array<{ title: string; state: 'done' | 'current' | 'waiting' }>; evidence?: string[] }; failure?: string }
+interface ConversationTaskView { column?: string; autoColumn?: string; id: string; threadId: string; title: string; createdAt?: string; latestRunId?: string; runId?: string; pendingMessageId?: string; priority?: number; status: string; memory?: { originals: number; activeSummaries: number }; pendingApproval?: { planVersion: number; planHash: string; summary: string }; pendingQuestion?: { text: string }; takenOver?: { at: string }; pendingAction?: { kind: 'tool' | 'agent'; ref: string; reason: string; idempotencyKey: string; step?: string }; pendingHumanStep?: HumanStepView; putDown?: true; handoff?: TaskHandoffView; machine?: { state: 'absent' | 'present' | 'released' | 'unknown'; ready: boolean }; execution?: { steps: Array<{ title: string; state: 'done' | 'current' | 'waiting' }>; evidence?: string[] }; failure?: string }
 interface ConversationReply { text: string; artifactId: string; truncated?: true; partial?: true; pullRequest?: { number: number; url: string } }
 interface TaskHandoffView { offerId: string; from: string; to: string; toName: string; note?: string; state: 'suggested' | 'negotiating' | 'accepted' | 'declined' | 'blocked'; at: string; reason?: string; receiver?: { conversationId: string; taskId: string } }
 /** One line for a task's handoff to another Bot, in the owner's words. */
@@ -3618,6 +3622,7 @@ function citedTaskSignature(event: SessionEventSummary): string {
     latestRunId: task.latestRunId ?? '',
     approval: task.pendingApproval?.summary ?? '',
     question: task.pendingQuestion?.text ?? '',
+    humanStep: task.pendingHumanStep?.requestedAt ?? '',
     takenOver: task.takenOver?.at ?? '',
     steps: (task.execution?.steps ?? []).map(step => `${step.state}:${step.title}`),
     evidence: task.execution?.evidence ?? [],
@@ -4095,6 +4100,7 @@ function spendLine(run: RunView): string {
 }
 function stopLine(task: ConversationTaskView, decision: BoardDecision): string {
   if (task.pendingQuestion) return `停在这里：${task.pendingQuestion.text}`;
+  if (task.pendingHumanStep) return `停在这里：${HUMAN_STEP_TITLES[task.pendingHumanStep.kind] ?? HUMAN_STEP_TITLES.other}`;
   if (task.pendingApproval) return `停在批准：${task.pendingApproval.summary}`;
   const blocked = blockNoteCurrent(task.status, decision);
   if (blocked) return `阻塞：${blocked}`;
@@ -4979,6 +4985,7 @@ function appendHandoffCard(item: HTMLElement, event: SessionEventSummary, drafts
     extra.append(field, submit);
     item.append(extra);
   } else if (task.pendingQuestion) decision('question', '提问', `待回答：${task.pendingQuestion.text}`);
+  if (task.pendingHumanStep) decision('human-step', '需要你来一下', `${HUMAN_STEP_TITLES[task.pendingHumanStep.kind] ?? HUMAN_STEP_TITLES.other}（「${task.pendingHumanStep.label ?? '存下的登录'}」）。`);
   if (task.takenOver) decision('takeover', '人已接管', 'Bot 停下了，由人来做。做完后写一句说明交还，Bot 接着做。', '在工作台交还。');
   if (task.status === 'unknown' || task.status === 'waiting_external') decision('reconcile', '核查', task.status === 'unknown' ? '结果需要核查。' : '还在等外部回执。');
   if (task.status === 'failed' && !task.putDown) decision('blocked', '卡住', '这件工作失败了。先看原因，再决定是否重试。');
@@ -6656,7 +6663,7 @@ function taskActivity(task: ConversationTaskView): string {
   switch (task.status) {
     case 'preparing': case 'queued': case 'planning': return '正在起草计划。';
     case 'needs_approval': return task.pendingApproval ? '计划好了，点“开始”它就去做。' : `停在${at || '当前这一步'}，等你决定一个动作。`;
-    case 'needs_input': return `停在${at || '当前这一步'}，等你回答一个问题。`;
+    case 'needs_input': return task.pendingHumanStep ? `停在${at || '当前这一步'}，等你在网站上做一步。` : `停在${at || '当前这一步'}，等你回答一个问题。`;
     case 'running': return title ? `正在做${at}：${title}。` : '正在做。';
     case 'waiting_external': return `在等外部回执${at ? `（${at}）` : ''}。`;
     case 'reviewing': return '在复核结果。';
@@ -6754,9 +6761,11 @@ function conversationBotReply(answer: ConversationReply, runId: string, title: s
 function conversationDecisionCard(task: ConversationTaskView, answerDraft = ''): HTMLElement | undefined {
   const action = task.runId && task.status === 'needs_approval' ? task.pendingAction : undefined;
   const question = task.runId && task.status === 'needs_input' ? task.pendingQuestion : undefined;
-  if (!action && !question) return;
+  const humanStep = task.runId && task.status === 'needs_input' ? task.pendingHumanStep : undefined;
+  if (!action && !question && !humanStep) return;
   const card = element('section', '', 'decision-card');
   card.dataset.decisionTask = task.id;
+  if (humanStep) return humanStepCard(card, task, humanStep);
   card.dataset.kind = action ? 'action' : 'question';
   const head = element('div', '', 'decision-card-head');
   head.append(element('span', '需要你', 'decision-card-badge'));
@@ -6768,6 +6777,8 @@ function conversationDecisionCard(task: ConversationTaskView, answerDraft = ''):
     card.setAttribute('aria-label', `「${task.title}」想注册一个账号`);
     card.append(element('strong', credentialCardTitle(action.reason), 'decision-card-title'));
     card.append(element('p', SIGN_UP_NOTE, 'decision-card-note'));
+    const caution = signUpCaution(action.reason);
+    if (caution) card.append(element('p', caution, 'decision-card-reason'));
     const actions = element('div', '', 'decision-card-actions');
     const approve = dashboardButton('批准', () => decideConversationAction(task, 'once'));
     approve.className = 'decision-primary'; approve.dataset.cardDecision = 'once';
@@ -6830,6 +6841,38 @@ function conversationDecisionCard(task: ConversationTaskView, answerDraft = ''):
   const actions = element('div', '', 'decision-card-actions'); actions.append(submit);
   card.append(field, actions);
   return card;
+}
+/** §5.5 in the chat: the same card the Run page shows. The title is fixed; the Bot's own words are marked as unchecked. */
+function humanStepCard(card: HTMLElement, task: ConversationTaskView, step: HumanStepView): HTMLElement {
+  card.dataset.kind = 'human-step';
+  card.setAttribute('aria-label', `「${task.title}」需要你在网站上做一步`);
+  const head = element('div', '', 'decision-card-head');
+  head.append(element('span', '需要你', 'decision-card-badge'), element('span', `「${step.label ?? '存下的登录'}」`, 'decision-card-step'));
+  card.append(head, element('strong', HUMAN_STEP_TITLES[step.kind] ?? HUMAN_STEP_TITLES.other, 'decision-card-title'));
+  if (step.reason) card.append(element('p', `Bot 说的，没有核实：${step.reason}`, 'decision-card-reason'));
+  card.append(element('p', `${HUMAN_STEP_WARNING} ${new Date(step.expiresAt).toLocaleString()} 前没人处理，Bot 会不用它接着做。`, 'decision-card-note'));
+  const command = (_action: string, body?: unknown) => finishConversationHumanStep(task, body);
+  // `button`, not `dashboardButton`: a live view that cannot be opened says why instead of doing nothing.
+  const open = button('去处理', async () => openLiveViewer(task.runId!, step, command));
+  open.type = 'button'; open.className = 'decision-primary'; open.dataset.humanStep = 'open';
+  const decline = button('不处理', () => finishConversationHumanStep(task, { decision: 'declined' }));
+  decline.type = 'button'; decline.dataset.humanStep = 'declined';
+  const actions = element('div', '', 'decision-card-actions');
+  actions.append(open, decline);
+  card.append(actions);
+  return card;
+}
+/** Sends 好了 or 不处理 for a step answered from the chat. Not dropped while the chat is busy: the person has done the step. */
+async function finishConversationHumanStep(task: ConversationTaskView, body: unknown): Promise<void> {
+  const epoch = conversationEpoch, runId = task.runId!;
+  await api(`/runs/${encodeURIComponent(runId)}/human-step`, body);
+  if (epoch !== conversationEpoch) return;
+  await refreshConversation(false, true);
+  if (epoch !== conversationEpoch) return;
+  if (currentId === runId) await refresh();
+  if (epoch !== conversationEpoch) return;
+  $('conversation-status').textContent = (body as { decision?: string }).decision === 'done' ? `好了，「${task.title}」接着做。` : `没处理，「${task.title}」会不用它接着做。`;
+  $('conversation-error').textContent = '';
 }
 async function decideConversationAction(task: ConversationTaskView, decision: 'once' | 'always' | 'deny' | 'block'): Promise<void> {
   const action = task.pendingAction;
@@ -10820,6 +10863,8 @@ function renderRunDecision(run: RunView): void {
       item.append(element('small', '想注册一个账号'), element('strong', credentialCardTitle(pendingAction.reason)));
       reviewGrid.append(item);
       reviewTasks.append(element('p', SIGN_UP_NOTE, 'muted'));
+      const caution = signUpCaution(pendingAction.reason);
+      if (caution) reviewTasks.append(element('p', caution));
       if (!readOnlyShare && run.canEdit !== false) {
         const decide = (decision: 'once' | 'deny') => () => command('approve-action', { idempotencyKey: pendingAction.idempotencyKey, decision });
         const approve = button('批准', decide('once'));
@@ -12271,7 +12316,7 @@ $('channel-noise-form')?.addEventListener('submit', event => {
  * Credential vault §5.5: the login browser's picture, and the person's clicks and keys sent back to it. The picture is
  * refreshed a few times a second; nothing of it is kept. 好了 lets the Run go on; the site's login is kept if it worked.
  */
-async function openLiveViewer(runId: string, step: NonNullable<RunView['humanStep']>, command: (action: string, body?: unknown) => Promise<void>): Promise<void> {
+async function openLiveViewer(runId: string, step: Pick<HumanStepView, 'kind' | 'label'>, command: (action: string, body?: unknown) => Promise<void>): Promise<void> {
   document.querySelector('.live-viewer')?.remove();
   const { token } = await api<{ token: string }>(`/runs/${encodeURIComponent(runId)}/live/open`, {});
   /** Undefined when the API had nothing newer than `since` (204). */
@@ -12303,12 +12348,26 @@ async function openLiveViewer(runId: string, step: NonNullable<RunView['humanSte
   let closed = false;
   const close = () => { closed = true; overlay.remove(); };
   const send = (events: unknown[]) => live('input', { events }).catch(error => { status.textContent = errorMessage(error); });
-  const done = button('好了', async () => { close(); await command('human-step', { decision: 'done' }); });
-  done.className = 'decision-primary';
+  let codeBox = false;
+  const finish = async () => { close(); await command('human-step', { decision: 'done' }); };
+  // A code box still on the page: the Bot going on may close it, and the code with it. Asked once, in the viewer.
+  const unfinished = element('div', '', 'live-viewer-unfinished');
+  unfinished.hidden = true; unfinished.setAttribute('role', 'alert');
+  const back = button('回去填', async () => { unfinished.hidden = true; typing.focus(); });
+  back.className = 'decision-primary'; back.dataset.liveUnfinished = 'back';
+  const anyway = button('已经做完了', finish);
+  anyway.dataset.liveUnfinished = 'done';
+  const choices = element('div', '', 'live-viewer-actions'); choices.append(back, anyway);
+  unfinished.append(element('p', '页面上还有一个填验证码的框。先填好并在页面上提交，再点「好了」：Bot 接着做时这个框可能会关掉，验证码就要重新收。'), choices);
+  const done = button('好了', async () => {
+    if (!codeBox) return finish();
+    unfinished.hidden = false; back.focus();
+  });
+  done.className = 'decision-primary'; done.dataset.liveDone = 'done';
   const decline = button('不处理', async () => { close(); await command('human-step', { decision: 'declined' }); });
   const later = button('先关掉', async () => close());
   actions.append(done, decline, later);
-  panel.append(head, address, screen, typing, note, status, actions);
+  panel.append(head, address, screen, typing, note, status, unfinished, actions);
   overlay.append(panel);
   document.body.append(overlay);
   let size = { width: 1280, height: 800 };
@@ -12331,13 +12390,18 @@ async function openLiveViewer(runId: string, step: NonNullable<RunView['humanSte
   let shown = '';
   while (!closed && document.body.contains(overlay)) {
     try {
-      const seen = await live<{ frame?: { frame: string; url: string; width: number; height: number; at: string }; finished?: { signedIn: boolean } }>('frame', undefined, shown || undefined);
+      const seen = await live<{ frame?: { frame: string; url: string; width: number; height: number; at: string; codeBox?: true; left?: { host: string; refused: boolean } }; finished?: { signedIn: boolean } }>('frame', undefined, shown || undefined);
       if (!seen) { /* The picture on screen is still the latest. */ }
       else if (seen.frame && seen.frame.at !== shown) {
         shown = seen.frame.at; size = { width: seen.frame.width, height: seen.frame.height };
         screen.src = `data:image/jpeg;base64,${seen.frame.frame}`;
         address.textContent = seen.frame.url;
-        status.textContent = '';
+        codeBox = seen.frame.codeBox === true;
+        if (!codeBox) unfinished.hidden = true;
+        const left = seen.frame.left;
+        status.textContent = !left ? '' : left.refused
+          ? `这个登录不能打开 ${left.host}，画面留在（或退回）原来的网站。换一种方式做，或者点「不处理」。`
+          : `${left.host} 没打开，画面已退回原来的页面。可以再试一次。`;
       } else if (!seen.frame) status.textContent = '登录浏览器还没送来画面，稍等几秒…';
     } catch (error) {
       status.textContent = errorMessage(error);

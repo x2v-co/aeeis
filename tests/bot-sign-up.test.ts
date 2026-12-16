@@ -262,7 +262,7 @@ describe('the engine before a sign-up goes out (§5.6)', () => {
     { action: 'new_credential', label: 'Example', username: 'bot-demo@example.org', selector: '#password' },
     { action: 'click', selector: '[type=submit]' },
   ] };
-  function harness(executionReview?: 'auto' | 'yolo') {
+  function harness(executionReview?: 'auto' | 'yolo', lookFirst = false) {
     const repository = new InMemoryRunRepository();
     const vault: RunCredentialPort = { listForRun: vi.fn(async () => []), check: vi.fn(async () => ({ ok: true as const, via: 'signing_up' as const })), grant: vi.fn() as any };
     const invoke = vi.fn<ToolGateway['invoke']>(async request => ({
@@ -279,7 +279,8 @@ describe('the engine before a sign-up goes out (§5.6)', () => {
       if (request.system.includes('Independently review')) return { value: { verdict: 'accepted', summary: 'Checked' } };
       const observations = input.observations as unknown[];
       seen.push(observations);
-      if (!input.executionBudget.finalOnly && observations.length === 0) return { value: { type: 'capability', toolId: 'browser', toolVersion: '3', purpose: 'Sign up', input: SIGN_UP } };
+      if (lookFirst && observations.length === 0) return { value: { type: 'capability', toolId: 'browser', toolVersion: '3', purpose: 'Look', input: { session: 'new', url: 'https://signup.example.com/', steps: [] } } };
+      if (!input.executionBudget.finalOnly && observations.length === (lookFirst ? 1 : 0)) return { value: { type: 'capability', toolId: 'browser', toolVersion: '3', purpose: 'Sign up', input: SIGN_UP } };
       const refs = (input.availableEvidenceRefs as string[]).slice(0, 1);
       return { value: { type: 'finish', title: 'Account', content: `Done. ${refs.length ? `[${refs[0]}]` : ''}`, evidenceRefs: refs, limitations: refs.length ? [] : ['No account'] } };
     });
@@ -329,6 +330,24 @@ describe('the engine before a sign-up goes out (§5.6)', () => {
     const done = await repository.get(run.id);
     expect(done.actionApproval).toMatchObject({ ref: 'signup:signup.example.com', status: 'approved', decision: 'once' });
     expect(JSON.stringify(done.actionPolicy)).not.toContain('signup:');
+  });
+
+  it.each([undefined, 'auto'] as const)('asks once, not twice, after outside text entered the Run, and says so on that card (%s)', async review => {
+    const { repository, invoke, create, settle } = harness(review, true);
+    const run = await create();
+    const refs: string[] = [];
+    const stopped = await settle(run.id, ref => { refs.push(ref); return ref.startsWith('signup:') ? undefined : 'once'; });
+    expect(stopped.status).toBe('needs_approval');
+    expect(refs.filter(ref => ref.startsWith('signup:'))).toEqual(['signup:signup.example.com']);
+    const waiting = (await repository.get(run.id)).actionApproval!;
+    expect(waiting.reason.split('\n')[0]).toBe('这个 Bot 想在 signup.example.com 注册账号 bot-demo@example.org');
+    expect(waiting.reason.split('\n')[2]).toContain('读过外面来的文字');
+    expect(invoke).toHaveBeenCalledTimes(1);
+    // One yes sends this call: no general 「browser」 card before or after it.
+    const result = await settle(run.id, () => 'once');
+    expect(result).toMatchObject({ status: 'succeeded', cards: ['signup:signup.example.com'] });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect((await repository.get(run.id)).events.filter(item => item.type === 'action.approval_requested')).toHaveLength(1);
   });
 
   it('tells the Bot when the owner says no, and sends nothing', async () => {

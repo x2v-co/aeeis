@@ -74,9 +74,17 @@ export function signUpOf(toolId: string, input: unknown): { host: string; userna
   try { host = typeof url === 'string' ? new URL(url).host : ''; } catch { host = ''; }
   return { host: host || '这个网站', username: String(step.username ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 100) };
 }
+/**
+ * Why a sign-up is asked about with extra care: the Run was started by something else, or took in outside text, which
+ * may have steered the Bot. Said on the sign-up card itself, so the same call is not asked about twice.
+ */
+export const SIGN_UP_CAUTION = {
+  external: '这个 Run 不是你直接发起的。先核对网站和用户名，再批准。',
+  untrusted: '这个 Run 读过外面来的文字，它可能影响了 Bot 的做法。先核对网站和用户名，再批准。',
+} as const;
 /** The card's words. The username is the model's, shown as given, so the owner sees what will go to the site. */
-export function signUpReason(signUp: { host: string; username: string }): string {
-  return `这个 Bot 想在 ${signUp.host} 注册账号${signUp.username ? ` ${signUp.username}` : ''}\n密码由登录浏览器生成，存进你的「密码与登录」，Bot 和模型都看不到。批准只给这一次注册。`;
+export function signUpReason(signUp: { host: string; username: string }, caution?: string): string {
+  return `这个 Bot 想在 ${signUp.host} 注册账号${signUp.username ? ` ${signUp.username}` : ''}\n密码由登录浏览器生成，存进你的「密码与登录」，Bot 和模型都看不到。批准只给这一次注册。${caution ? `\n${caution}` : ''}`;
 }
 
 export function credentialRef(id: string): string { return `${CREDENTIAL_REF_PREFIX}${id}`; }

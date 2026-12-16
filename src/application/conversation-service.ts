@@ -271,12 +271,18 @@ function pendingQuestion(run: { status: string; question?: { text?: string } } |
   if (!text) return;
   return { text: text.length > 2000 ? `${text.slice(0, 2000)}…` : text };
 }
+/** Credential vault §5.5: the step on a site the Run waits for a person to do. The card's title comes from `kind`; `reason` is the Bot's own words. */
+function pendingHumanStep(run: AgentRun): { kind: NonNullable<AgentRun['humanStep']>['kind']; label?: string; reason: string; requestedAt: string; expiresAt: string } | undefined {
+  const step = run.humanStep;
+  if (run.status !== 'needs_input' || run.question || step?.status !== 'waiting') return;
+  return { kind: step.kind, ...(step.label ? { label: step.label } : {}), reason: step.reason, requestedAt: step.requestedAt, expiresAt: step.expiresAt };
+}
 /** Everything a chat or a task board shows of a task's Run. Reading it does not load the Run again while it is unchanged. */
 interface TaskRunView {
   id: string; revision: number; status: AgentRun['status']; updatedAt: string; boundary: number;
   /** The newest event that ends a put-down; 0 when there is none. */
   putDownEndSeq: number;
-  memory?: ReturnType<typeof taskMemory>; approval?: ReturnType<typeof pendingApproval>; question?: ReturnType<typeof pendingQuestion>; action?: ReturnType<typeof pendingAction>;
+  memory?: ReturnType<typeof taskMemory>; approval?: ReturnType<typeof pendingApproval>; question?: ReturnType<typeof pendingQuestion>; action?: ReturnType<typeof pendingAction>; humanStep?: ReturnType<typeof pendingHumanStep>;
   takenOver?: { at: string }; execution?: ReturnType<typeof executionView>; failure?: string | undefined;
   delivery?: { planSummary?: string; artifactTitles?: string[] }; reply?: ReturnType<typeof runReply>;
 }
@@ -288,7 +294,7 @@ const taskRunProjection: RunProjection<TaskRunView> = { name: 'conversation-task
   return {
     id: run.id, revision: run.revision, status: run.status, updatedAt: run.updatedAt, boundary: runBoardBoundary(run),
     putDownEndSeq: run.events.reduce((last, item) => PUT_DOWN_ENDS.has(item.type) ? Math.max(last, item.seq) : last, 0),
-    memory: taskMemory(run), approval: pendingApproval(run), question: pendingQuestion(run), action: pendingAction(run),
+    memory: taskMemory(run), approval: pendingApproval(run), question: pendingQuestion(run), action: pendingAction(run), humanStep: pendingHumanStep(run),
     ...(run.takeover && run.status === 'paused' ? { takenOver: { at: run.takeover.at } } : {}), execution: executionView(run), failure: refused ? modelAccountNotice(refused) : undefined,
     ...(run.status === 'succeeded' ? { delivery: { ...(summary ? { planSummary: summary } : {}), ...(artifactTitles.length ? { artifactTitles } : {}) } } : {}), reply: runReply(run),
   };
@@ -538,14 +544,14 @@ export class ConversationService implements LifeThreadInbox {
           return { run: undefined, task: { ...readable, status: 'unreadable' } };
         }
       }
-      const { memory, approval, question, action, takenOver, execution, failure } = run ?? {};
+      const { memory, approval, question, action, humanStep, takenOver, execution, failure } = run ?? {};
       let machine: ReturnType<typeof machineView> | undefined;
       if (this.machines && task.latestRunId) {
         try { machine = machineView(await this.machines(task.latestRunId)); }
         catch { machine = { state: 'unknown', ready: false }; }
       }
       const { putDownRun: _putDownRun, ...stored } = task;
-      return { run, task: { ...stored, ...(putDown(task, run) ? { putDown: true as const } : {}), sourceId: conversation.messages.find(message => message.route.taskIds.includes(task.id))?.id ?? task.id, status: run?.status ?? (task.pendingMessageId ? 'preparing' : 'discussion'), ...(run ? { runId: run.id, runRevision: run.revision, runBoundary: run.boundary } : {}), ...(memory ? { memory } : {}), ...(approval ? { pendingApproval: approval } : {}), ...(question ? { pendingQuestion: question } : {}), ...(action ? { pendingAction: action } : {}), ...(takenOver ? { takenOver } : {}), ...(machine ? { machine } : {}), ...(execution ? { execution } : {}), ...(failure ? { failure } : {}) } };
+      return { run, task: { ...stored, ...(putDown(task, run) ? { putDown: true as const } : {}), sourceId: conversation.messages.find(message => message.route.taskIds.includes(task.id))?.id ?? task.id, status: run?.status ?? (task.pendingMessageId ? 'preparing' : 'discussion'), ...(run ? { runId: run.id, runRevision: run.revision, runBoundary: run.boundary } : {}), ...(memory ? { memory } : {}), ...(approval ? { pendingApproval: approval } : {}), ...(question ? { pendingQuestion: question } : {}), ...(action ? { pendingAction: action } : {}), ...(humanStep ? { pendingHumanStep: humanStep } : {}), ...(takenOver ? { takenOver } : {}), ...(machine ? { machine } : {}), ...(execution ? { execution } : {}), ...(failure ? { failure } : {}) } };
     }));
     const tasks = loaded.map(item => item.task);
     const replies = owner ? await this.messageReplies(conversation, scope, loaded.map(item => item.run)) : new Map<string, NonNullable<ReturnType<typeof runReply>>>();

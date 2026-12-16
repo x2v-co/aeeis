@@ -1542,6 +1542,15 @@ describe('single-entry conversation routing', () => {
     const answeredTask = afterAnswer.tasks.find((item: { id: string }) => item.id === aId);
     expect(answeredTask.status).toBe('running');
     expect(answeredTask.pendingQuestion).toBeUndefined();
+    // Credential vault §5.5: a step the Run waits for a person to do on a site reaches the chat, without the ids the page does not need.
+    await f.repository.mutate(runId, run => {
+      run.status = 'needs_input';
+      run.humanStep = { status: 'waiting', credentialId: `cred_${'a'.repeat(32)}`, label: '公司邮箱', kind: 'sms', reason: '短信发到主人手机了', requestedAt: run.createdAt, expiresAt: '2030-01-01T00:00:00.000Z', taskId: 'work' } as any;
+    });
+    const asking = (await f.fresh(entry.id)).tasks.find((item: { id: string }) => item.id === aId);
+    expect(asking.pendingHumanStep).toEqual({ kind: 'sms', label: '公司邮箱', reason: '短信发到主人手机了', requestedAt: expect.any(String), expiresAt: '2030-01-01T00:00:00.000Z' });
+    await f.repository.mutate(runId, run => { run.humanStep = { ...run.humanStep!, status: 'done' }; run.status = 'running'; });
+    expect((await f.fresh(entry.id)).tasks.find((item: { id: string }) => item.id === aId).pendingHumanStep).toBeUndefined();
     expect((await f.repository.get(runId)).answers).toEqual([expect.objectContaining({ answer: '预算 11 元' })]);
     await f.repository.mutate(runId, run => { run.steps = [{ taskId: 'work', status: 'running', attempts: 1, observations: [] }]; });
     const taken = await f.app.inject({ method: 'POST', url: `/api/runs/${runId}/takeover`, headers: f.headers, payload: {} });

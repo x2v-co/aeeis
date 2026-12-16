@@ -39,7 +39,7 @@ import type { CandidateRunner, IndependentEvaluator } from '../collaboration.js'
 import type { DebateRecord } from '../collaboration-service.js';
 import { externalBudgetSchema, modelBudgetSchema, requestSchema } from './contracts.js';
 import { projectRunGraphs } from './graphs.js';
-import { explainRun } from './explanation.js';
+import { explainRun, HUMAN_STEP_TITLES } from './explanation.js';
 import { AeeisConflict, AeeisNotFound, AeeisService } from '../application/aeeis-service.js';
 import { publicThreadRunSchema, ThreadService } from '../application/thread-service.js';
 import { ConversationService, ReplayablePreparationError } from '../application/conversation-service.js';
@@ -1850,8 +1850,8 @@ export function buildApp(options: Options) {
     const runs = (await options.repository.list(scope, 200)).filter(run => run.status === 'needs_approval' || run.status === 'needs_input');
     const messages: PushMessage[] = runs.map(run => ({
       kind: run.status === 'needs_approval' ? 'approval' : 'question', key: `run:${run.id}:${run.status}`, url: `/runs/${run.id}`,
-      title: `${run.status === 'needs_approval' ? '等你批准' : '等你回答'}：${clip(run.goal, 60)}`,
-      body: clip(run.status === 'needs_input' ? run.question?.text ?? 'Bot 需要一条补充信息才能继续。' : run.plans.at(-1)?.summary ?? '计划等你批准后才会执行。', 160),
+      title: `${run.status === 'needs_approval' ? '等你批准' : run.humanStep?.status === 'waiting' && !run.question ? '等你来一下' : '等你回答'}：${clip(run.goal, 60)}`,
+      body: clip(run.status === 'needs_input' ? run.question?.text ?? (run.humanStep?.status === 'waiting' ? `${HUMAN_STEP_TITLES[run.humanStep.kind]}，打开后点「去处理」。` : undefined) ?? 'Bot 需要一条补充信息才能继续。' : run.plans.at(-1)?.summary ?? '计划等你批准后才会执行。', 160),
     }));
     // A derivation chain the depth limit stopped needs a person to decide
     // whether to start it again by hand.
