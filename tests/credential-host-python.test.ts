@@ -344,8 +344,8 @@ print(json.dumps([opened({'signUp': egress}), opened({'signUp': egress, 'credent
 `, null);
     expect(reached).toEqual([
       { hosts: ['*.example.com'], signUp: true, held: true, credential: false },
-      { hosts: ['*.example.com', 'signup.example.com', 'static.example.net'], signUp: true, held: false, credential: true },
-      { hosts: ['signup.example.com', 'static.example.net'], signUp: false, held: false, credential: true },
+      { hosts: ['*.example.com', 'challenges.cloudflare.com', 'signup.example.com', 'static.example.net'], signUp: true, held: false, credential: true },
+      { hosts: ['challenges.cloudflare.com', 'signup.example.com', 'static.example.net'], signUp: false, held: false, credential: true },
     ]);
   });
 
@@ -615,6 +615,69 @@ login_browser.PROTOCOL_OUT.write(json.dumps({
     expect(out.asks).toContain('{"action":"ask_human","kind":"captcha"');
     expect(out.asks).toContain('不要点它');
     expect(out.none).toEqual({});
+  });
+});
+
+describe('a bot check that cannot be reached (§5.5)', () => {
+  it('is named instead of asking a person, until it loads or another page opens', () => {
+    const out = py(`
+import login_browser, page_text
+class Page:
+    main_frame, url = 'main', 'https://site.test/'
+    def __init__(self): self.frames, self.on_ = ['main'], {}
+    def on(self, name, call): self.on_[name] = call
+    def evaluate(self, script, name=None): return False
+class Request:
+    def __init__(self, url, kind='script', failure='net::ERR_TUNNEL_CONNECTION_FAILED', frame='main'): self.url, self.resource_type, self.failure, self.frame = url, kind, failure, frame
+    def is_navigation_request(self): return self.resource_type == 'document'
+CF = 'https://challenges.cloudflare.com/turnstile/v0/api.js'
+def after(*events):
+    page = Page()
+    refused = page_text.RefusedChecks(page)
+    for name, request in events: page.on_[name](request)
+    return refused.name()
+b = login_browser.LoginBrowser()
+b.credential = {'id': 'cred_x', 'origins': ['https://site.test', 'https://site.test:8443'], 'auxiliaryHosts': ['cdn.test']}
+b.page = Page()
+before = b.bot_check()
+b.refused_checks = page_text.RefusedChecks(b.page)
+b.page.on_['requestfailed'](Request('https://js.hcaptcha.com/1/api.js'))
+login_browser.PROTOCOL_OUT.write(json.dumps({
+    'named': [after(('requestfailed', Request(CF))), after(('requestfailed', Request('https://www.google.com/recaptcha/api2/anchor?k=x', 'document', frame='child')))],
+    'not': [after(('requestfailed', Request(CF, failure='net::ERR_ABORTED'))), after(('requestfailed', Request(CF, 'image'))), after(('requestfailed', Request('https://challenges.cloudflare.com.evil.test/a.js'))),
+        after(('requestfailed', Request(CF)), ('requestfinished', Request(CF))), after(('requestfailed', Request(CF)), ('request', Request('https://site.test/next', 'document')))],
+    'kept': after(('requestfailed', Request(CF)), ('request', Request('https://ads.test/', 'document', frame='child'))),
+    'before': before, 'note': b.bot_check()['botCheck'], 'hosts': b.credential_hosts()}))
+`, null);
+    expect(out.named).toEqual(['Cloudflare', 'reCAPTCHA']);
+    expect(out.not).toEqual(['', '', '', '', '']);
+    expect(out.kept).toBe('Cloudflare');
+    expect(out.before).toEqual({});
+    expect(out.note).toContain('hCaptcha');
+    expect(out.note).toContain('不要调用 ask_human');
+    // Every saved login reaches Cloudflare's check, and no other host is added.
+    expect(out.hosts).toEqual([['cdn.test', 'challenges.cloudflare.com', 'site.test'], ['site.test:8443']]);
+  });
+
+  it('says at once that a new login browser has no page open, instead of waiting for a selector on it', () => {
+    const out = py(`
+import login_browser
+class Page:
+    url = 'about:blank'
+    def click(self, selector): raise AssertionError('clicked')
+b = login_browser.LoginBrowser()
+b.page = Page()
+b.recheck = lambda: None
+b.made = lambda: {}
+b.view = lambda screenshot: {}
+b.bot_check = lambda: {}
+class PlaywrightError(Exception): pass
+b.blocked, b.password_typed = {}, False
+steps = [{'action': 'click', 'selector': '#go'}]
+login_browser.PROTOCOL_OUT.write(json.dumps(b._browse({'steps': steps}, steps, None, {}, None, PlaywrightError)))
+`, null);
+    expect(out).toMatchObject({ retry: true });
+    expect(out.error).toContain('带上 url');
   });
 });
 

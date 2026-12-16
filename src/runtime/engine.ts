@@ -172,6 +172,21 @@ function gateExternalAction(current: AgentRun, live: Step, candidate: ActionCand
   return verdict;
 }
 /**
+ * The arguments inside {"input": "<JSON object>"}, for a tool that would refuse that "input" as unknown;
+ * otherwise undefined. The tool still checks them like any others.
+ */
+function unwrappedInput(input: unknown, schema: unknown): Record<string, unknown> | undefined {
+  const { properties, additionalProperties } = (schema ?? {}) as { properties?: unknown; additionalProperties?: unknown };
+  if (additionalProperties !== false || !properties || typeof properties !== 'object' || Object.hasOwn(properties, 'input')) return undefined;
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).join() !== 'input') return undefined;
+  const inner = (input as { input: unknown }).input;
+  if (typeof inner !== 'string') return undefined;
+  try {
+    const value: unknown = JSON.parse(inner);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  } catch { return undefined; }
+}
+/**
  * The approved tool a capability call means: the exact id and version when approved, else the only approved version of
  * that id (a wrong version is a slip). Undefined when the id is not approved, or several versions are and none matches.
  */
@@ -3363,15 +3378,20 @@ export class AgentEngine {
           // saved-login test Run of 2026-12-14/15): run the approved version, the only one this Run may use, and note it.
           event(current, 'tool.version_corrected', { taskId: node.id, toolId: decision.toolId, requestedVersion: String(decision.toolVersion ?? '').slice(0, 100), toolVersion: approved.version });
         }
+        // Arguments sent as {"input": "<their JSON>"}: the same slip of form (saved-login test Runs of 2026-12-16). Taken
+        // out before anyone is asked, so that the owner approves the call that runs.
+        const unwrapped = unwrappedInput(decision.input, approved.inputSchema);
+        const input = unwrapped ?? decision.input;
+        if (unwrapped) event(current, 'tool.input_unwrapped', { taskId: node.id, toolId: decision.toolId, toolVersion: approved.version });
         const modelCall = current.calls.at(-1)!;
         current.pendingTool = {
           toolId: decision.toolId, toolVersion: approved.version, taskId: node.id, purpose: decision.purpose,
-          input: decision.input, capabilityGrant: 'run:' + current.id + ':' + decision.toolId, idempotencyKey: current.id + ':' + modelCall.id + ':' + decision.toolId,
+          input, capabilityGrant: 'run:' + current.id + ':' + decision.toolId, idempotencyKey: current.id + ':' + modelCall.id + ':' + decision.toolId,
           timeoutMs: 60_000, requestedAt: now(),
         };
         event(current, 'tool.requested', { taskId: node.id, toolId: decision.toolId, toolVersion: approved.version, idempotencyKey: current.pendingTool.idempotencyKey });
-        const outward = this.tools?.outwardAction?.(decision.toolId, decision.input);
-        const verdict = gateExternalAction(current, live, { kind: 'tool', id: decision.toolId, version: approved.version, capabilities: approved.capabilities, scope: outward?.scope }, { taskId: node.id, idempotencyKey: current.pendingTool.idempotencyKey, input: decision.input, summary: outward?.summary });
+        const outward = this.tools?.outwardAction?.(decision.toolId, input);
+        const verdict = gateExternalAction(current, live, { kind: 'tool', id: decision.toolId, version: approved.version, capabilities: approved.capabilities, scope: outward?.scope }, { taskId: node.id, idempotencyKey: current.pendingTool.idempotencyKey, input, summary: outward?.summary });
         if (verdict.decision === 'refuse') {
           delete current.pendingTool;
           this.assertRecoverableFailureBudget(current, node.id, 'External tool was refused by the owner action policy');

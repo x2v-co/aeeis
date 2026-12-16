@@ -121,7 +121,10 @@ def page_note(url, title, text, bot_check=''):
 PAGE_NOTE_TEXT = 1200
 
 
-def plain_bot_check(page):
+def plain_bot_check(page, refused=None):
+    blocked = refused.name() if refused else ''
+    if blocked:
+        return page_text.refused_check_note(blocked, '它挡住要看的内容时，换一个来源，或者停下来如实告诉主人是哪个验证连不上。')
     name = page_text.bot_check(page)
     return name and page_text.bot_check_note(name, '这个浏览器里请不了人，只有存下的登录（session）可以。它挡住要看的内容时，换一个来源，或者停下来如实告诉主人。')
 
@@ -178,6 +181,7 @@ def browse(args, timeout):
         try:
             page = browser.new_page(viewport={'width': args.get('width', 1280), 'height': args.get('height', 800)})
             page.set_default_timeout(min(deadline_ms, 30000))
+            refused = page_text.RefusedChecks(page)
             page.on('console', lambda message: console.append({'type': message.type, 'text': message.text[:500]}) if message.type in ('error', 'warning') and len(console) < 50 else None)
             page.on('pageerror', lambda error: console.append({'type': 'pageerror', 'text': str(error)[:500]}) if len(console) < 50 else None)
             page.on('requestfailed', lambda request: failures.append({'url': request.url[:300], 'error': (request.failure or '')[:200]}) if len(failures) < 50 else None)
@@ -200,7 +204,7 @@ def browse(args, timeout):
             except PlaywrightError as error:
                 # A short look only: the step already used its time, and a page still loading must not hold the call longer.
                 try:
-                    where = page_note(page.url, page.title(), page_text.compose(*page_text.split_dialogs(page, page.inner_text('body', timeout=2000)), PAGE_NOTE_TEXT * 2), plain_bot_check(page))
+                    where = page_note(page.url, page.title(), page_text.compose(*page_text.split_dialogs(page, page.inner_text('body', timeout=2000)), PAGE_NOTE_TEXT * 2), plain_bot_check(page, refused))
                 except PlaywrightError:
                     where = page_note(page.url, '', '')
                 first = str(error).split('\n')[0]
@@ -210,7 +214,7 @@ def browse(args, timeout):
             page_text.settled_bot_check(page)
             result = {'url': page.url, 'title': page.title()[:300], 'status': response.status if response else None,
                 'text': page_text.compose(*page_text.split_dialogs(page, page.inner_text('body'))) if page.query_selector('body') else '', 'console': console, 'networkErrors': failures}
-            check = plain_bot_check(page)
+            check = plain_bot_check(page, refused)
             if check:
                 result['botCheck'] = check
             result['layout'] = page.evaluate('({ viewportWidth: window.innerWidth, pageWidth: document.documentElement.scrollWidth })')

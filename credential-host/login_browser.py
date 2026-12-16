@@ -77,6 +77,9 @@ EMPTY_PAGE_POLL_MS = 250
 # Reading the page at the end of a call, retries and waits included, keeps to this: what CALL_BUDGET_MS leaves of the
 # call's 60 s (less the sandbox's 5 s margin), with a little room for the screenshot and the reply.
 READ_BUDGET_MS = 6000
+# A saved login's browser reaches its own sites, their helper hosts, and this: without it a bot check is a blank space
+# nobody can do (toolkit.fun, 2026-12-16). Serves Cloudflare's checks and nothing a page could be sent to by others.
+BOT_CHECK_HOSTS = frozenset({'challenges.cloudflare.com'})
 # Cookies every visit changes (analytics, bot checks): they say nothing about a login.
 NOT_LOGIN_COOKIE = re.compile(r'^(_ga|_gid|_gat|_gcl|_fbp|_fbc|__cf|cf_|_cfuvid|hm_|_clck|_clsk|_hj|__utm|_uet|_tt_|ttwid|_ym)', re.I)
 # Cookies a site sets, and may renew on every response, for anyone: no evidence that a sign-up worked (section 5.6). Whole
@@ -215,6 +218,7 @@ class LoginBrowser:
         self.proxy = None
         self.credential = None
         self.table = vault_checks.RedactionTable()
+        self.refused_checks = None
         self.filled = []  # element handles typed into, painted over in screenshots
         self.restored = False
         self.signed_in = False  # this browser is signed in: a saved login restored, or a sign-in that worked
@@ -266,12 +270,13 @@ class LoginBrowser:
         self.context.route('**/*', self._route)
         self.page = self.context.new_page()
         self.page.set_default_timeout(STEP_TIMEOUT_MS)
+        self.refused_checks = page_text.RefusedChecks(self.page)
         return {'ok': True, 'restored': self.restored}
 
     def credential_hosts(self):
-        """The credential's sites (with their own ports) and the hosts they need."""
+        """The credential's sites (with their own ports), the hosts they need, and the bot check a person may have to do."""
         sites = [vault_checks.urlsplit(origin) for origin in self.credential['origins']]
-        hosts = sorted({site.hostname for site in sites} | set(self.credential.get('auxiliaryHosts', [])))
+        hosts = sorted({site.hostname for site in sites} | set(self.credential.get('auxiliaryHosts', [])) | BOT_CHECK_HOSTS)
         ports = sorted({f'{site.hostname}:{site.port}' for site in sites if site.port and site.port != 443})
         return hosts, ports
 
@@ -573,6 +578,10 @@ class LoginBrowser:
         self.call_deadline = time.monotonic() + CALL_BUDGET_MS / 1000
         try:
             self.recheck()
+            if not url and self.page.url == 'about:blank' and not any(step.get('action') == 'ask_human' for step in steps):
+                # A login browser left alone is closed, and the next call gets a new one. Waiting for a selector on its
+                # empty page took 30 s and the Run's last allowed failure (run_0d8b6471).
+                raise Refused('这个登录浏览器是新开的，还没有打开网页（放久了的会自动关掉，页面上做过的都没有了）。带上 url 重新打开，再做这些步骤', retry=True)
             if url:
                 rule = self.credential and vault_checks.is_blocked(self.credential['blockedPaths'], url, 'GET', self.credential['origins'])
                 if rule:
@@ -689,6 +698,9 @@ class LoginBrowser:
     def bot_check(self):
         """Says when a bot check stands on the page, and how to ask the person: the check's own words are in a frame the
         page text never has, so the Bot would go on blind (toolkit.fun, 2026-12-16)."""
+        refused = self.refused_checks.name() if self.refused_checks else ''
+        if refused:
+            return {'botCheck': page_text.refused_check_note(refused, '不要调用 ask_human。它挡住下一步时，停下来如实告诉主人是哪个验证连不上。')}
         name = page_text.bot_check(self.page)
         if not name:
             return {}

@@ -95,7 +95,7 @@ describe('runner.py browse with a saved login', () => {
 });
 
 /** The plain browser hands back only a step that did not fit the page; opening the page, a crash or a refused connection stays fatal. */
-function plainBrowse(failOn: 'goto' | 'click', message: string, botCheck = false) {
+function plainBrowse(failOn: 'goto' | 'click', message: string, botCheck: boolean | 'refused' = false) {
   const root = mkdtempSync(join(tmpdir(), 'aeeis-runner-'));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const code = `import json, sys, types
@@ -106,7 +106,8 @@ FAIL_ON, MESSAGE = ${JSON.stringify(failOn)}, ${JSON.stringify(message)}
 class Page:
     url = 'https://site.test/account?token=secret#x'
     def set_default_timeout(self, ms): pass
-    def on(self, *a): pass
+    def on(self, name, call):
+        if name == 'requestfailed' and ${botCheck === 'refused' ? 'True' : 'False'}: call(types.SimpleNamespace(url='https://js.hcaptcha.com/1/api.js', resource_type='script', failure='net::ERR_TUNNEL_CONNECTION_FAILED'))
     def goto(self, *a, **k):
         if FAIL_ON == 'goto': raise PlaywrightError(MESSAGE)
     def click(self, s):
@@ -127,7 +128,7 @@ sys.modules['playwright'] = types.ModuleType('playwright')
 sys.modules['playwright.sync_api'] = api
 import runner
 runner.ROOT = Path(${JSON.stringify(root)})
-if ${botCheck ? 'True' : 'False'}: runner.page_text.bot_check = lambda page: 'Cloudflare'
+if ${botCheck === true ? 'True' : 'False'}: runner.page_text.bot_check = lambda page: 'Cloudflare'
 try:
     runner.browse({'url': 'https://site.test/', 'steps': [{'action': 'click', 'selector': '#go'}]}, 30)
     print(json.dumps({'ok': True}))
@@ -152,6 +153,11 @@ describe('runner.py plain browse failures', () => {
   it('says when a bot check stands on the page of a step that missed', async () => {
     const answer = await plainBrowse('click', 'Timeout 30000ms exceeded waiting for #go', true);
     expect(answer.page).toMatch(/^https:\/\/site\.test\/account "Account"; 这一页上有人机验证（Cloudflare），还没通过。.*请不了人.*; text: Hello Sign in$/);
+  });
+
+  it('says when the bot check of that page cannot be reached', async () => {
+    const answer = await plainBrowse('click', 'Timeout 30000ms exceeded waiting for #go', 'refused');
+    expect(answer.page).toMatch(/^https:\/\/site\.test\/account "Account"; 这一页要用人机验证（hCaptcha），但这个浏览器连不上.*; text: Hello Sign in$/);
   });
 
   it('keeps a page that would not open, a refused connection or a closed browser fatal', async () => {
