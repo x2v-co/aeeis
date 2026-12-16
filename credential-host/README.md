@@ -43,10 +43,12 @@ API（`stack.env` 或 secrets）：
 每个登录浏览器一个容器（自己的 PID、网络、文件系统；不给 shell）：
 
 ```json
-["docker", "run", "--rm", "-i", "--network", "aeeis-login", "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
+["docker", "run", "--rm", "-i", "--log-driver", "none", "--network", "aeeis-login", "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
  "--read-only", "--tmpfs", "/tmp", "--tmpfs", "/home/login", "--memory=1g", "--pids-limit=256",
  "aeeis-credential-host", "/opt/aeeis/login_browser.py"]
 ```
+
+`--log-driver none` 不能省：登录浏览器用标准输出和 `host.py` 说话，人来处理时的画面、登录成功后要存的会话（cookie）都从这里过。Docker 默认会把标准输出写进宿主机的日志文件，直到容器删掉。
 
 这时 `host.py` 要能用 Docker（跑在 VM 上，或者容器里挂 Docker socket）。
 
