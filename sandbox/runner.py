@@ -14,6 +14,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import page_text  # noqa: E402
+
 ROOT = Path('/workspace')
 MAX_FILE = 8 * 1024 * 1024
 MAX_FILES = 1000
@@ -192,7 +195,7 @@ def browse(args, timeout):
             except PlaywrightError as error:
                 # A short look only: the step already used its time, and a page still loading must not hold the call longer.
                 try:
-                    where = page_note(page.url, page.title(), page.inner_text('body', timeout=2000)[:PAGE_NOTE_TEXT * 2])
+                    where = page_note(page.url, page.title(), page_text.compose(*page_text.split_dialogs(page, page.inner_text('body', timeout=2000)), PAGE_NOTE_TEXT * 2))
                 except PlaywrightError:
                     where = page_note(page.url, '', '')
                 first = str(error).split('\n')[0]
@@ -200,7 +203,7 @@ def browse(args, timeout):
                 wrong_step = not re.search(r'has been closed|Target closed|crashed|net::ERR_', first, re.IGNORECASE)
                 raise ToolError('Browser step failed: ' + first[:300], 'failed', {'console': console, 'networkErrors': failures}, 'invalid_input' if wrong_step else None, where or None)
             result = {'url': page.url, 'title': page.title()[:300], 'status': response.status if response else None,
-                'text': page.inner_text('body')[:4000] if page.query_selector('body') else '', 'console': console, 'networkErrors': failures}
+                'text': page_text.compose(*page_text.split_dialogs(page, page.inner_text('body'))) if page.query_selector('body') else '', 'console': console, 'networkErrors': failures}
             result['layout'] = page.evaluate('({ viewportWidth: window.innerWidth, pageWidth: document.documentElement.scrollWidth })')
             if args.get('screenshot', True):
                 directory = safe_path('artifacts/screenshots/.keep', parents=True).parent

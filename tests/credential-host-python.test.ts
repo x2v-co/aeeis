@@ -569,6 +569,68 @@ login_browser.PROTOCOL_OUT.write(json.dumps({'blank': blank, 'elsewhere': elsewh
   });
 });
 
+describe('open pop-ups come first in the text of a long page', () => {
+  it('keeps a pop-up at the end of a long page, gives it at most half, and leaves pages without one alone', () => {
+    const out = py(`
+import login_browser
+from page_text import compose, split_dialogs
+class Page:
+    def __init__(self, answer): self.answer = answer
+    def evaluate(self, script):
+        if isinstance(self.answer, Exception): raise self.answer
+        return self.answer
+def text(answer, body, limit=4000): return compose(*split_dialogs(Page(answer), body), limit)
+long = 'x' * 9000
+login_browser.PROTOCOL_OUT.write(json.dumps({
+    'login': text(['Log in or create an account'], long + 'Log in or create an account'),
+    'short': text(['Log in'], 'Home Log in'),
+    'alone': text(['Log in'], 'Log in'),
+    'banner': text(['c' * 9000], 'home ' * 1000 + 'c' * 9000),
+    'longOnShort': text(['c' * 3000], 'home' + 'c' * 3000),
+    'none': text([], long), 'odd': text(None, long), 'gone': text(Exception('Execution context was destroyed'), 'body')}))
+`, null);
+    expect(out.login).toMatch(/^\[页面上打开着的弹窗\]\nLog in or create an account\n\[弹窗后面的页面\]\nx+$/);
+    expect(out.login).toHaveLength(4000);
+    expect(out.short).toBe('[页面上打开着的弹窗]\nLog in\n[弹窗后面的页面]\nHome ');
+    expect(out.alone).toBe('[页面上打开着的弹窗]\nLog in');
+    // A long cookie banner does not push the page out.
+    expect(out.banner).toHaveLength(4000);
+    expect(out.banner.split('[弹窗后面的页面]\n')[1].length).toBeGreaterThan(1900);
+    expect(out.longOnShort).toContain('c'.repeat(3000));
+    expect(out.none).toBe('x'.repeat(4000));
+    expect(out.odd).toBe('x'.repeat(4000));
+    expect(out.gone).toBe('body');
+  });
+
+  it('hides a value in a pop-up before the cut, so no half of it gets out, and counts it once', () => {
+    const out = py(`
+import login_browser
+reports = []
+login_browser.ask = lambda m: reports.append(m['report']) or {'ok': True}
+secret = 'hunter2-secret-value'
+class Page:
+    url = 'https://site.test/'
+    dialog = ''
+    def wait_for_load_state(self, *a, **k): pass
+    def wait_for_timeout(self, ms): pass
+    def title(self): return 'Site'
+    def query_selector(self, s): return object()
+    def inner_text(self, s): return 'page ' * 2000 + self.dialog
+    def evaluate(self, script): return [self.dialog]
+b = login_browser.LoginBrowser()
+b.table.add('Test site', secret)
+b.page = Page()
+views = []
+# The value starts just before the place where the pop-up's half ends, at every offset.
+for before in range(1950, 2000):
+    b.page.dialog = 'd' * before + secret + 'd' * 3000
+    views.append(b.view(False))
+login_browser.PROTOCOL_OUT.write(json.dumps({'leaks': sum('hunter2' in v['text'] for v in views), 'hidden': sorted({v['hidden'] for v in views}), 'long': max(len(v['text']) for v in views)}))
+`, null);
+    expect(out).toEqual({ leaks: 0, hidden: [1], long: 4000 });
+  });
+});
+
 describe('the login browser says which failed steps the Bot may correct (§5.2)', () => {
   it('marks a page with no login form, a missing box and a browser error for retry, never a refusal from the vault, nor anything after a password went in', () => {
     const out = py(`
