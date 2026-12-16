@@ -95,7 +95,7 @@ describe('runner.py browse with a saved login', () => {
 });
 
 /** The plain browser hands back only a step that did not fit the page; opening the page, a crash or a refused connection stays fatal. */
-function plainBrowse(failOn: 'goto' | 'click', message: string) {
+function plainBrowse(failOn: 'goto' | 'click', message: string, botCheck = false) {
   const root = mkdtempSync(join(tmpdir(), 'aeeis-runner-'));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const code = `import json, sys, types
@@ -127,6 +127,7 @@ sys.modules['playwright'] = types.ModuleType('playwright')
 sys.modules['playwright.sync_api'] = api
 import runner
 runner.ROOT = Path(${JSON.stringify(root)})
+if ${botCheck ? 'True' : 'False'}: runner.page_text.bot_check = lambda page: 'Cloudflare'
 try:
     runner.browse({'url': 'https://site.test/', 'steps': [{'action': 'click', 'selector': '#go'}]}, 30)
     print(json.dumps({'ok': True}))
@@ -146,6 +147,11 @@ describe('runner.py plain browse failures', () => {
     const answer = await plainBrowse('click', 'Timeout 30000ms exceeded waiting for #go');
     expect(answer).toEqual({ ok: false, code: 'invalid_input', error: 'Browser step failed: Timeout 30000ms exceeded waiting for #go',
       page: 'https://site.test/account "Account"; text: Hello Sign in' });
+  });
+
+  it('says when a bot check stands on the page of a step that missed', async () => {
+    const answer = await plainBrowse('click', 'Timeout 30000ms exceeded waiting for #go', true);
+    expect(answer.page).toMatch(/^https:\/\/site\.test\/account "Account"; 这一页上有人机验证（Cloudflare），还没通过。.*请不了人.*; text: Hello Sign in$/);
   });
 
   it('keeps a page that would not open, a refused connection or a closed browser fatal', async () => {

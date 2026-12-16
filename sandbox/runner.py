@@ -107,7 +107,7 @@ def command_env():
 CREDENTIAL_FORWARDER = os.environ.get('AEEIS_CREDENTIAL_FORWARDER', 'http://aeeis-proxy:3130')
 
 
-def page_note(url, title, text):
+def page_note(url, title, text, bot_check=''):
     """The page a failed step was on, for the Bot to choose its next step. It travels beside the error message, never in it:
     AEEIS judges the message by its words, and a page's own words (a "Privacy Policy" link) must not decide that.
     The address loses its query and fragment (they can hold sign-in codes); the text is a short excerpt."""
@@ -115,10 +115,15 @@ def page_note(url, title, text):
         return ''
     address = str(url).split('#', 1)[0].split('?', 1)[0][:200]
     excerpt = ' '.join(str(text or '').split())[:PAGE_NOTE_TEXT]
-    return f"{address} \"{str(title or '')[:100]}\"" + (f"; text: {excerpt}" if excerpt else '')
+    return f"{address} \"{str(title or '')[:100]}\"" + (f"; {bot_check}" if bot_check else '') + (f"; text: {excerpt}" if excerpt else '')
 
 
 PAGE_NOTE_TEXT = 1200
+
+
+def plain_bot_check(page):
+    name = page_text.bot_check(page)
+    return name and page_text.bot_check_note(name, '这个浏览器里请不了人，只有存下的登录（session）可以。它挡住要看的内容时，换一个来源，或者停下来如实告诉主人。')
 
 
 def browse_session(args, timeout):
@@ -142,9 +147,9 @@ def browse_session(args, timeout):
     except (urllib.error.URLError, OSError, ValueError) as error:
         raise ToolError(f'The credential forwarder is unreachable: {str(error)[:200]}')
     if 'result' not in answer:
-        details = {k: answer[k] for k in ('url', 'title', 'text', 'hidden') if k in answer}
+        details = {k: answer[k] for k in ('url', 'title', 'text', 'hidden', 'botCheck') if k in answer}
         raise ToolError('Login browser step failed: ' + str(answer.get('error', 'no result'))[:300], 'failed', details or None,
-            'invalid_input' if answer.get('retry') is True else None, page_note(answer.get('url'), answer.get('title'), answer.get('text')) or None)
+            'invalid_input' if answer.get('retry') is True else None, page_note(answer.get('url'), answer.get('title'), answer.get('text'), answer.get('botCheck')) or None)
     result = dict(answer['result'])
     shot = result.pop('screenshot', None)
     if shot and args.get('screenshot', True):
@@ -195,15 +200,19 @@ def browse(args, timeout):
             except PlaywrightError as error:
                 # A short look only: the step already used its time, and a page still loading must not hold the call longer.
                 try:
-                    where = page_note(page.url, page.title(), page_text.compose(*page_text.split_dialogs(page, page.inner_text('body', timeout=2000)), PAGE_NOTE_TEXT * 2))
+                    where = page_note(page.url, page.title(), page_text.compose(*page_text.split_dialogs(page, page.inner_text('body', timeout=2000)), PAGE_NOTE_TEXT * 2), plain_bot_check(page))
                 except PlaywrightError:
                     where = page_note(page.url, '', '')
                 first = str(error).split('\n')[0]
                 # A closed browser or a refused connection is not a wrong step: those stay fatal.
                 wrong_step = not re.search(r'has been closed|Target closed|crashed|net::ERR_', first, re.IGNORECASE)
                 raise ToolError('Browser step failed: ' + first[:300], 'failed', {'console': console, 'networkErrors': failures}, 'invalid_input' if wrong_step else None, where or None)
+            page_text.settled_bot_check(page)
             result = {'url': page.url, 'title': page.title()[:300], 'status': response.status if response else None,
                 'text': page_text.compose(*page_text.split_dialogs(page, page.inner_text('body'))) if page.query_selector('body') else '', 'console': console, 'networkErrors': failures}
+            check = plain_bot_check(page)
+            if check:
+                result['botCheck'] = check
             result['layout'] = page.evaluate('({ viewportWidth: window.innerWidth, pageWidth: document.documentElement.scrollWidth })')
             if args.get('screenshot', True):
                 directory = safe_path('artifacts/screenshots/.keep', parents=True).parent

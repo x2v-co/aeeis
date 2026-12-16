@@ -194,7 +194,7 @@ for line in sys.stdin:
         sys.stdout.write("not json\\n"); sys.stdout.flush()
     elif "noform" in m["url"]:
         ask({"need": "check"})
-        say({"error": "这个页面上没有登录框", "retry": True, "url": m["url"]})
+        say({"error": "这个页面上没有登录框", "retry": True, "botCheck": "这一页上有人机验证", "url": m["url"]})
     else:
         check = ask({"need": "check"})
         if not check.get("ok"):
@@ -485,7 +485,7 @@ print(json.dumps([opened({'signUp': egress}), opened({'signUp': egress, 'credent
     const { port, signer } = await harness(() => allowed);
     const pass = signer.sign(subject());
     const misfit = await post(port, '/browse', { session: credential, url: 'https://github.com/noform', steps: [{ action: 'sign_in' }] }, { 'x-aeeis-run-pass': pass });
-    expect(misfit).toEqual({ status: 200, body: { error: '这个页面上没有登录框', retry: true, url: 'https://github.com/noform' } });
+    expect(misfit).toEqual({ status: 200, body: { error: '这个页面上没有登录框', retry: true, url: 'https://github.com/noform', botCheck: '这一页上有人机验证' } });
     allowed = false;
     const revoked = await post(port, '/browse', { session: credential, url: 'https://github.com/noform', steps: [{ action: 'sign_in' }] }, { 'x-aeeis-run-pass': pass });
     expect(revoked.body).toMatchObject({ error: '这个页面上没有登录框', revoked: true });
@@ -566,6 +566,55 @@ login_browser.PROTOCOL_OUT.write(json.dumps({'blank': blank, 'elsewhere': elsewh
     expect(out.blank).toEqual(['', 3]);
     expect(out.elsewhere).toEqual(['', 3]);
     expect(out.readSeconds).toBeLessThan(1);
+  });
+});
+
+describe('a bot check on the page (§5.5)', () => {
+  it('names one that shows and is not passed, and leaves passed, hidden and look-alike ones alone', () => {
+    const out = py(`
+import login_browser, page_text
+class Element:
+    def __init__(self, src, visible, box): self.src, self.visible, self.box = src, visible, box
+    def get_attribute(self, name): return self.src
+    def is_visible(self): return self.visible
+    def bounding_box(self): return {'x': 0, 'y': 0, 'width': self.box[0], 'height': self.box[1]}
+class Frame:
+    def __init__(self, url, src=None, visible=True, box=(304, 78)): self.url, self.element = url, Element(src, visible, box)
+    def frame_element(self): return self.element
+class Page:
+    main_frame = 'main'
+    def __init__(self, *frames, passed=(), empty=False, clears=None):
+        self.frames, self.passed, self.empty, self.clears, self.waited = ['main', *frames], passed, empty, clears, 0
+    def evaluate(self, script, name=None): return list(self.passed) if name else self.empty
+    def wait_for_timeout(self, ms):
+        self.waited += 1
+        if self.clears and self.waited >= self.clears: self.frames = ['main']
+CF, RC = 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/x', 'https://www.google.com/recaptcha/api2/'
+check = page_text.bot_check
+clears, stays = Page(Frame(CF), clears=2), Page(Frame(CF))
+b = login_browser.LoginBrowser()
+b.page = stays
+without = b.bot_check()
+b.credential = {'id': 'cred_x', 'origins': []}
+asks = b.bot_check()
+b.page = Page()
+login_browser.PROTOCOL_OUT.write(json.dumps({
+    'shown': [check(Page(Frame(CF))), check(Page(Frame(RC + 'anchor?k=x&size=normal'))), check(Page(Frame(RC + 'bframe?k=x'))),
+        check(Page(Frame('https://newassets.hcaptcha.com/c'))), check(Page(Frame('chrome-error://chromewebdata/', RC + 'anchor?k=x'))), check(Page(empty=True)), check(Page(Frame(CF), passed=[False]))],
+    'not': [check(Page(Frame(CF), passed=[True])), check(Page(Frame(CF, visible=False))), check(Page(Frame(CF, box=(0, 0)))), check(Page(Frame(RC + 'anchor?k=x&size=invisible'))),
+        check(Page(Frame('https://challenges.cloudflare.com.evil.test/'))), check(Page(Frame('https://evil.test/?https://challenges.cloudflare.com/'))), check(object()), check(Page())],
+    'cleared': page_text.settled_bot_check(clears), 'stays': page_text.settled_bot_check(stays, 0), 'without': without['botCheck'], 'asks': asks['botCheck'], 'none': b.bot_check()}))
+`, null);
+    expect(out.shown).toEqual(['Cloudflare', 'reCAPTCHA', 'reCAPTCHA', 'hCaptcha', 'reCAPTCHA', 'Cloudflare', 'Cloudflare']);
+    expect(out.not).toEqual(['', '', '', '', '', '', '', '']);
+    expect(out.cleared).toBe('');
+    expect(out.stays).toBe('Cloudflare');
+    // Nobody can be asked before the account exists; after that the Bot is given the call to make.
+    expect(out.without).toContain('new_credential');
+    expect(out.without).not.toContain('ask_human');
+    expect(out.asks).toContain('{"action":"ask_human","kind":"captcha"');
+    expect(out.asks).toContain('不要点它');
+    expect(out.none).toEqual({});
   });
 });
 
