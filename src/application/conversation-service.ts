@@ -9,6 +9,7 @@ import type { Ownership, Principal } from '../security/principal.js';
 import { requestSchema, type AgentRun } from '../runtime/contracts.js';
 import { projectRunGraphs } from '../runtime/graphs.js';
 import { NotFound, type RunRepository } from '../runtime/repository.js';
+import { projectRun, type RunProjection } from '../runtime/run-projections.js';
 import { Conflict } from '../runtime/engine.js';
 import { modelAccountCode, modelAccountNotice } from '../runtime/model.js';
 import { ThreadConflict } from '../runtime/threads.js';
@@ -198,10 +199,10 @@ export interface LifePresence {
  * down means the failure it was put down for is no longer the one on screen. */
 const PUT_DOWN_ENDS = new Set(['run.retry_requested', 'plan.revision_requested', 'plan.repair_requested', 'plan.revised', 'run.resumed', 'run.reconciled', 'run.failed', 'run.partial']);
 /** Put down applies to the failure it was given for: the same Run, still failed, and neither reopened nor failed again since. */
-function putDown(task: { putDownRun?: { id: string; eventSeq: number } }, run: AgentRun | undefined): boolean {
+function putDown(task: { putDownRun?: { id: string; eventSeq: number } }, run: TaskRunView | undefined): boolean {
   const mark = task.putDownRun;
   if (!run || !mark || mark.id !== run.id || run.status !== 'failed') return false;
-  return !run.events.some(item => item.seq > mark.eventSeq && PUT_DOWN_ENDS.has(item.type));
+  return run.putDownEndSeq <= mark.eventSeq;
 }
 export function lifePresence(items: ReadonlyArray<{ id: string; title: string; status: string }>): LifePresence {
   const rank = (status: string) => status === 'needs_approval' || status === 'needs_input' || status === 'waiting_external' ? 0
@@ -270,6 +271,28 @@ function pendingQuestion(run: { status: string; question?: { text?: string } } |
   if (!text) return;
   return { text: text.length > 2000 ? `${text.slice(0, 2000)}…` : text };
 }
+/** Everything a chat or a task board shows of a task's Run. Reading it does not load the Run again while it is unchanged. */
+interface TaskRunView {
+  id: string; revision: number; status: AgentRun['status']; updatedAt: string; boundary: number;
+  /** The newest event that ends a put-down; 0 when there is none. */
+  putDownEndSeq: number;
+  memory?: ReturnType<typeof taskMemory>; approval?: ReturnType<typeof pendingApproval>; question?: ReturnType<typeof pendingQuestion>; action?: ReturnType<typeof pendingAction>;
+  takenOver?: { at: string }; execution?: ReturnType<typeof executionView>; failure?: string | undefined;
+  delivery?: { planSummary?: string; artifactTitles?: string[] }; reply?: ReturnType<typeof runReply>;
+}
+const taskRunProjection: RunProjection<TaskRunView> = { name: 'conversation-task/1', project: run => {
+  // Only reasons the owner can act on are shown; other failures stay in the workbench.
+  const refused = run.status === 'failed' ? modelAccountCode(run.error) : undefined;
+  const summary = run.plans.at(-1)?.summary.trim().slice(0, 240);
+  const artifactTitles = [...new Set(run.artifacts.map(item => item.title.trim()).filter(Boolean))].slice(0, 8).map(title => title.length > 80 ? `${title.slice(0, 79)}…` : title);
+  return {
+    id: run.id, revision: run.revision, status: run.status, updatedAt: run.updatedAt, boundary: runBoardBoundary(run),
+    putDownEndSeq: run.events.reduce((last, item) => PUT_DOWN_ENDS.has(item.type) ? Math.max(last, item.seq) : last, 0),
+    memory: taskMemory(run), approval: pendingApproval(run), question: pendingQuestion(run), action: pendingAction(run),
+    ...(run.takeover && run.status === 'paused' ? { takenOver: { at: run.takeover.at } } : {}), execution: executionView(run), failure: refused ? modelAccountNotice(refused) : undefined,
+    ...(run.status === 'succeeded' ? { delivery: { ...(summary ? { planSummary: summary } : {}), ...(artifactTitles.length ? { artifactTitles } : {}) } } : {}), reply: runReply(run),
+  };
+} };
 function taskMemory(run: { workingMemory?: { originals: readonly unknown[]; summaries: readonly { status: string }[] } } | undefined): { originals: number; activeSummaries: number } | undefined {
   const memory = run?.workingMemory;
   if (!memory) return;
@@ -477,7 +500,7 @@ export class ConversationService implements LifeThreadInbox {
       const items = await Promise.all(tasks.map(async task => {
         if (!task.latestRunId) return { id: task.id, title: task.title, status: task.pendingMessageId ? 'preparing' : 'discussion' };
         try {
-          const run = await this.runs.get(task.latestRunId, scope);
+          const run = await projectRun(this.runs, taskRunProjection, task.latestRunId, scope);
           // A failed task the owner put down no longer holds the Bot's status.
           return { id: task.id, title: task.title, status: putDown(task, run) ? 'put_down' : run.status };
         } catch (error) {
@@ -507,29 +530,22 @@ export class ConversationService implements LifeThreadInbox {
   private async view(conversation: Conversation, scope: Ownership, actor?: Principal) {
     const owner = this.ownerActor(actor, scope);
     const loaded = await Promise.all(conversation.tasks.map(async task => {
-      let run: AgentRun | undefined;
+      let run: TaskRunView | undefined;
       if (task.latestRunId) {
-        try { run = await this.runs.get(task.latestRunId, scope); }
+        try { run = await projectRun(this.runs, taskRunProjection, task.latestRunId, scope); }
         catch (error) {
           const { putDownRun: _hidden, ...readable } = task;
           return { run: undefined, task: { ...readable, status: 'unreadable' } };
         }
       }
-      const memory = taskMemory(run);
-      const approval = pendingApproval(run);
-      const question = pendingQuestion(run);
-      const action = pendingAction(run);
+      const { memory, approval, question, action, takenOver, execution, failure } = run ?? {};
       let machine: ReturnType<typeof machineView> | undefined;
       if (this.machines && task.latestRunId) {
         try { machine = machineView(await this.machines(task.latestRunId)); }
         catch { machine = { state: 'unknown', ready: false }; }
       }
-      const execution = executionView(run);
-      // Only reasons the owner can act on are shown; other failures stay in the workbench.
-      const refused = run?.status === 'failed' ? modelAccountCode(run.error) : undefined;
-      const failure = refused ? modelAccountNotice(refused) : undefined;
       const { putDownRun: _putDownRun, ...stored } = task;
-      return { run, task: { ...stored, ...(putDown(task, run) ? { putDown: true as const } : {}), sourceId: conversation.messages.find(message => message.route.taskIds.includes(task.id))?.id ?? task.id, status: run?.status ?? (task.pendingMessageId ? 'preparing' : 'discussion'), ...(run ? { runId: run.id, runRevision: run.revision, runBoundary: runBoardBoundary(run) } : {}), ...(memory ? { memory } : {}), ...(approval ? { pendingApproval: approval } : {}), ...(question ? { pendingQuestion: question } : {}), ...(action ? { pendingAction: action } : {}), ...(run?.takeover && run.status === 'paused' ? { takenOver: { at: run.takeover.at } } : {}), ...(machine ? { machine } : {}), ...(execution ? { execution } : {}), ...(failure ? { failure } : {}) } };
+      return { run, task: { ...stored, ...(putDown(task, run) ? { putDown: true as const } : {}), sourceId: conversation.messages.find(message => message.route.taskIds.includes(task.id))?.id ?? task.id, status: run?.status ?? (task.pendingMessageId ? 'preparing' : 'discussion'), ...(run ? { runId: run.id, runRevision: run.revision, runBoundary: run.boundary } : {}), ...(memory ? { memory } : {}), ...(approval ? { pendingApproval: approval } : {}), ...(question ? { pendingQuestion: question } : {}), ...(action ? { pendingAction: action } : {}), ...(takenOver ? { takenOver } : {}), ...(machine ? { machine } : {}), ...(execution ? { execution } : {}), ...(failure ? { failure } : {}) } };
     }));
     const tasks = loaded.map(item => item.task);
     const replies = owner ? await this.messageReplies(conversation, scope, loaded.map(item => item.run)) : new Map<string, NonNullable<ReturnType<typeof runReply>>>();
@@ -587,36 +603,34 @@ export class ConversationService implements LifeThreadInbox {
   }
   private async deliveryRun(conversation: Conversation, scope: Ownership): Promise<AgentRun | undefined> {
     const loaded = await Promise.all(conversation.tasks.map(async task => {
-      let run: AgentRun | undefined;
+      let run: TaskRunView | undefined;
       if (task.latestRunId) {
-        try { run = await this.runs.get(task.latestRunId, scope); }
+        try { run = await projectRun(this.runs, taskRunProjection, task.latestRunId, scope); }
         catch (error) { if (!(error instanceof NotFound)) throw error; }
       }
       return { task, run };
     }));
     const delivery = this.latestDelivery(loaded);
-    return loaded.find(item => item.run?.id === delivery?.runId)?.run;
+    return delivery ? this.runs.get(delivery.runId, scope) : undefined;
   }
-  private latestDelivery(loaded: Array<{ task: ConversationTask; run: AgentRun | undefined }>) {
-    const succeeded = loaded.filter((item): item is { task: ConversationTask; run: AgentRun } => item.run?.status === 'succeeded');
-    const latest = succeeded.reduce<{ task: ConversationTask; run: AgentRun } | undefined>((best, item) => !best || Date.parse(item.run.updatedAt) >= Date.parse(best.run.updatedAt) ? item : best, undefined);
+  private latestDelivery(loaded: Array<{ task: ConversationTask; run: TaskRunView | undefined }>) {
+    const succeeded = loaded.filter((item): item is { task: ConversationTask; run: TaskRunView } => item.run?.status === 'succeeded');
+    const latest = succeeded.reduce<{ task: ConversationTask; run: TaskRunView } | undefined>((best, item) => !best || Date.parse(item.run.updatedAt) >= Date.parse(best.run.updatedAt) ? item : best, undefined);
     if (!latest) return;
-    const summary = latest.run.plans.at(-1)?.summary.trim().slice(0, 240);
-    const artifactTitles = [...new Set(latest.run.artifacts.map(item => item.title.trim()).filter(Boolean))].slice(0, 8).map(title => title.length > 80 ? `${title.slice(0, 79)}…` : title);
-    return { taskId: latest.task.id, taskTitle: latest.task.title, runId: latest.run.id, ...(summary ? { planSummary: summary } : {}), ...(artifactTitles.length ? { artifactTitles } : {}) };
+    return { taskId: latest.task.id, taskTitle: latest.task.title, runId: latest.run.id, ...latest.run.delivery };
   }
   /** The answers of the latest Runs this conversation started, keyed by Run id, so each shows under the message that asked for it. */
-  private async messageReplies(conversation: Conversation, scope: Ownership, known: Array<AgentRun | undefined>) {
+  private async messageReplies(conversation: Conversation, scope: Ownership, known: Array<TaskRunView | undefined>) {
     const replies = new Map<string, NonNullable<ReturnType<typeof runReply>>>();
     const byId = new Map(known.flatMap(run => run ? [[run.id, run] as const] : []));
     const runIds = [...new Set(conversation.messages.slice(-100).flatMap(message => message.execution?.state === 'completed' ? [message.execution.runId] : []))].slice(-REPLY_RUNS);
     await Promise.all(runIds.map(async runId => {
       let run = byId.get(runId);
       if (!run) {
-        try { run = await this.runs.get(runId, scope); }
+        try { run = await projectRun(this.runs, taskRunProjection, runId, scope); }
         catch { return; }
       }
-      const reply = runReply(run);
+      const { reply } = run;
       if (reply) replies.set(runId, reply);
     }));
     return replies;

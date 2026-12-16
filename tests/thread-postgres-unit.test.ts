@@ -163,8 +163,8 @@ describe('PostgreSQL thread transaction boundary', () => {
     const { repository, query, thread } = fixture();
     await repository.listRunsByThread(thread.id, threadScope, 2);
     const [sql, values] = query.mock.calls.find(([sql]) => sql.includes('WHERE thread_id=$1'))!;
-    expect(sql).toContain("COALESCE(state->>'owner','owner')=$2");
-    expect(sql).toContain("COALESCE(state->>'tenantId','local')=$3");
+    expect(sql).toContain("scan_owner=$2");
+    expect(sql).toContain("scan_tenant_id=$3");
     expect(sql).toContain('ORDER BY thread_sequence ASC LIMIT $4');
     expect(values).toEqual([thread.id, threadScope.owner, threadScope.tenantId, 2]);
     await repository.close();
