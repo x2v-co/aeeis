@@ -1068,6 +1068,38 @@ describe('AEEIS runtime', () => {
     await repo.close();
   });
 
+  it('takes arguments out of an extra "input" wrapper before anyone is asked, only for a tool that has no "input"', async () => {
+    const repo = await repository();
+    const strict = { type: 'object', properties: { q: { type: 'string' } }, additionalProperties: false };
+    const runWith = async (inputSchema: unknown, input: unknown) => {
+      class Wrapping extends CapabilityFixture {
+        override async complete(request: ModelRequest) {
+          const answer = await super.complete(request);
+          const value = answer.value as { type?: string };
+          return value.type === 'capability' ? { value: { ...value, input } } : answer;
+        }
+      }
+      class Gateway extends CapabilityGateway {
+        override async listTools() { return [{ id: 'fixture.lookup', version: '1', capabilities: ['read'], inputSchema, outputSchema: {} }]; }
+      }
+      const tools = new Gateway();
+      const engine = new AgentEngine(repo, { model: new Wrapping(), tools });
+      const run = await engine.create({ goal: 'Check service status', allowedTools: ['fixture.lookup'], materials: [] });
+      await engine.advance(run.id);
+      const plan = (await repo.get(run.id)).plans[0]!;
+      await engine.command(run.id, 'approve', { planHash: plan.hash, planVersion: plan.version });
+      for (let i = 0; i < 20; i++) { const status = await engine.advance(run.id); if (status === 'succeeded' || status === 'failed') break; }
+      return { sent: tools.requests[0]?.input, noted: (await repo.get(run.id)).events.some(item => item.type === 'tool.input_unwrapped') };
+    };
+    expect(await runWith(strict, { input: '{"q":"x"}' })).toEqual({ sent: { q: 'x' }, noted: true });
+    // Left as they are: words, a list, a second key, a tool with its own "input", and a tool that takes unknown keys.
+    for (const input of [{ input: 'execute' }, { input: '[1]' }, { input: '{"q":"x"}', q: 'y' }]) expect(await runWith(strict, input)).toEqual({ sent: input, noted: false });
+    const wrapped = { input: '{"q":"x"}' };
+    expect(await runWith({ ...strict, properties: { input: { type: 'string' } } }, wrapped)).toEqual({ sent: wrapped, noted: false });
+    expect(await runWith({ type: 'object', properties: { q: {} } }, wrapped)).toEqual({ sent: wrapped, noted: false });
+    await repo.close();
+  });
+
   it('runs the exact version when two versions of a tool are approved, and guesses neither for a third', async () => {
     const repo = await repository();
     class TwoVersions extends CapabilityGateway {

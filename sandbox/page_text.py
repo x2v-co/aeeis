@@ -57,6 +57,15 @@ BOT_CHECKS = (
     ('DataDome', re.compile(r'^https://geo\.captcha-delivery\.com/'), ''),
 )
 BOT_CHECK_MIN_PX = 30
+# Where a check's own script or frame comes from. When one of these cannot be reached there is nothing to find on the
+# page: toolkit.fun leaves an empty box with no field in it (2026-12-16, a login browser that reached only the site).
+BOT_CHECK_SOURCES = (
+    ('Cloudflare', re.compile(r'^https://challenges\.cloudflare\.com/')),
+    ('reCAPTCHA', re.compile(r'^https://(?:www\.)?(?:google\.com|recaptcha\.net|gstatic\.com)/recaptcha/')),
+    ('hCaptcha', re.compile(r'^https://(?:[a-z0-9-]+\.)*hcaptcha\.com/')),
+    ('Arkose', re.compile(r'^https://(?:[a-z0-9-]+\.)+(?:arkoselabs|funcaptcha)\.com/')),
+    ('DataDome', re.compile(r'^https://(?:[a-z0-9-]+\.)*captcha-delivery\.com/')),
+)
 BOT_CHECK_SETTLE_MS = 5000
 BOT_CHECK_POLL_MS = 500
 # Whether each field of this name is filled in, never what is in it.
@@ -101,6 +110,45 @@ def bot_check(page):
         return ''
 
 
+class RefusedChecks:
+    """Which bot checks this page asked for and could not reach. Only the script or the frame itself counts, and only
+    while this page is open: a request the page gave up on itself says nothing."""
+
+    def __init__(self, page):
+        self.names = []
+        self.page = page
+        page.on('requestfailed', self._failed)
+        page.on('requestfinished', self._finished)
+        page.on('request', self._asked)
+
+    @staticmethod
+    def _source(request):
+        if request.resource_type not in ('script', 'document'):
+            return ''
+        return next((name for name, address in BOT_CHECK_SOURCES if address.match(request.url)), '')
+
+    def _failed(self, request):
+        name = self._source(request)
+        if name and 'ERR_ABORTED' not in (request.failure or '') and name not in self.names:
+            self.names.append(name)
+
+    def _finished(self, request):
+        name = self._source(request)
+        if name in self.names:
+            self.names.remove(name)
+
+    def _asked(self, request):
+        # Opening another page starts over. Not on 'framenavigated': a page that only changes its own address fires it too.
+        try:
+            if request.is_navigation_request() and request.frame == self.page.main_frame:
+                self.names.clear()
+        except Exception:
+            pass  # a frame not there yet is not the page itself
+
+    def name(self):
+        return self.names[0] if self.names else ''
+
+
 def settled_bot_check(page, most_ms=BOT_CHECK_SETTLE_MS):
     """bot_check, after giving one that passes by itself (「Verifying…」, 「Just a moment…」) up to `most_ms`."""
     deadline = time.monotonic() + min(most_ms, BOT_CHECK_SETTLE_MS) / 1000
@@ -110,6 +158,10 @@ def settled_bot_check(page, most_ms=BOT_CHECK_SETTLE_MS):
         if not name or left <= 0:
             return name
         page.wait_for_timeout(min(BOT_CHECK_POLL_MS, left))
+
+
+def refused_check_note(name, what_next):
+    return f'这一页要用人机验证（{name}），但这个浏览器连不上它的网址，验证画不出来，人也做不了。不要想办法绕过，也不要反复重试。{what_next}'
 
 
 def bot_check_note(name, what_next):
