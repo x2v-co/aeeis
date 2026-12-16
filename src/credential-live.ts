@@ -28,7 +28,13 @@ export const liveEventSchema = z.discriminatedUnion('type', [
 ]);
 export type LiveEvent = z.infer<typeof liveEventSchema>;
 
-export interface LiveFrame { frame: string; url: string; width: number; height: number; at: string }
+export interface LiveFrame {
+  frame: string; url: string; width: number; height: number; at: string;
+  /** A box for a code is still open: 好了 asks once more first. */
+  codeBox?: true;
+  /** A site the page could not open a moment ago; `refused` when this login may not go there. The page stayed or went back. */
+  left?: { host: string; refused: boolean };
+}
 
 interface Entry {
   credentialId: string;

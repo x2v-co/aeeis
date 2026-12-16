@@ -73,6 +73,9 @@ const bodies = {
     url: z.string().max(2000).optional(),
     width: z.number().int().min(1).max(4000).optional(),
     height: z.number().int().min(1).max(4000).optional(),
+    /** A box for a code is still open on the page; a site the page could not open (§5.5). Both only for the person's page. */
+    codeBox: z.boolean().optional(),
+    left: z.object({ host: z.string().min(1).max(253), refused: z.boolean() }).strict().optional(),
     finished: z.object({ signedIn: z.boolean() }).strict().optional(),
     /** When the host started holding the browser for the ask it is showing (ms since the epoch). */
     asked: z.number().int().positive().optional(),
@@ -216,7 +219,7 @@ export function registerCredentialHostRoutes(app: FastifyInstance, deps: Credent
       if (!step || step.credentialId !== body.credentialId || !recorded) { live.relay.forget(run.runId); return { end: 'declined' }; }
       if (step.status !== 'waiting') return { end: step.status, pass: live.renewPass(claims) };
       live.watchExpiry(claims, step.expiresAt);
-      const frame = body.frame && body.width && body.height ? { frame: body.frame, url: body.url ?? '', width: body.width, height: body.height } : undefined;
+      const frame = body.frame && body.width && body.height ? { frame: body.frame, url: body.url ?? '', width: body.width, height: body.height, ...(body.codeBox ? { codeBox: true as const } : {}), ...(body.left ? { left: body.left } : {}) } : undefined;
       // `step` names this wait, so the host can tell a new ask from the one it was showing.
       return { ...live.relay.fromHost(run.runId, body.credentialId, frame), step: step.requestedAt, pass: live.renewPass(claims) };
     } catch (error) { return failure(reply, error); }

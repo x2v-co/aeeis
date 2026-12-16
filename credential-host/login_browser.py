@@ -116,6 +116,12 @@ HUMAN_KINDS = ('captcha', 'sms', 'app_confirm', 'email', 'other')
 SIGN_UP_LABEL_MAX = 80
 SIGN_UP_HOSTS_MAX = 200
 HUMAN_REASON_MAX = 80
+# How long the person is told that the page could not open a site, and how often going back from its error page is tried.
+LEFT_SHOWN_SECONDS = 20
+RETURN_RETRY_SECONDS = 10
+# The words around a text box, to tell a code box a site gave no telling name (the same form asks for the code).
+BOX_AROUND_SCRIPT = "el => (el.closest('[role=dialog], dialog, form')?.innerText || '').slice(0, 600)"
+PLAIN_BOXES = 'input:not([type]), input[type=text], input[type=tel], input[type=number]'
 FRAME_QUALITY = 60
 MAX_INPUT_EVENTS = 50
 INPUT_KEY = re.compile(r'^[A-Za-z0-9]$|^(Enter|Tab|Backspace|Delete|Escape|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Home|End|PageUp|PageDown|Space)$')
@@ -231,6 +237,10 @@ class LoginBrowser:
         self.blocked = {}  # rule -> refusals this browse; the first is reported at once, the rest in one line at the end
         self.leaks_reported = set()  # (address, action, labels) already recorded, so an unchanged page is not counted twice
         self.human_from = None  # the page a person was asked to help on (section 5.5): where their login is judged from
+        self.with_person = False  # a person is on the page right now: it must not end on an error page they cannot leave
+        self.reachable = None  # the hosts the proxy lets through; None when egress checks are off (tests)
+        self.unopened = None  # {'host', 'refused', 'at'}: the last site the person's page could not open
+        self.return_at = 0.0  # time.monotonic() before which going back from an error page is not tried again
         # Section 5.6, a browser opened to sign up: {'from': the page the new password went in on (None before
         # new_credential), 'hosts': every host the pages loaded from}. None once the sign-up is recognised.
         self.sign_up = None
@@ -271,6 +281,7 @@ class LoginBrowser:
         self.page = self.context.new_page()
         self.page.set_default_timeout(STEP_TIMEOUT_MS)
         self.refused_checks = page_text.RefusedChecks(self.page)
+        self.page.on('requestfailed', self._page_failed)
         return {'ok': True, 'restored': self.restored}
 
     def credential_hosts(self):
@@ -284,6 +295,7 @@ class LoginBrowser:
         """Only these hosts, only public addresses (sandbox/proxy.py). None when egress checks are off (tests)."""
         if os.environ.get('AEEIS_LOGIN_EGRESS') == 'off':
             return None
+        self.reachable = [host.lower() for host in hosts]
         self.proxy = subprocess.Popen([sys.executable, '-I', '-u', PROXY], env={'PATH': os.environ.get('PATH', ''), 'AEEIS_EGRESS_HOSTS': ','.join(hosts),
             'AEEIS_EGRESS_HOST_PORTS': ','.join(ports), 'AEEIS_PROXY_PORT': str(PROXY_PORT)},
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -322,15 +334,62 @@ class LoginBrowser:
         if self.credential is None:
             route.continue_()
             return
+        # Section 5.5: a link to a site this browser may not open would leave the person on an error page with no way
+        # back, and lose the form they were in. Aborted like this, the page stays where it is.
+        leaving = self.with_person and self._is_page(request)
+        host = (vault_checks.urlsplit(request.url).hostname or '').lower()
+        if leaving and not self.reaches(host):
+            self.unopened = {'host': host, 'refused': True, 'at': time.monotonic()}
+            route.abort('aborted')
+            return
         rule = vault_checks.is_blocked(self.credential['blockedPaths'], request.url, request.method, self.credential['origins'])
         if rule:
             # A page polling a blocked address must not turn into one record and one round trip per request.
             self.blocked[rule] = self.blocked.get(rule, 0) + 1
             if self.blocked[rule] == 1:
                 self.report('path_denied', f'挡住的页面：{rule}', origin=vault_checks.origin_of(request.url))
-            route.abort('blockedbyclient')
+            if leaving:
+                self.unopened = {'host': host, 'refused': True, 'at': time.monotonic()}
+            route.abort('aborted' if leaving else 'blockedbyclient')
             return
+        if leaving:
+            self.unopened = None  # going somewhere else: what did not open before is no longer news
         route.continue_()
+
+    def _is_page(self, request):
+        """Whether this request opens a page in the tab the person sees (not a frame, a picture or a pop-up)."""
+        try:
+            return request.is_navigation_request() and request.frame == self.page.main_frame
+        except Exception:
+            return False
+
+    def reaches(self, host):
+        """The proxy's own rule (sandbox/proxy.py): a host on the list, or under a `*.` entry."""
+        if self.reachable is None:
+            return True
+        host = host.rstrip('.')
+        return any(host.endswith(rule[1:]) and host != rule[2:] if rule.startswith('*.') else host == rule for rule in self.reachable)
+
+    def _page_failed(self, request):
+        """A page that did not open while a person was there. A redirect to a blocked site ends here: only the proxy sees it."""
+        if not self.with_person or not self._is_page(request) or 'ERR_ABORTED' in str(request.failure or ''):
+            return
+        self.unopened = {'host': (vault_checks.urlsplit(request.url).hostname or '').lower(), 'refused': 'TUNNEL' in str(request.failure or ''), 'at': time.monotonic()}
+
+    def return_from_error(self):
+        """Takes the person back from Chromium's error page to the page before it, else to the page they were asked to help on."""
+        if not self.with_person or not self.page.url.startswith('chrome-error:') or time.monotonic() < self.return_at:
+            return
+        self.return_at = time.monotonic() + RETURN_RETRY_SECONDS
+        unopened = self.unopened  # going back opens a page too, and must not forget why
+        for go in (lambda: self.page.go_back(timeout=5000, wait_until='commit'), lambda: self.page.goto(self.human_from, timeout=5000, wait_until='commit')):
+            try:
+                go()
+            except Exception:
+                pass
+            self.unopened = unopened
+            if not self.page.url.startswith('chrome-error:'):
+                return
 
     def report_blocked(self):
         for rule, count in self.blocked.items():
@@ -569,6 +628,7 @@ class LoginBrowser:
         password_from = None
         self.blocked = {}
         self.password_typed = False
+        self.with_person = False  # the Bot is back: an address it cannot open fails as it always does
         try:
             return self._browse(message, steps, url, result, password_from, PlaywrightError)
         finally:
@@ -790,7 +850,7 @@ class LoginBrowser:
         try:
             if CONFIRM_PATH.search(vault_checks.urlsplit(self.page.url).path) or CONFIRM_WORDS.search(self.page.title() or ''):
                 return True
-            if any(box.is_visible() for box in self.page.query_selector_all(CODE_BOXES)) or sum(box.is_visible() for box in self.page.query_selector_all(DIGIT_BOXES)) >= 4:
+            if self.code_box():
                 return True
             for heading in self.page.query_selector_all('h1, h2, [role=heading]'):
                 if heading.is_visible() and CONFIRM_WORDS.search(' '.join((heading.inner_text() or '').split())):
@@ -816,6 +876,7 @@ class LoginBrowser:
         kind = step.get('kind') if step.get('kind') in HUMAN_KINDS else 'other'
         reason = re.sub(r'\s+', ' ', str(step.get('reason') or '')).strip()[:HUMAN_REASON_MAX]
         self.human_from = self.page.url
+        self.with_person, self.unopened, self.return_at = True, None, 0.0
         if self.before_login is None:
             self.before_login = self.context.cookies()
         result['askHuman'] = {'kind': kind, 'reason': self.table.redact(reason)[0]}
@@ -824,11 +885,32 @@ class LoginBrowser:
 
     def frame(self):
         """One picture of the page for the person helping (section 5.5), painted over where a value is, as the model's
-        screenshots are. Nothing else about the page goes out."""
+        screenshots are. Besides it only: whether a box for a code is still open, and a site the page could not open."""
+        self.return_from_error()
         size = self.page.viewport_size or {'width': 1280, 'height': 800}
         jpeg = self.painted(lambda: self.page.screenshot(type='jpeg', quality=FRAME_QUALITY))
         url, _ = self.table.redact(self.page.url)
-        return {'result': {'frame': base64.b64encode(jpeg).decode(), 'url': url[:2000], 'width': size['width'], 'height': size['height']}}
+        result = {'frame': base64.b64encode(jpeg).decode(), 'url': url[:2000], 'width': size['width'], 'height': size['height']}
+        if self.code_box_open():
+            result['codeBox'] = True
+        if self.unopened and self.unopened['host'] and time.monotonic() - self.unopened['at'] < LEFT_SHOWN_SECONDS:
+            result['left'] = {'host': self.unopened['host'][:253], 'refused': self.unopened['refused']}
+        return {'result': result}
+
+    def code_box(self):
+        """A box for a code by its own name, or a row of one-digit boxes."""
+        return any(box.is_visible() for box in self.page.query_selector_all(CODE_BOXES)) or sum(box.is_visible() for box in self.page.query_selector_all(DIGIT_BOXES)) >= 4
+
+    def code_box_open(self):
+        """Whether the page still shows a box for a code, so the person is warned before they say they are done. Also a box
+        with no telling name in a form or pop-up that talks about a code. A page that cannot be read is not warned about."""
+        try:
+            if self.code_box():
+                return True
+            return any(box.is_visible() and CONFIRM_WORDS.search(' '.join((box.evaluate(BOX_AROUND_SCRIPT) or '').split()))
+                for box in self.page.query_selector_all(PLAIN_BOXES)[:20])
+        except Exception:
+            return False
 
     def human_input(self, events):
         """Clicks, keys and text from the person, in order. Never recorded or sent anywhere. The page's requests still go
@@ -862,6 +944,7 @@ class LoginBrowser:
 
     def finish_human(self):
         """The person said they are done: if the site now shows them signed in, keep the login (section 5.4)."""
+        self.with_person = False
         try:
             self.page.wait_for_load_state('load', timeout=5000)
         except Exception:

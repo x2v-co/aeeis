@@ -54,7 +54,7 @@ import { isSourceReadTool, isSourceTool, isStructuredSourceTool, isPdfTool } fro
 import { boundedExecutorInput, boundedObservations, receiptsWithEarlierResults } from './prompt-context.js';
 /** Source reads in the reviewer's input keep their earlier budget; the larger observation budget is for web evidence. */
 const REVIEW_SOURCE_OBSERVATION_CHARS = 10_000;
-import { approvalReason, browserSession, credentialOfRef, credentialRef, credentialsGuidance, CREDENTIALS_LIST_TOOL, isSignUpRef, runUseContext, signUpOf, signUpReason, signUpRef, type RunCredentialPort } from './run-credentials.js';
+import { approvalReason, browserSession, credentialOfRef, credentialRef, credentialsGuidance, CREDENTIALS_LIST_TOOL, isSignUpRef, runUseContext, SIGN_UP_CAUTION, signUpOf, signUpReason, signUpRef, type RunCredentialPort } from './run-credentials.js';
 import type { RunUseContext } from '../credential-vault.js';
 import { acceptWorkingSummary, captureWorkingOriginals, compactionInput, compactionSystem, isContextTool, lookupWorkingMemory, memoryRecallGuidance, WorkingMemoryLookupRejected, manifestCurrent, newWorkingMemory, prepareWorkingManifest, workingMemoryGuidance, workingMemoryInput, workingObservations, workingDependencies, workingOriginalIds, WORKING_MEMORY_LIMITS, type WorkingManifest } from './working-memory.js';
 import { executionLimitReason, executionLimitsSchema, nodeModelCalls, runSourceReadUsage, sourceReadUsage, type ExecutionLimits } from './execution-limits.js';
@@ -152,6 +152,16 @@ function gateExternalAction(current: AgentRun, live: Step, candidate: ActionCand
   }
   if (verdict.decision === 'ask' || verdict.decision === 'judge') {
     const judging = verdict.decision === 'judge';
+    // §5.6: a call that signs up is asked about once, on the sign-up card. It names the site and the username, its yes is
+    // for this one call, and it says when outside text is why it is asked. signUpGate takes that same answer.
+    const signUp = !judging && current.credentials && candidate.kind === 'tool' ? signUpOf(candidate.id, pending.input) : undefined;
+    if (signUp) {
+      const ref = signUpRef(signUp.host), reason = signUpReason(signUp, verdict.rule === 'external' || verdict.rule === 'untrusted' ? SIGN_UP_CAUTION[verdict.rule] : undefined);
+      current.actionApproval = { status: 'pending', kind: 'tool', ref, taskId: pending.taskId, idempotencyKey: pending.idempotencyKey, inputHash: digest(pending.input ?? null), reason, requestedAt: now() };
+      current.status = 'needs_approval';
+      event(current, 'action.approval_requested', { taskId: pending.taskId, ref, idempotencyKey: pending.idempotencyKey, rule: verdict.rule, reason });
+      return verdict;
+    }
     current.actionApproval = {
       status: judging ? 'judging' : 'pending', kind: candidate.kind, ref, taskId: pending.taskId, idempotencyKey: pending.idempotencyKey,
       inputHash: digest(pending.input ?? null), reason: pending.summary ? `${verdict.reason}. It would ${pending.summary}` : verdict.reason, requestedAt: now(),

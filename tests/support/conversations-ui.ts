@@ -19,7 +19,7 @@ beforeAll(async () => {
   [html, css] = await Promise.all([readFile('public/index.html', 'utf8'), readFile('public/style.css', 'utf8')]);
 });
 afterEach(() => dom?.window.close());
-export const response = (data: unknown, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(data) });
+export const response = (data: unknown, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(data), json: async () => data });
 export const date = '2026-10-21T10:00:00Z';
 export const scope = JSON.stringify(['single-owner-local', 'local', 'owner']);
 export const runId = 'run_00000000-0000-4000-8000-000000000001';

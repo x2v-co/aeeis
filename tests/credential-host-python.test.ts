@@ -807,6 +807,81 @@ login_browser.PROTOCOL_OUT.write(json.dumps({k: {'error': v['error'], 'retry': v
 });
 
 describe('a person doing one step on the site (§5.5)', () => {
+  it('keeps the person on the page when a link goes to a site out of reach, goes back from an error page, and says where it was', () => {
+    const out = py(`
+import login_browser
+class Page:
+    url, main_frame, went = 'https://site.test/join', 'main', []
+    def go_back(self, **k): self.went.append('back')
+    def goto(self, url, **k): self.went.append(url); self.url = url
+class Request:
+    method, failure = 'GET', None
+    def __init__(self, url, page=True, frame='main', failure=None): self.url, self.page, self.frame, self.failure = url, page, frame, failure
+    def is_navigation_request(self): return self.page
+class Route:
+    def __init__(self, request): self.request, self.did = request, None
+    def abort(self, why): self.did = why
+    def continue_(self): self.did = 'continue'
+login_browser.ask = lambda m: {'ok': True}
+b = login_browser.LoginBrowser()
+b.page, b.human_from = Page(), 'https://site.test/join'
+b.credential = {'origins': ['https://site.test'], 'blockedPaths': ['/settings/tokens'], 'hasTotp': False}
+b.reachable = ['site.test', '*.help.test']
+def route(url, **k):
+    b.unopened, r = None, Route(Request(url, **k))
+    b._route(r)
+    return [r.did, b.unopened and b.unopened['host']]
+bot = [route('https://other.test/'), route('https://site.test/settings/tokens')]
+b.with_person = True
+person = [route('https://other.test/'), route('https://site.test/settings/tokens'), route('https://site.test/next'), route('https://a.help.test/'), route('https://help.test/'),
+    route('https://other.test/x.png', page=False), route('https://other.test/', frame='child')]
+def failed(url, failure):
+    b.unopened = None
+    b._page_failed(Request(url, failure=failure))
+    return b.unopened and [b.unopened['host'], b.unopened['refused']]
+fails = [failed('https://other.test/o', 'net::ERR_TUNNEL_CONNECTION_FAILED'), failed('https://site.test/', 'net::ERR_CONNECTION_RESET'), failed('https://other.test/', 'net::ERR_ABORTED')]
+b.unopened = {'host': 'other.test', 'refused': True, 'at': 0}
+route_kept = b.unopened
+b.page.go_back = lambda **k: (b.page.went.append('back'), b._route(Route(Request('https://site.test/join'))))
+b.page.url = 'chrome-error://chromewebdata/'
+b.return_from_error()
+kept = b.unopened is route_kept
+b._route(Route(Request('https://site.test/next')))
+cleared = b.unopened is None
+b.page.url = 'chrome-error://chromewebdata/'
+b.return_from_error()
+login_browser.PROTOCOL_OUT.write(json.dumps({'bot': bot, 'person': person, 'fails': fails, 'kept': kept, 'cleared': cleared, 'went': b.page.went}))
+`, null);
+    // The Bot's own browsing fails as before: it learns from the error.
+    expect(out.bot).toEqual([['continue', null], ['blockedbyclient', null]]);
+    expect(out.person).toEqual([['aborted', 'other.test'], ['aborted', 'site.test'], ['continue', null], ['continue', null], ['aborted', 'help.test'], ['continue', null], ['continue', null]]);
+    expect(out.fails).toEqual([['other.test', true], ['site.test', false], null]);
+    // Going back keeps saying why; opening another page ends it.
+    expect(out).toMatchObject({ kept: true, cleared: true });
+    // Back first, then the page they were asked to help on; a site that stays down is not tried on every picture.
+    expect(out.went).toEqual(['back', 'https://site.test/join']);
+  });
+
+  it('says a code box is still open, by its name, as a row of digits, or by the words of the form around it', () => {
+    const out = py(`
+import login_browser
+class Box:
+    def __init__(self, around='', visible=True): self.around, self.visible = around, visible
+    def is_visible(self): return self.visible
+    def evaluate(self, script): return self.around
+def open_(named=(), digits=(), plain=()):
+    b = login_browser.LoginBrowser()
+    class Page:
+        def query_selector_all(self, s): return list({login_browser.CODE_BOXES: named, login_browser.DIGIT_BOXES: digits, login_browser.PLAIN_BOXES: plain}[s])
+    b.page = Page()
+    return b.code_box_open()
+gone = login_browser.LoginBrowser()
+login_browser.PROTOCOL_OUT.write(json.dumps([open_([Box()]), open_([Box(visible=False)]), open_((), [Box()] * 6), open_((), [Box()] * 2),
+    open_(plain=[Box('Enter the code we sent')]), open_(plain=[Box('请输入邮箱验证码')]), open_(plain=[Box('Search our catalogue')]), open_(plain=[Box('Enter the code we sent', False)]), gone.code_box_open()]))
+`, null);
+    expect(out).toEqual([true, false, true, false, true, true, false, false, false]);
+  });
+
   it('asks for a person only in a call of its own, without touching the page, and relays painted frames and checked input', () => {
     const out = py(`
 import login_browser

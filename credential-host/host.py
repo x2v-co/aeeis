@@ -558,7 +558,7 @@ class Host:
                     holds, asked = browser.holds, browser.hold_asked
                 shot = in_browser({'op': 'frame'})
                 try:
-                    answer = self.api.call('live', token, {'credentialId': credential_id, 'asked': asked, **{k: shot[k] for k in ('frame', 'url', 'width', 'height') if k in shot}})
+                    answer = self.api.call('live', token, {'credentialId': credential_id, 'asked': asked, **{k: shot[k] for k in ('frame', 'url', 'width', 'height', 'codeBox', 'left') if k in shot}})
                     if not isinstance(answer, dict):
                         raise Refusal(502, 'AEEIS 的回答看不懂')
                 except Refusal as refusal:

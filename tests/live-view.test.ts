@@ -237,6 +237,19 @@ describe('the credential host\'s live route (§5.5)', () => {
     expect(relay.frame('run_1', token, 'user_1')).toBeUndefined();
   });
 
+  it('passes on that a code box is open and which site did not open, and takes nothing else with the picture', async () => {
+    const { relay, post } = await api({ status: 'waiting', credentialId: CRED, expiresAt: later() });
+    const picture = { credentialId: CRED, frame: 'QUJD', url: 'https://mail.example.com/', width: 1280, height: 800 };
+    expect((await post({ ...picture, codeBox: true, left: { host: 'accounts.example.net', refused: true } })).statusCode).toBe(200);
+    const token = relay.open('run_1', CRED, 'user_1');
+    expect(relay.frame('run_1', token, 'user_1')).toMatchObject({ frame: { codeBox: true, left: { host: 'accounts.example.net', refused: true } } });
+    expect((await post(picture)).statusCode).toBe(200);
+    const plain = (relay.frame('run_1', token, 'user_1') as { frame: object }).frame;
+    expect(plain).not.toHaveProperty('codeBox');
+    expect(plain).not.toHaveProperty('left');
+    expect((await post({ ...picture, left: { host: 'x.test', refused: true, text: 'extra' } })).statusCode).toBe(400);
+  });
+
   it('tells the host to hold on until the Run has recorded the ask it is showing, then ends after the grace', async () => {
     const asked = Date.now();
     // Not recorded yet: no wait at all, or only the last one (done before this ask began).
