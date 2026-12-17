@@ -237,9 +237,18 @@ export function askHumanOf(output: unknown): { kind: HumanKind; reason: string }
     reason: typeof reason === 'string' ? Array.from(reason.replace(/\s+/g, ' ').trim()).slice(0, 80).join('') : '',
   };
 }
+/** Whether a page or a search result has been read in this Run. AEEIS's own browser and web tools count here: the tool is
+ * ours, the words on the page are not. externalTextReceived leaves them out, because it decides whether actions stop. */
+function readFromNetwork(run: AgentRun): boolean {
+  return (run.toolReceipts ?? []).some(receipt => {
+    if (receipt.status !== 'completed') return false;
+    const toolId = receipt.authorization?.toolId ?? receipt.operation;
+    return (run.approvedTools?.find(tool => tool.id === toolId)?.capabilities ?? receipt.capabilitiesUsed ?? []).includes('network');
+  });
+}
 /** Why the owner should look twice at a sign-up, whichever rule brought the card. */
 function signUpCaution(run: AgentRun): string | undefined {
-  return (run.origin ?? 'owner') !== 'owner' ? SIGN_UP_CAUTION.external : externalTextReceived(run) ? SIGN_UP_CAUTION.untrusted : undefined;
+  return (run.origin ?? 'owner') !== 'owner' ? SIGN_UP_CAUTION.external : externalTextReceived(run) || readFromNetwork(run) ? SIGN_UP_CAUTION.untrusted : undefined;
 }
 /** A `browser` call that is one `ask_human` step on a saved login and nothing else: no address, no other field. */
 function onlyAsksHuman(toolId: string, input: unknown): boolean {

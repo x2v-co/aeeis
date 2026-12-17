@@ -1872,7 +1872,8 @@ body.gb #chat-queue > details > summary { color: var(--muted); font: 500 11px va
 .memory-cards-fold > summary { cursor: pointer; padding: 6px 0; color: var(--ink-soft); font-size: 13px; }
 /* In a chat they scroll in a part of their own: the messages, and a card that waits for the owner, keep their room. */
 body.gb.conversation-mode #conversation-memory-cards { flex: 0 1 auto; min-height: 36px; max-height: 40%; overflow-y: auto; }
-body.gb.conversation-mode .conversation-messages:not(:empty):not([hidden]) { min-height: 140px; }
+/* By id: the rule that gives it min-height 0 is. */
+body.gb.conversation-mode #conversation-messages:not(:empty):not([hidden]) { min-height: 140px; }
 .memory-card { border-left-color: var(--accent, var(--ink)); }
 .memory-card .member-actions button:not(.quiet-button) { font-weight: 600; }
 .memory-candidates { margin: 8px 0; }

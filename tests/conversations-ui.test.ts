@@ -203,8 +203,11 @@ describe('single-entry conversation workbench', () => {
     const h = harness(fixture(surface)); start(h.fetch, { local: { 'aeeis.bot': surface === 'bot' ? ownedBot.id : 'aeeis' } }); await ready();
     fill('conversation-target', '__new'); fill('conversation-task-title', '独立发布检查'); fill('conversation-text', '核查发布风险');
     fill('conversation-focus-effect', 'switch'); fill('materials', '资料 <script>unsafe</script>'); fill('allowed-tools', 'read'); fill('model-budget-tokens', '1200');
+    expect((el('conversation-route') as HTMLDetailsElement).open).toBe(true);
     submit();
     await vi.waitFor(() => expect(messagePosts(h)).toHaveLength(1));
+    // Sent: the routing part folds, so the messages and their cards get the room back.
+    await vi.waitFor(() => expect((el('conversation-route') as HTMLDetailsElement).open).toBe(false));
     expect(messagePosts(h)[0]?.body).toMatchObject({ intent: 'execute', focus: 'switch', newTask: { title: '独立发布检查' }, runOptions: { executionReview: 'auto', planning: 'dag', allowedTools: ['read'], modelBudget: { tokens: 1200 }, materials: [{ content: '资料 <script>unsafe</script>' }] } });
     expect(messagePosts(h)[0]?.body.runOptions).not.toHaveProperty('goal');
     expect(messagePosts(h)[0]?.body.runOptions).not.toHaveProperty('goalId');
