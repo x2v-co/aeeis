@@ -6,7 +6,8 @@ import { explainRun } from './explanation.js';
 export const MAX_DEBUG_FIELD_BYTES = 8192;
 export const MAX_DEBUG_ARRAY_ITEMS = 500;
 export const MAX_DEBUG_NODES = 200_000;
-const sensitiveKey = /(?:secret|password|passwd|authorization|api[ _-]?key|access[ _-]?key|private[ _-]?key|credential|environment|(?:^env|env$|[_-]env[_-])|token|cookie|signature|^sig$|^(?:x-)?auth(?:[_-][\w-]*)?$|session[_-]?(?:key|secret|id))/i;
+// `auth-email`, `auth-username` and `auth-phone` name a sign-in form's field: what follows is who, not a secret. Any other `auth-…` stays one.
+const sensitiveKey = /(?:secret|password|passwd|authorization|api[ _-]?key|access[ _-]?key|private[ _-]?key|credential|environment|(?:^env|env$|[_-]env[_-])|token|cookie|signature|^sig$|^(?:x-)?auth(?![_-](?:e-?mail|user[_-]?name|phone)$)(?:[_-][\w-]*)?$|session[_-]?(?:key|secret|id))/i;
 // Usage counters carry no credentials and remain useful for debugging budgets.
 const safeCounter = /^(?:inputTokens|outputTokens|tokens|unreportedTokenCalls|maxTokens|maxOutputTokens)$/;
 const isSensitive = (key: string): boolean => sensitiveKey.test(key) && !safeCounter.test(key);
@@ -48,8 +49,9 @@ const isSensitiveAssignment = (key: string): boolean => isSensitive(key)
 const rawProviderKey = /^(?:raw(?:output|response|text|completion|content)|modelrawoutput|modelrequest|provider(?:raw|response|text|output)|reasoning(?:content|text)?|thinking|plannerrepair|finishrepair|reconciledmodelcall)$/i;
 const isRawProviderKey = (key: string): boolean => rawProviderKey.test(key.replace(/[ _-]/g, ''));
 // Also recognize assignments inside prose and incomplete JSON. Quoted values
-// honor escapes so a credential copied into another field can be scrubbed.
-const credentialAssignment = /(?<![\w.-])((["']?[\w.-]{1,160}(?:[ _-](?:key|id|secret))?["']?)\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;{}\[\]"'\n]+)/gi;
+// honor escapes so a credential copied into another field can be scrubbed. A colon directly before `has-text(` and the like
+// is a CSS selector (`#auth-go:has-text("Create account")`), not an assignment.
+const credentialAssignment = /(?<![\w.-])((["']?[\w.-]{1,160}(?:[ _-](?:key|id|secret))?["']?)\s*(?:=|:(?!(?:has-text|has|is|not|nth-child|nth-match|nth-of-type)\())\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;{}\[\]"'\n]+)/gi;
 const assignmentKey = (key: string): string => key.replace(/^["']|["']$/g, '');
 /** `authorization: authorized` written in text (a prompt or observation quoting a tool event) is the same admission
  * decision, not a credential. The raw value may still carry its quotes. */
