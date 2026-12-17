@@ -145,6 +145,12 @@ function gateExternalAction(current: AgentRun, live: Step, candidate: ActionCand
   const grant = activeWorkGrant(current);
   const verdict = decideAction(current.actionPolicy, current.origin, current.executionReview, candidate, { untrusted: externalTextReceived(current), ...(grant ? { grant: { grantId: grant.grantId, containedTools: grant.containedTools, agents: grant.agents, connectors: grant.connectors } } : {}) });
   const ref = actionRef(candidate);
+  // §5.5: asking the owner for help does nothing on the site, and its own card lets them say no. A second card before it
+  // only hides what it is about. The block list still refuses it, and credentialGate still asks whether the login may be used.
+  if (verdict.decision !== 'allow' && verdict.rule !== 'block' && current.credentials && candidate.kind === 'tool' && onlyAsksHuman(candidate.id, pending.input)) {
+    event(current, 'action.allowed', { taskId: pending.taskId, ref, rule: 'ask_human' });
+    return { decision: 'allow', rule: 'read', reason: `${ref} only asks the owner for help` };
+  }
   if (verdict.decision === 'allow') {
     if (verdict.rule === 'allow') event(current, 'action.allowed', { taskId: pending.taskId, ref });
     if (verdict.rule === 'grant') event(current, 'action.allowed', { taskId: pending.taskId, ref, rule: 'grant', grantId: grant!.grantId, ...(candidate.scope ? { scope: candidate.scope } : {}) });
@@ -156,7 +162,7 @@ function gateExternalAction(current: AgentRun, live: Step, candidate: ActionCand
     // for this one call, and it says when outside text is why it is asked. signUpGate takes that same answer.
     const signUp = !judging && current.credentials && candidate.kind === 'tool' ? signUpOf(candidate.id, pending.input) : undefined;
     if (signUp) {
-      const ref = signUpRef(signUp.host), reason = signUpReason(signUp, verdict.rule === 'external' || verdict.rule === 'untrusted' ? SIGN_UP_CAUTION[verdict.rule] : undefined);
+      const ref = signUpRef(signUp.host), reason = signUpReason(signUp, signUpCaution(current));
       current.actionApproval = { status: 'pending', kind: 'tool', ref, taskId: pending.taskId, idempotencyKey: pending.idempotencyKey, inputHash: digest(pending.input ?? null), reason, requestedAt: now() };
       current.status = 'needs_approval';
       event(current, 'action.approval_requested', { taskId: pending.taskId, ref, idempotencyKey: pending.idempotencyKey, rule: verdict.rule, reason });
@@ -230,6 +236,16 @@ export function askHumanOf(output: unknown): { kind: HumanKind; reason: string }
     kind: HUMAN_KINDS.includes(kind as HumanKind) ? kind as HumanKind : 'other',
     reason: typeof reason === 'string' ? Array.from(reason.replace(/\s+/g, ' ').trim()).slice(0, 80).join('') : '',
   };
+}
+/** Why the owner should look twice at a sign-up, whichever rule brought the card. */
+function signUpCaution(run: AgentRun): string | undefined {
+  return (run.origin ?? 'owner') !== 'owner' ? SIGN_UP_CAUTION.external : externalTextReceived(run) ? SIGN_UP_CAUTION.untrusted : undefined;
+}
+/** A `browser` call that is one `ask_human` step on a saved login and nothing else: no address, no other field. */
+function onlyAsksHuman(toolId: string, input: unknown): boolean {
+  const session = browserSession(toolId, input);
+  if (!session?.startsWith('cred_') || !Object.keys(input as object).every(key => key === 'session' || key === 'steps')) return false;
+  return (input as { steps?: unknown[] }).steps?.length === 1 && asksHuman(input);
 }
 function asksHuman(input: unknown): boolean {
   const steps = input && typeof input === 'object' ? (input as { steps?: unknown }).steps : undefined;
@@ -3909,7 +3925,7 @@ export class AgentEngine {
     if (answered?.status === 'approved' && answered.ref === ref && answered.idempotencyKey === pending.idempotencyKey) return true;
     await this.repository.mutate(run.id, current => {
       if (!still(current)) return;
-      const reason = signUpReason(signUp);
+      const reason = signUpReason(signUp, signUpCaution(current));
       current.actionApproval = { status: 'pending', kind: 'tool', ref, taskId: pending.taskId, idempotencyKey: pending.idempotencyKey, inputHash: digest(pending.input ?? null), reason, requestedAt: now() };
       current.status = 'needs_approval';
       event(current, 'action.approval_requested', { taskId: pending.taskId, ref, idempotencyKey: pending.idempotencyKey, rule: 'sign_up', reason });

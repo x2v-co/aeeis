@@ -1868,6 +1868,11 @@ body.gb #chat-queue > details > summary { color: var(--muted); font: 500 11px va
 
 /* Stage 5b: the Bots' 「想记住」 cards under a chat and on the memory page. */
 .memory-cards { display: grid; gap: 4px; margin: 6px 0; }
+.memory-cards[hidden] { display: none; }
+.memory-cards-fold > summary { cursor: pointer; padding: 6px 0; color: var(--ink-soft); font-size: 13px; }
+/* In a chat they scroll in a part of their own: the messages, and a card that waits for the owner, keep their room. */
+body.gb.conversation-mode #conversation-memory-cards { flex: 0 1 auto; min-height: 36px; max-height: 40%; overflow-y: auto; }
+body.gb.conversation-mode .conversation-messages:not(:empty):not([hidden]) { min-height: 140px; }
 .memory-card { border-left-color: var(--accent, var(--ink)); }
 .memory-card .member-actions button:not(.quiet-button) { font-weight: 600; }
 .memory-candidates { margin: 8px 0; }
@@ -1906,7 +1911,11 @@ body.gb #chat-queue > details > summary { color: var(--muted); font: 500 11px va
 .live-viewer-text { width: 100%; padding: 8px 10px; border: 1px solid var(--border, #e2e8f0); border-radius: 6px; font: inherit; }
 .live-viewer-status { min-height: 1em; font-size: 13px; color: var(--muted, #64748b); margin: 0; }
 .live-viewer-actions { display: flex; gap: 8px; justify-content: flex-end; }
+/* 好了 and 不处理 stay in view: scrolling over the picture scrolls the site, not the panel. */
+.live-viewer-panel > .live-viewer-actions { position: sticky; bottom: -16px; margin-bottom: -16px; padding: 8px 0 16px; background: var(--surface, #fff); }
 .live-viewer-screen:not([src]) { visibility: hidden; }
+.live-viewer-blocked { margin: 0; border: 1px solid var(--border, #e2e8f0); border-left: 3px solid #d97706; border-radius: 6px; padding: 8px 12px; font-size: 14px; }
+.live-viewer-blocked[hidden] { display: none; }
 .live-viewer-unfinished { border: 1px solid var(--border, #e2e8f0); border-left: 3px solid #d97706; border-radius: 6px; padding: 10px 12px; }
 .live-viewer-unfinished[hidden] { display: none; }
 .live-viewer-unfinished p { margin: 0 0 8px; }

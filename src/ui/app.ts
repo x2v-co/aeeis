@@ -1621,6 +1621,8 @@ function memoryProposalCard(memory: PersonalMemoryView, done: (work: () => Promi
   return card;
 }
 /** The proposal cards of the open chat. Someone else's open Bot's chat shows none: its proposals go to the Bot's owner. */
+/** The chat whose folded proposals the owner opened; they stay open there until folded again. */
+let memoryCardsOpenIn = '';
 let memoryCardsLoadedAt = 0, memoryCardsChat = '', memoryCardsSignature = '', memoryCardsTriggerSeen = '';
 /** What can bring new cards at once: another chat, a new line in it, or a task reaching another status (a Run ending).
  * A Run's progress (its steps) cannot, and changes on every refresh while it runs; the 45-second refresh covers the rest. */
@@ -1650,8 +1652,15 @@ async function loadMemoryCards(force = false): Promise<void> {
     try { await work(); memoryCardsSignature = ''; await loadMemoryCards(true); if (said) $('conversation-status').textContent = said; }
     catch (error) { note.textContent = errorMessage(error); memoryCardsSignature = ''; }
   };
-  for (const card of cards) host.append(memoryProposalCard(card, done));
-  host.append(note);
+  if (cards.length === 1) { host.append(memoryProposalCard(cards[0]!, done), note); return; }
+  // Several fold into one line: they can wait for days, and must not push the chat and a card that needs the owner now out of view.
+  const fold = document.createElement('details');
+  fold.className = 'memory-cards-fold'; fold.open = memoryCardsOpenIn === chat.id;
+  fold.addEventListener('toggle', () => { if (fold.isConnected) memoryCardsOpenIn = fold.open ? chat.id : memoryCardsOpenIn === chat.id ? '' : memoryCardsOpenIn; });
+  const waiting = cards.filter(card => !(card.status === 'active' && card.recorded)).length, recorded = cards.length - waiting;
+  fold.append(element('summary', [waiting ? `${waiting} 条想记住的，等你确认` : '', recorded ? `${recorded} 条刚记下的` : ''].filter(Boolean).join('，')));
+  for (const card of cards) fold.append(memoryProposalCard(card, done));
+  host.append(fold, note);
 }
 /** The memory list and form for one scope: `person:<me>` on the settings page, `bot:<id>` on a Bot's page. */
 /** Without a scope: my own (the server knows who I am). */
@@ -12344,10 +12353,14 @@ async function openLiveViewer(runId: string, step: Pick<HumanStepView, 'kind' | 
   const typing = document.createElement('input');
   typing.type = 'text'; typing.className = 'live-viewer-text'; typing.placeholder = '在这里输入，回车发送到页面上点中的输入框'; typing.autocomplete = 'off'; typing.maxLength = 200;
   const status = element('p', '', 'live-viewer-status');
+  // Above the picture, where the person is looking; kept until they do something else on the page.
+  const blocked = element('p', '', 'live-viewer-blocked');
+  blocked.hidden = true; blocked.setAttribute('role', 'alert');
   const actions = element('div', '', 'live-viewer-actions');
   let closed = false;
   const close = () => { closed = true; overlay.remove(); };
-  const send = (events: unknown[]) => live('input', { events }).catch(error => { status.textContent = errorMessage(error); });
+  let acted = false;
+  const send = (events: Array<{ type: string; [field: string]: unknown }>) => { if (events.some(event => event.type !== 'scroll')) acted = true; return live('input', { events }).catch(error => { status.textContent = errorMessage(error); }); };
   let codeBox = false;
   const finish = async () => { close(); await command('human-step', { decision: 'done' }); };
   // A code box still on the page: the Bot going on may close it, and the code with it. Asked once, in the viewer.
@@ -12367,7 +12380,7 @@ async function openLiveViewer(runId: string, step: Pick<HumanStepView, 'kind' | 
   const decline = button('不处理', async () => { close(); await command('human-step', { decision: 'declined' }); });
   const later = button('先关掉', async () => close());
   actions.append(done, decline, later);
-  panel.append(head, address, screen, typing, note, status, unfinished, actions);
+  panel.append(head, address, blocked, screen, typing, note, status, unfinished, actions);
   overlay.append(panel);
   document.body.append(overlay);
   let size = { width: 1280, height: 800 };
@@ -12399,9 +12412,12 @@ async function openLiveViewer(runId: string, step: Pick<HumanStepView, 'kind' | 
         codeBox = seen.frame.codeBox === true;
         if (!codeBox) unfinished.hidden = true;
         const left = seen.frame.left;
-        status.textContent = !left ? '' : left.refused
-          ? `这个登录不能打开 ${left.host}，画面留在（或退回）原来的网站。换一种方式做，或者点「不处理」。`
-          : `${left.host} 没打开，画面已退回原来的页面。可以再试一次。`;
+        status.textContent = '';
+        if (left) {
+          if (blocked.hidden) acted = false;
+          blocked.textContent = `${left.refused ? `这个登录不能打开 ${left.host}。` : `${left.host} 没打开。`}画面还在原来的网站；页面可能重新载入过，打开的弹窗和填过的内容要重来。${left.refused ? '换一种方式做，或者点「不处理」。' : '可以再试一次。'}`;
+          blocked.hidden = false;
+        } else if (acted) { blocked.hidden = true; acted = false; }
       } else if (!seen.frame) status.textContent = '登录浏览器还没送来画面，稍等几秒…';
     } catch (error) {
       status.textContent = errorMessage(error);

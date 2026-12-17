@@ -75,9 +75,23 @@ describe('the needs-a-person card in the chat (§5.5)', () => {
   });
 
   it('says which site the page could not open', async () => {
-    await open({ left: { host: 'accounts.example.net', refused: true } });
+    const h = await open({ left: { host: 'accounts.example.net', refused: true } });
     card()!.querySelector<HTMLButtonElement>('[data-human-step="open"]')!.click();
-    await vi.waitFor(() => expect(viewer()?.querySelector('.live-viewer-status')!.textContent).toContain('这个登录不能打开 accounts.example.net'));
+    const blocked = () => viewer()!.querySelector<HTMLElement>('.live-viewer-blocked')!;
+    await vi.waitFor(() => expect(blocked()?.textContent).toContain('这个登录不能打开 accounts.example.net'));
+    expect(blocked().hidden).toBe(false);
+    expect(blocked().textContent).toContain('填过的内容要重来');
+    // Above the picture: in a short window what is below it is out of sight.
+    expect(blocked().compareDocumentPosition(viewer()!.querySelector('.live-viewer-screen')!) & 4).toBe(4);
+    // It stays when the browser stops reporting it, and goes once the person does something else on the page.
+    h.shown.frame = {};
+    const seen = h.shown.n;
+    await vi.waitFor(() => expect(h.shown.n).toBeGreaterThan(seen + 2), { timeout: 4000 });
+    expect(blocked().hidden).toBe(false);
+    const typing = viewer()!.querySelector<HTMLInputElement>('.live-viewer-text')!;
+    const KeyboardEvent = (doc().defaultView as any).KeyboardEvent;
+    typing.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(blocked().hidden).toBe(true), { timeout: 3000 });
   });
 
   it('says why when the live view cannot be opened', async () => {
