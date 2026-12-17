@@ -305,7 +305,7 @@ describe('remote and proxied sandboxes (mocked transport)', () => {
     expect(proxy).toEqual(expect.arrayContaining(['--cap-drop=ALL', '--read-only', '--user=65534:65534', `--network=${name}-egress`, 'AEEIS_EGRESS_HOSTS=registry.npmjs.org,*.pythonhosted.org']));
     expect(calls).toContainEqual(['network', 'connect', '--alias', 'aeeis-proxy', `${name}-net`, `${name}-proxy`]);
     const run = calls.find(args => args[0] === 'create' && args.includes(name))!;
-    expect(run).toEqual(expect.arrayContaining([`--network=${name}-net`, 'HTTPS_PROXY=http://aeeis-proxy:3128', 'NO_PROXY=localhost,127.0.0.1']));
+    expect(run).toEqual(expect.arrayContaining([`--network=${name}-net`, 'HTTPS_PROXY=http://aeeis-proxy:3128', 'NO_PROXY=localhost,127.0.0.1,aeeis-proxy']));
     expect(run).not.toContain('--publish');
     // The proxy is started before the Run container, and again whenever the Run resumes.
     expect(calls.findIndex(args => args[0] === 'start' && args[1] === `${name}-proxy`)).toBeLessThan(calls.findIndex(args => args[0] === 'start' && args[1] === name));

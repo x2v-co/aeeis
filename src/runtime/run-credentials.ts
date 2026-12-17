@@ -21,6 +21,21 @@ export const credentialsListDecisionSchema = z.object({
 
 export const credentialsGuidance = '\nSaved logins: this Run may sign in to websites with logins the owner saved, without ever seeing the password. Use {"type":"tool","tool":"credentials.list"} to see which (id, name, sites). Then call the browser capability with "session": "<id>" and a page of the site as "url": the saved login is restored when there is one, and otherwise the login browser signs in by itself, clicking the site\'s login link when the page has no login form. Use {"action":"sign_in"} to sign in again, or {"action":"fill_credential","field":"username|password|totp","selector":"..."} for a form it cannot find. The result says signedIn; only signedIn: true means signed in, and signInError says why not. The values are typed by a separate login browser; you get back the page text and a screenshot with them hidden. Only the credential\'s own sites accept them. If the owner has not allowed this Bot yet, the Run waits for them.';
 
+/**
+ * Stage 6b (§6): calling a service with an API key the owner saved. The field is `keys`, not `apiKeys`: the Run's
+ * redaction hides whatever follows a name like that, and these are ids, not values.
+ */
+export const KEY_TOOLS: readonly string[] = ['shell', 'python'];
+export const KEY_BASE_URL = 'http://aeeis-proxy:3130/key/';
+export const keysGuidance = `\nAPI keys: this Run may call services with API keys the owner saved, without ever seeing a key. Use {"type":"tool","tool":"credentials.list"} to see which (id, name, host, url). In a shell or python call, add "keys": ["<id>"] and send the request to the key's url followed by the path, over plain http, with no key or Authorization header: for example curl -sS "${KEY_BASE_URL}<id>/user" reaches https://<host>/user. The key is added on another machine. Links in answers name the real host: replace it with the key's url before following them. Unless changes is true only GET and HEAD go through. Answers are text only, with the key and anything that looks like a secret hidden. If the owner has not allowed this Bot yet, the Run waits for them.`;
+
+/** The API keys a `shell` or `python` call says it uses. */
+export function keysOf(toolId: string, input: unknown): string[] {
+  if (!KEY_TOOLS.includes(toolId) || !input || typeof input !== 'object') return [];
+  const keys = (input as { keys?: unknown }).keys;
+  return Array.isArray(keys) ? [...new Set(keys.filter((key): key is string => typeof key === 'string'))] : [];
+}
+
 /** The vault as the engine needs it. */
 export interface RunCredentialPort {
   listForRun(run: RunUseContext): Promise<RunCredentialView[]>;
@@ -94,8 +109,10 @@ export function credentialOfRef(ref: string): string | undefined {
 }
 
 /** The card's words are fixed, never the model's (§5.5, §7): the credential's name and site come from the vault. */
-export function approvalReason(view: Pick<RunCredentialView, 'label' | 'origins'> | undefined): string {
+export function approvalReason(view: Pick<RunCredentialView, 'label' | 'origins' | 'kind' | 'changes'> | undefined): string {
   if (!view) return '这个 Bot 想用你存的一个登录';
   const site = view.origins[0] ? new URL(view.origins[0]).host : '';
+  // The page shows the second line as the card's note (apiKeyNote in src/ui/app.ts).
+  if (view.kind === 'api_key') return `这个 Bot 想用「${view.label}」调用 ${site}\nAPI Key：它看不到这个值，请求只发给 ${site}。${view.changes ? '这条 Key 能改东西，不只是读取。' : '只能读取（GET）。'}允许：以后这个 Bot 用它不再问（设成每个 Run 都问的除外）；只允许这一次：只给这个 Run。`;
   return `这个 Bot 想用「${view.label}」${site ? `登录 ${site}` : ''}\n允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run。`;
 }

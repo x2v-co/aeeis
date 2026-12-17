@@ -247,7 +247,7 @@ describe('sandbox configuration for the executor', () => {
     const command = vi.spyOn(sandbox as any, 'command').mockImplementation(async (...values: any[]) => {
       const args = values[0] as string[];
       if (args[0] === 'image') return { code: 0, stdout: `${image} linux`, stderr: '' };
-      if (args[0] === 'create' && !args.some(item => item.endsWith('-proxy'))) { info = { Id: 'c'.repeat(64), Image: image, Config: { Labels: Object.fromEntries(args.flatMap((a, i) => a === '--label' ? [args[i + 1]!.split('=')] : [])) }, State: { Running: false } }; return { code: 0, stdout: info.Id, stderr: '' }; }
+      if (args[0] === 'create' && !args.some(item => item.endsWith('-proxy') && !/^no_proxy=/i.test(item))) { info = { Id: 'c'.repeat(64), Image: image, Config: { Labels: Object.fromEntries(args.flatMap((a, i) => a === '--label' ? [args[i + 1]!.split('=')] : [])) }, State: { Running: false } }; return { code: 0, stdout: info.Id, stderr: '' }; }
       if (args[0] === 'create') return { code: 0, stdout: 'd'.repeat(64), stderr: '' };
       if (args[0] === 'inspect') return { code: 0, stdout: JSON.stringify([info]), stderr: '' };
       if (args[0] === 'start') { if (info) info.State.Running = true; return { code: 0, stdout: '', stderr: '' }; }

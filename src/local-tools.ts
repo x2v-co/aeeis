@@ -7,7 +7,7 @@ import { readSnapshot, commitSnapshot } from './sandbox-workspace.js';
 import { ClaudeCodeTransport, executorConfigSchema } from './executor.js';
 import { EXPORT_LIMITS, EXPORT_SKIP, REPO_PUSH_TOOL, REPO_PUSH_VERSION, RepoConnector, reposConfigSchema } from './repo-connector.js';
 import { z } from 'zod';
-import { CREDENTIAL_ID } from './runtime/run-credentials.js';
+import { CREDENTIAL_ID, keysOf } from './runtime/run-credentials.js';
 import { digestProtocol } from './protocol.js';
 import { PreviewProxy } from './preview-proxy.js';
 import { LOCAL_TOOLS_PROVIDER } from './tool-failures.js';
@@ -75,14 +75,16 @@ export const localToolsConfigSchema = z.object({
 export type LocalToolsConfig = z.infer<typeof localToolsConfigSchema>;
 const pathInput = z.string().min(1).max(1000);
 const hashInput = z.string().regex(/^[a-f0-9]{64}$/);
+/** Stage 6b (credential vault §6): ids of API keys the code calls through the relay. Checked, and the owner asked, before it runs. */
+const keysInput = z.array(z.string().regex(CREDENTIAL_ID, 'keys are API key ids from credentials.list (cred_…)')).min(1).max(5).optional();
 const schemas = {
   read: z.object({ path: pathInput, startLine: z.number().int().min(1).default(1), maxLines: z.number().int().min(1).max(500).default(200) }).strict(),
   write: z.object({ path: pathInput, content: z.string().max(1_000_000), expectedHash: hashInput.optional() }).strict(),
   diff: z.object({ path: pathInput, content: z.string().max(1_000_000) }).strict(),
   glob: z.object({ pattern: z.string().min(1).max(200).default('**/*'), limit: z.number().int().min(1).max(500).default(100) }).strict(),
   grep: z.object({ pattern: z.string().min(1).max(500), glob: z.string().min(1).max(200).default('**/*'), ignoreCase: z.boolean().default(false), limit: z.number().int().min(1).max(200).default(50) }).strict(),
-  python: z.object({ code: z.string().min(1).max(100_000) }).strict(),
-  shell: z.object({ command: z.string().min(1).max(100_000) }).strict(),
+  python: z.object({ code: z.string().min(1).max(100_000), keys: keysInput }).strict(),
+  shell: z.object({ command: z.string().min(1).max(100_000), keys: keysInput }).strict(),
   process: z.discriminatedUnion('action', [
     z.object({ action: z.literal('start'), command: z.string().min(1).max(100_000) }).strict(),
     z.object({ action: z.enum(['list', 'ports']) }).strict(),
@@ -554,7 +556,9 @@ export class LocalToolGateway implements ToolGateway {
       // A sign-up (§5.6) opens what this Run itself may open: the same allowlist, checked here for a clear error.
       if (browser && (!browser.session || browser.session === 'new')) this.checkBrowserUrl(browser.url!);
       if (browser?.session && !sandbox.credentialHost) throw new ToolError('This machine cannot use saved logins: its sandbox host has no credential host');
-      const pass = browser?.session ? await this.runPass(grant[1]!, sandbox) : undefined;
+      const usesKeys = keysOf(id, input).length > 0;
+      if (usesKeys && !sandbox.credentialHost) throw new ToolError('This machine cannot use saved API keys: its sandbox host has no credential host');
+      const pass = browser?.session || usesKeys ? await this.runPass(grant[1]!, sandbox) : undefined;
       const workspace = join(this.config.workspaceRoot, grant[1]!);
       // Validate host state before recording a possibly side-effecting invocation.
       const files = id === 'web-fetch' ? [] : await readSnapshot(workspace, this.config.sandbox.snapshotMiB * 1024 * 1024);
@@ -563,7 +567,7 @@ export class LocalToolGateway implements ToolGateway {
       const timeout = Math.max(100, Math.min(request.timeoutMs, this.config.timeoutMs));
       const response = id === 'web-fetch'
         ? { status: 'completed' as const, output: await this.webFetch(input, timeout), files: null }
-        : await sandbox.execute(grant[1]!, id, input, files, timeout, sharedWorkspace, principal, pass);
+        : await sandbox.execute(grant[1]!, id, usesKeys ? { ...(input as Record<string, unknown>), keys: undefined } : input, files, timeout, sharedWorkspace, principal, pass);
       if (response.files !== null) await this.saveArtifacts(grant[1]!, response.files);
       const result = this.result(request, response.status, response.output, startedAt);
       await this.saveResult(request, result);
@@ -589,10 +593,10 @@ export class LocalToolGateway implements ToolGateway {
     const handle = await open(path, 'wx', 0o600);
     try { await handle.writeFile(content); await handle.sync(); } finally { await handle.close(); }
   }
-  /** Stage 6a-3: whether this Run's sandbox host can use saved logins: it forwards to a credential host and passes are
+  /** Stage 6a-3: whether this Run's sandbox host can use saved logins and API keys: it forwards to a credential host and passes are
    * signed here. A host that cannot be found counts as not ready. */
   async savedLoginsReady(runId: string): Promise<boolean> {
-    if (!this.issueRunPass || !this.config.tools.includes('browser')) return false;
+    if (!this.issueRunPass) return false;
     try { return Boolean((await this.sandboxFor(runId)).credentialHost); } catch { return false; }
   }
   /**

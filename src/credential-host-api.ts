@@ -9,7 +9,7 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { credentialFieldSchema, savedLoginSchema, signedUpSchema, signUpSchema, type CredentialVault, type RunUseContext } from './credential-vault.js';
+import { credentialFieldSchema, keyRequestSchema, savedLoginSchema, signedUpSchema, signUpSchema, type CredentialVault, type RunUseContext } from './credential-vault.js';
 import { credentialHostTokenMatches, RunPassProblem, type RunPassClaims } from './run-pass.js';
 import { withTenantScope } from './adapters/postgres-pool.js';
 import type { LiveRelay } from './credential-live.js';
@@ -65,6 +65,7 @@ const bodies = {
   fill: z.object({ credentialId, field: credentialFieldSchema, origin: z.string().min(1).max(2000) }).strict(),
   session: z.object({ credentialId, version: z.number().int().positive(), session: savedLoginSchema }).strict(),
   report: z.object({ credentialId, report: z.unknown() }).strict(),
+  key: keyRequestSchema.extend({ credentialId }),
   signUp: signUpSchema,
   signedUp: signedUpSchema.extend({ credentialId }),
   live: z.object({
@@ -143,6 +144,13 @@ export function registerCredentialHostRoutes(app: FastifyInstance, deps: Credent
     const run = await authenticate(request, reply);
     if (!run) return reply;
     try { const body = bodies.fill.parse(request.body); return await withTenantScope(run.tenantId, () => deps.vault.fillForHost(run, body.credentialId, body.field, body.origin)); }
+    catch (error) { return failure(reply, error); }
+  });
+  // Stage 6b (§6): one request with an API key, asked for as it is made. The answer carries the value for its header.
+  app.post(`${CREDENTIAL_HOST_PREFIX}key`, { bodyLimit: 32 * 1024 }, async (request, reply) => {
+    const run = await authenticate(request, reply);
+    if (!run) return reply;
+    try { const { credentialId: id, ...body } = bodies.key.parse(request.body); return await withTenantScope(run.tenantId, () => deps.vault.useKeyForHost(run, id, body)); }
     catch (error) { return failure(reply, error); }
   });
   app.post(`${CREDENTIAL_HOST_PREFIX}session`, { bodyLimit: 1024 * 1024 }, async (request, reply) => {

@@ -276,8 +276,8 @@ describe('who may use it (§5.3 checks 1 and 2, §7)', () => {
     expect((await store.uses('team-a', created.id, 10)).map(use => use.action)).toEqual(['use_denied', 'update', 'create']);
     await vault.grant(alice, created.id, privateRun(), 'lasting');
     expect(await vault.check(privateRun({ runId: 'run-9' }), created.id)).toEqual({ ok: true, via: 'lasting' });
-    expect(await vault.listForRun(privateRun())).toEqual([{ id: created.id, label: 'GitHub 工作号', origins: ['https://github.com'], hasTotp: false, usernameHint: 'al***@ex***.com' }]);
-    expect(await vault.listForRun(privateRun({ roomId: 'room-1', requester: 'carol' }))).toEqual([{ id: created.id, label: 'GitHub 工作号', origins: ['https://github.com'], hasTotp: false }]);
+    expect(await vault.listForRun(privateRun())).toEqual([{ id: created.id, label: 'GitHub 工作号', kind: 'login', origins: ['https://github.com'], hasTotp: false, usernameHint: 'al***@ex***.com' }]);
+    expect(await vault.listForRun(privateRun({ roomId: 'room-1', requester: 'carol' }))).toEqual([{ id: created.id, label: 'GitHub 工作号', kind: 'login', origins: ['https://github.com'], hasTotp: false }]);
     expect(await vault.listForRun(privateRun({ roomId: 'room-2', requester: 'carol' }))).toEqual([]);
     expect(await vault.listForRun(privateRun({ requester: 'bob' }))).toEqual([]);
     await expect(vault.grant(alice, created.id, privateRun({ requester: 'bob' }), 'lasting')).rejects.toMatchObject({ status: 409 });
