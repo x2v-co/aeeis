@@ -2186,6 +2186,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
     adder ??= addForm(); keyAdder ??= keyAddForm();
     openFill = undefined;
     shown = credentials;
+    savedCredentials = { at: Date.now(), list: credentials };
     drawnBots = botNames();
     host.replaceChildren(adder.node, keyAdder.node);
     const list = element('div', '', 'member-list');
@@ -2653,6 +2654,7 @@ function button(label: string, action: () => Promise<void>): HTMLButtonElement {
   return b;
 }
 function resetConversation(clearStorage = true): void {
+  onceTools = undefined; savedCredentials = { at: 0, list: [] };
   conversationEpoch++; conversation = undefined; conversationList = []; conversationAttempt = undefined;
   conversationReplyId = undefined; conversationCorrectionId = undefined; conversationBusy = false; conversationRefreshing = false; conversationNeedsRefresh = false; conversationRenderSignature = '';
   $('conversation-messages').replaceChildren(); $('conversation-tasks').replaceChildren();
@@ -2776,6 +2778,7 @@ function updateConversationControls(): void {
   $<HTMLButtonElement>('conversation-note').disabled = locked || !conversation || conversationNeedsRefresh || correcting;
   restoreExecutionReview();
   syncEntryDefaults();
+  syncToolHint();
   const executionNote = $('conversation-execution-note');
   executionNote.textContent = correcting ? '请明确选择任务。纠正以新记录追加，仅影响后续消息和新执行上下文；已有执行记录不变，不启动执行，也不切换焦点。' : preparing ? '执行尚未创建。请等待回执；确认失败后再重新发送。' : active ? '此任务已有未结束的 Run。这条消息只记下来；批准、回答或取消在计划卡片和运行里。' : !quickRunReady ? '模型尚未就绪；发送只记下来，不会执行。' : selectedLifeSpeaker() ? '以别人的口吻说的话只记下来，不会启动执行。' : !localBotCanExecute(lifePersonId()) ? '这位成员不支持本地执行，发送只记下来。' : executionReviewNote();
   // The usual review explanation lives on the review menu; only a note that changes what Send does stays in view.
@@ -5317,6 +5320,8 @@ let ownedBotsLoaded = false;
 /** A Bot group (分组) the list is narrowed to; empty shows everything. */
 let chatFilter = '';
 let defaultTools: string[] = [];
+/** Ids of every tool this server offers, from the same listing. */
+let offeredTools: string[] = [];
 /** The count last sent as read for each chat, so a re-render does not post again. */
 const readSent = new Map<string, number>();
 function unreadLabel(count: number): string { return count > 99 ? '99+' : String(count); }
@@ -7836,7 +7841,7 @@ async function sendConversation(intent: 'discuss' | 'execute', retry = false, se
       : { text, expectedRevision: conversation.revision,
         ...(lifeSpeaker ? { speaker: lifeSpeaker } : {}),
         ...(target === '__new' ? { newTask: { title: $<HTMLInputElement>('conversation-task-title').value.trim() } } : autoTitle.length >= 2 && intent === 'execute' ? { newTask: { title: autoTitle } } : { ...(target ? { taskIds: [target] } : intent === 'execute' && !conversationReplyId && focusTaskId ? { taskIds: [focusTaskId] } : {}), ...(conversationReplyId ? { replyTo: conversationReplyId } : {}) }),
-        focus: autoTitle.length >= 2 && intent === 'execute' ? 'switch' : $<HTMLSelectElement>('conversation-focus-effect').value, intent, ...(intent === 'execute' ? { ...(currentTaskKind() ? { taskKind: currentTaskKind() } : {}), runOptions: runOptions(true, conversationExecutionGoal()) } : {}) };
+        focus: autoTitle.length >= 2 && intent === 'execute' ? 'switch' : $<HTMLSelectElement>('conversation-focus-effect').value, intent, ...(intent === 'execute' ? { ...(currentTaskKind() ? { taskKind: currentTaskKind() } : {}), runOptions: runOptions(true, conversationExecutionGoal(), onceToolsHere()) } : {}) };
     if (!body.text) return;
     conversationAttempt = { conversationId: conversation.id, scope: conversationScope, key: crypto.randomUUID(), body: JSON.stringify(body) };
     saveConversationAttempt();
@@ -7854,6 +7859,7 @@ async function sendConversation(intent: 'discuss' | 'execute', retry = false, se
     const route = document.querySelector<HTMLDetailsElement>('#conversation-route');
     if (route) route.open = false;
     if ((JSON.parse(attempt.body) as { runOptions?: { acceptance?: unknown } }).runOptions?.acceptance) clearAcceptance();
+    if ((JSON.parse(attempt.body) as { runOptions?: unknown }).runOptions) onceTools = undefined;
     $<HTMLFormElement>('conversation-composer').reset();
     acceptConversation(result.conversation);
     const remembered = (result as ConversationPost & { remembered?: RememberedNote }).remembered;
@@ -7890,6 +7896,7 @@ function showRemembered(note: RememberedNote): void {
   });
   status.append(' ', move);
 }
+for (const type of ['focus', 'input']) $('conversation-text').addEventListener(type, () => readSavedCredentials());
 $('conversation-text').addEventListener('keydown', event => {
   if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.isComposing || event.keyCode === 229) return;
   event.preventDefault();
@@ -10385,15 +10392,72 @@ function conversationExecutionGoal(): string {
   const title = target === '__new' ? $<HTMLInputElement>('conversation-task-title').value.trim() : (conversationTargetTask()?.title ?? '当前任务');
   return `任务：${title || '当前任务'}\n当前请求：${text}`;
 }
-function currentPlanningDecision(goal = conversationExecutionGoal()) {
+function currentPlanningDecision(goal = conversationExecutionGoal(), extraTools = onceToolsHere()) {
   const builtinSkill = $<HTMLSelectElement>('builtin-skill').value;
   return planningDecision({
     goal,
     ...(builtinSkill ? { builtinSkill } : {}),
-    allowedTools: listedIds('allowed-tools'),
+    allowedTools: [...listedIds('allowed-tools'), ...extraTools],
     allowedAgents: listedIds('allowed-agents'),
     ...(externalBudgetPresent() ? { externalBudget: { calls: 1 } } : {}),
   });
+}
+/**
+ * Saved logins and API keys need a tool the chat may not give (§6.1): a key needs shell, a login the browser. The tools
+ * stay the owner's choice, so a message that names one gets an offer to bring the tool along, for that message only.
+ */
+let savedCredentials: { at: number; list: CredentialRow[] } = { at: 0, list: [] };
+let onceTools: { conversationId: string; tools: string[] } | undefined;
+function onceToolsHere(): string[] {
+  return conversation && onceTools?.conversationId === conversation.id && rosterView() === 'bot' && !selectedWorkGrant() ? onceTools.tools : [];
+}
+/** Read when the person starts on a message, at most once a minute: a key may have been added in another window. */
+function readSavedCredentials(): void {
+  if (rosterView() !== 'bot' || !conversation || conversation.botOwner || Date.now() - savedCredentials.at < 60_000) return;
+  savedCredentials = { at: Date.now(), list: savedCredentials.list };
+  const epoch = conversationEpoch;
+  void api<{ enabled?: boolean; credentials?: CredentialRow[] }>('/credentials').then(page => {
+    if (epoch !== conversationEpoch) { savedCredentials.at = 0; return; }
+    savedCredentials.list = page?.enabled && Array.isArray(page.credentials) ? page.credentials : [];
+    syncToolHint();
+  }).catch(() => { savedCredentials.list = []; });
+}
+/** The saved credentials this message names whose tool the chat would not give. */
+function missingCredentialTools(text: string): { tool: string; label: string }[] {
+  const agent = lifeAgent(conversation);
+  // The vault is for the person's own Bots, not the built-in ones.
+  if (!ownedBotRecords.some(bot => bot.id === agent)) return [];
+  const given = new Set(listedIds('allowed-tools').map(tool => tool.split('@')[0]));
+  const said = text.toLowerCase();
+  const found = new Map<string, string>();
+  for (const credential of savedCredentials.list) {
+    if (credential.status !== 'active' || (credential.policy.bots.length && !credential.policy.bots.includes(agent))) continue;
+    const isKey = credential.kind === 'api_key';
+    const tools = isKey ? ['shell', 'python'] : ['browser'];
+    const tool = tools.find(id => offeredTools.includes(id));
+    if (!tool || found.has(tool) || tools.some(id => given.has(id))) continue;
+    const named = [credential.label, ...credential.origins.map(origin => new URL(origin).host)].some(name => said.includes(name.toLowerCase()));
+    if (named || (isKey && /api[\s_-]?key/.test(said))) found.set(tool, credential.label);
+  }
+  return [...found].map(([tool, label]) => ({ tool, label }));
+}
+function syncToolHint(): void {
+  const hint = $('conversation-tool-hint');
+  if (!hint) return;
+  const chosen = onceToolsHere();
+  const usable = rosterView() === 'bot' && conversation && !conversation.botOwner && !selectedWorkGrant() && conversationSendIntent() === 'execute';
+  const missing = usable ? missingCredentialTools($<HTMLTextAreaElement>('conversation-text').value).filter(item => !chosen.includes(item.tool)) : [];
+  const signature = JSON.stringify([usable ? chosen : [], missing]);
+  // Typing calls this for every letter: the buttons stay the same ones, so a click is never lost.
+  if (hint.dataset.signature === signature) return;
+  hint.dataset.signature = signature;
+  const choose = (tools: string[]) => { if (conversation) onceTools = { conversationId: conversation.id, tools }; updateConversationControls(); };
+  const button = (text: string, act: () => void) => { const node = element('button', text, 'quiet-button') as HTMLButtonElement; node.type = 'button'; node.addEventListener('click', act); return node; };
+  const parts: HTMLElement[] = [];
+  for (const { tool, label } of missing) parts.push(element('span', `用「${label}」要 ${tool}，这个对话现在没给。`), button(`这次带上 ${tool}`, () => choose([...chosen, tool])));
+  if (usable && chosen.length) parts.push(element('span', `这次会带上 ${chosen.join('、')}，只管下一条。`), button('不带了', () => choose([])));
+  hint.hidden = !parts.length;
+  hint.replaceChildren(...parts);
 }
 function executionReviewValue(): 'required' | 'auto' | 'yolo' {
   // Someone else's Bot: every Run waits for the requester's approval (the server enforces it too).
@@ -10446,7 +10510,7 @@ function entryDefaultsText(): string {
   const tokens = $<HTMLInputElement>('model-budget-tokens')?.value.trim();
   parts.push(money ? `金额上限 $${money}` : '不设金额上限');
   if (tokens) parts.push(`${Number(tokens).toLocaleString()} tokens 上限`);
-  const tools = $<HTMLInputElement>('allowed-tools') ? listedIds('allowed-tools') : [];
+  const tools = $<HTMLInputElement>('allowed-tools') ? [...listedIds('allowed-tools'), ...onceToolsHere()] : [];
   parts.push(!tools.length ? '不调用工具' : tools.length <= 2 ? `工具：${tools.join('、')}` : `工具：${tools.slice(0, 2).join('、')} 等 ${tools.length} 个`);
   const privacy = $<HTMLSelectElement>('privacy');
   if (privacy) parts.push(`隐私：${privacy.selectedOptions[0]?.textContent ?? privacy.value}`);
@@ -10485,11 +10549,12 @@ function publishOption(acceptance: string[]): { repo: string } | undefined {
   if (!acceptance.length) throw new Error('开 PR 要先填验收要求：只有通过独立检查的成果才会推送');
   return { repo };
 }
-function runOptions(includeProjectQuery = true, goal = ''): Record<string, unknown> {
+/** `extraTools`: brought along for this one Run, on top of the Settings field. */
+function runOptions(includeProjectQuery = true, goal = '', extraTools: string[] = []): Record<string, unknown> {
   const content = $<HTMLTextAreaElement>('materials').value.trim();
   const acceptance = includeProjectQuery ? acceptanceRequirements() : [];
   const knowledgeQuery = $<HTMLInputElement>('knowledge-query').value.trim();
-  const allowedTools = listedIds('allowed-tools');
+  const allowedTools = [...new Set([...listedIds('allowed-tools'), ...extraTools])];
   const allowedAgents = listedIds('allowed-agents');
   const brainScope = $<HTMLInputElement>('brain-scope').value.trim();
   const brainQuery = $<HTMLInputElement>('brain-query').value.trim();
@@ -10512,7 +10577,7 @@ function runOptions(includeProjectQuery = true, goal = ''): Record<string, unkno
     ...(content ? [{ title: '用户提供的项目资料', source: 'user-input', content }] : []),
     ...selectedMaterialFiles.map(file => ({ title: file.name, source: `browser-file:${file.name}`, content: file.content })),
   ];
-  const planning = includeProjectQuery ? currentPlanningDecision(goal || conversationExecutionGoal()).shape : undefined;
+  const planning = includeProjectQuery ? currentPlanningDecision(goal || conversationExecutionGoal(), extraTools).shape : undefined;
   // Under a grant the grant supplies tools, agents and the model budget, and decides which plans wait.
   const grant = selectedWorkGrant();
   const scope = grant
@@ -12121,6 +12186,7 @@ async function initialize(): Promise<void> {
     try {
       const toolCatalog = await api<{ tools: { id: string }[]; defaultAllowedTools: string[] }>('/tools');
       defaultTools = Array.isArray(toolCatalog.defaultAllowedTools) ? toolCatalog.defaultAllowedTools : [];
+      offeredTools = Array.isArray(toolCatalog.tools) ? toolCatalog.tools.map(tool => tool.id) : [];
       const allowedTools = $<HTMLInputElement>('allowed-tools');
       if (!allowedTools.dataset.initialized) {
         if (!allowedTools.value.trim()) allowedTools.value = toolCatalog.defaultAllowedTools.join(', ');

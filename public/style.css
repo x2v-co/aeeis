@@ -1313,6 +1313,8 @@ body.conversation-mode #command-center .command-tools { width: 100%; max-width: 
 .entry-defaults { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin: 0; padding: 0 16px 10px; color: var(--muted); font: 500 11px/1.5 var(--mono); }
 .entry-defaults[hidden] { display: none; }
 .entry-defaults button { min-height: 24px; padding: 2px 8px; font: 500 11px var(--mono); }
+.conversation-tool-hint { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0; padding-inline: 4px; font-size: 12px; }
+.conversation-tool-hint button { min-height: 28px; padding: 2px 10px; font-size: 12px; }
 /* Settings: five tabs, one shown at a time. */
 .settings-tabs { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 16px; padding: 0 0 10px; border-bottom: 1px solid var(--line); background: var(--surface, #fff); }
 .settings-tabs button { min-height: 30px; padding: 4px 12px; border: 1px solid transparent; border-radius: 999px; color: var(--ink-soft); background: transparent; font-size: 13px; }

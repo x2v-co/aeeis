@@ -538,6 +538,13 @@ export class LocalToolGateway implements ToolGateway {
       ...(status === 'completed' ? {} : { errorCode: status === 'unknown' ? 'execution_unknown' : errorCode ?? failedCode(request.toolId, output) }),
     } };
   }
+  /** The same check `execute` makes first, without a machine. Another gateway's tool, or a version not served here, is not ours to judge. */
+  inputProblem(toolId: string, toolVersion: string, input: unknown): string | undefined {
+    const tool = this.toolRefs().find(item => item.id === toolId && item.version === toolVersion);
+    const schema = tool && Object.hasOwn(schemas, toolId) ? schemas[toolId as keyof typeof schemas] : undefined;
+    const parsed = schema?.safeParse(input);
+    return parsed && !parsed.success ? wrongArgumentsMessage(parsed.error) : undefined;
+  }
   private async execute(request: ToolInvocation, sandbox: DockerSandbox, sharedWorkspace?: string, principal?: string): Promise<ToolResult> {
     const startedAt = new Date().toISOString();
     let journalStarted = false;
@@ -577,7 +584,7 @@ export class LocalToolGateway implements ToolGateway {
       // so the model may correct them (engine's recoverable limits apply).
       const wrongArguments = (error instanceof z.ZodError && !journalStarted) || error instanceof RefusedTarget;
       const result = this.result(request, error instanceof ToolError || error instanceof SandboxError ? error.outcome : journalStarted ? 'unknown' : 'failed', {
-        error: error instanceof z.ZodError ? 'Invalid tool arguments: ' + error.issues.map(issue => issue.path.length ? `${issue.path.join('.')}: ${issue.message}` : issue.message).join('; ') : error instanceof Error ? error.message : 'Local tool failed',
+        error: error instanceof z.ZodError ? wrongArgumentsMessage(error) : error instanceof Error ? error.message : 'Local tool failed',
         ...(error instanceof ToolError && error.output ? { details: error.output } : {}),
       }, startedAt, wrongArguments ? 'invalid_input' : undefined);
       if (journalStarted) await this.saveResult(request, result);
@@ -643,6 +650,10 @@ export class LocalToolGateway implements ToolGateway {
 
 }
 
+function wrongArgumentsMessage(error: z.ZodError): string {
+  return 'Invalid tool arguments: ' + error.issues.map(issue => issue.path.length ? `${issue.path.join('.')}: ${issue.message}` : issue.message).join('; ');
+}
+
 /** Keeps remote tools available alongside local tools, rejecting ambiguous IDs. */
 export class CombinedToolGateway implements ToolGateway {
   constructor(private readonly gateways: ToolGateway[]) {}
@@ -670,6 +681,10 @@ export class CombinedToolGateway implements ToolGateway {
     for (const gateway of this.gateways) await gateway.checkTools?.(toolIds, principal);
   }
   /** Tool IDs are unique across gateways (listTools refuses duplicates), so at most one gateway answers. */
+  inputProblem(toolId: string, toolVersion: string, input: unknown): string | undefined {
+    for (const gateway of this.gateways) { const found = gateway.inputProblem?.(toolId, toolVersion, input); if (found) return found; }
+    return undefined;
+  }
   outwardAction(toolId: string, input: unknown): { scope: string; summary: string } | undefined {
     for (const gateway of this.gateways) { const found = gateway.outwardAction?.(toolId, input); if (found) return found; }
     return undefined;
