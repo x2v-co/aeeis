@@ -262,7 +262,7 @@ describe('the engine before a sign-up goes out (§5.6)', () => {
     { action: 'new_credential', label: 'Example', username: 'bot-demo@example.org', selector: '#password' },
     { action: 'click', selector: '[type=submit]' },
   ] };
-  function harness(executionReview?: 'auto' | 'yolo', lookFirst = false) {
+  function harness(executionReview?: 'required' | 'auto' | 'yolo', lookFirst = false, allow = ['browser']) {
     const repository = new InMemoryRunRepository();
     const vault: RunCredentialPort = { listForRun: vi.fn(async () => []), check: vi.fn(async () => ({ ok: true as const, via: 'signing_up' as const })), grant: vi.fn() as any };
     const invoke = vi.fn<ToolGateway['invoke']>(async request => ({
@@ -287,7 +287,7 @@ describe('the engine before a sign-up goes out (§5.6)', () => {
     const model = { pin: { model: 'fixture', endpoint: 'http://localhost', promptVersion: 'test' }, complete };
     const engine = new AgentEngine(repository, { model, tools, executionLimits: { maxNodeIterations: 8 }, credentials: vault });
     const create = () => engine.create({ goal: 'Make an account', allowedTools: ['browser'], materials: [{ title: 'Task', source: 'user-input', content: 'Sign up on example.com as bot-demo@example.org.' }],
-      actionPolicy: { allow: ['browser'] }, credentials: { botId: 'bot_1' }, ...(executionReview ? { executionReview } : {}) } as any);
+      actionPolicy: { allow }, credentials: { botId: 'bot_1' }, ...(executionReview ? { executionReview } : {}) } as any);
     const settle = async (id: string, answer: (ref: string) => 'once' | 'always' | 'deny' | undefined) => {
       const cards: string[] = [];
       for (let i = 0; i < 40; i++) {
@@ -332,7 +332,7 @@ describe('the engine before a sign-up goes out (§5.6)', () => {
     expect(JSON.stringify(done.actionPolicy)).not.toContain('signup:');
   });
 
-  it.each([undefined, 'auto'] as const)('asks once, not twice, after outside text entered the Run, and says so on that card (%s)', async review => {
+  it.each([undefined, 'required', 'auto'] as const)('asks once, not twice, after outside text entered the Run, and says so on that card (%s)', async review => {
     const { repository, invoke, create, settle } = harness(review, true);
     const run = await create();
     const refs: string[] = [];
@@ -348,6 +348,13 @@ describe('the engine before a sign-up goes out (§5.6)', () => {
     expect(result).toMatchObject({ status: 'succeeded', cards: ['signup:signup.example.com'] });
     expect(invoke).toHaveBeenCalledTimes(2);
     expect((await repository.get(run.id)).events.filter(item => item.type === 'action.approval_requested')).toHaveLength(1);
+  });
+
+  it('says outside text was read also when the browser is not on the allow list, as a Run in a chat has it', async () => {
+    const { repository, create, settle } = harness('required', true, []);
+    const run = await create();
+    expect(await settle(run.id, ref => ref.startsWith('signup:') ? undefined : 'once')).toEqual({ status: 'needs_approval', cards: ['browser@3', 'signup:signup.example.com'] });
+    expect((await repository.get(run.id)).actionApproval!.reason.split('\n')[2]).toContain('读过外面来的文字');
   });
 
   it('tells the Bot when the owner says no, and sends nothing', async () => {

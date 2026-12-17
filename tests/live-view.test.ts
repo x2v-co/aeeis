@@ -14,7 +14,7 @@ import { randomBytes } from 'node:crypto';
 const CRED = `cred_${'b'.repeat(32)}`;
 const ASK = { action: 'ask_human', kind: 'sms', reason: '网站发了短信验证码到主人手机' };
 
-function harness(options: { askEvery?: boolean } = {}) {
+function harness(options: { askEvery?: boolean; policy?: { allow: string[]; block?: string[] }; extra?: object; review?: 'required' | 'auto' | 'yolo' } = {}) {
   const repository = new InMemoryRunRepository();
   const vault: RunCredentialPort = {
     listForRun: vi.fn(async () => [{ id: CRED, label: '公司邮箱', origins: ['https://mail.example.com'], usernameHint: 'l***', hasTotp: false }]),
@@ -42,7 +42,7 @@ function harness(options: { askEvery?: boolean } = {}) {
     if (!input.executionBudget.finalOnly && !limited) {
       // Lists the saved logins, asks a person once (or every time), then finishes.
       if (observations.length === 0 && !options.askEvery) return { value: { type: 'tool', tool: 'credentials.list' } };
-      if (options.askEvery || observations.length === 1) return { value: { type: 'capability', toolId: 'browser', toolVersion: '3', purpose: 'Get past the code', input: { session: CRED, steps: [ASK] } } };
+      if (options.askEvery || observations.length === 1) return { value: { type: 'capability', toolId: 'browser', toolVersion: '3', purpose: 'Get past the code', input: { session: CRED, steps: [ASK], ...options.extra } } };
     }
     const refs = (input.availableEvidenceRefs as string[]).slice(0, 1);
     return { value: { type: 'finish', title: 'Mail', content: `Done. [${refs[0]}]`, evidenceRefs: refs, limitations: [] } };
@@ -50,7 +50,7 @@ function harness(options: { askEvery?: boolean } = {}) {
   const model = { pin: { model: 'fixture', endpoint: 'http://localhost', promptVersion: 'test' }, complete };
   const engine = new AgentEngine(repository, { model, tools, executionLimits: { maxNodeIterations: 12 }, credentials: vault });
   const materials = [{ title: 'Task', source: 'user-input', content: 'Sign in to the mailbox.' }];
-  const create = () => engine.create({ goal: 'Read my mail', allowedTools: ['browser'], materials, actionPolicy: { allow: ['browser'] }, credentials: { botId: 'bot_1' } } as any);
+  const create = () => engine.create({ goal: 'Read my mail', allowedTools: ['browser'], materials, actionPolicy: options.policy ?? { allow: ['browser'] }, credentials: { botId: 'bot_1' }, ...(options.review ? { executionReview: options.review } : {}) } as any);
   const settle = async (id: string) => {
     for (let i = 0; i < 40; i++) {
       const status = await engine.advance(id);
@@ -99,6 +99,19 @@ describe('a person doing one step on a saved login\'s site (§5.5)', () => {
     // The Bot was told the person finished, and to look at the page again.
     expect(JSON.stringify(seenByModel.at(-1))).toContain('The person finished the step');
     await expect(engine.command(run.id, 'human-step', { decision: 'done' })).rejects.toThrow('这个 Run 已经结束了');
+  });
+
+  it('asks for the person without a second card before it, unless the call does more or the browser is blocked', async () => {
+    const asked = async (options: Parameters<typeof harness>[0]) => {
+      const { repository, create, settle, invoke } = harness(options);
+      const run = await create();
+      const status = await settle(run.id), events = (await repository.get(run.id)).events;
+      return { status, cards: events.filter(item => item.type === 'action.approval_requested').length, calls: invoke.mock.calls.length };
+    };
+    for (const review of ['required', 'auto', 'yolo'] as const) expect(await asked({ policy: { allow: [] }, review })).toEqual({ status: 'needs_input', cards: 0, calls: 1 });
+    // With an address it also opens a page: that is asked about as any other browser call.
+    expect(await asked({ policy: { allow: [] }, review: 'required', extra: { url: 'https://mail.example.com/' } })).toMatchObject({ cards: 1 });
+    expect(await asked({ policy: { allow: [], block: ['browser@3'] } })).toMatchObject({ cards: 0, calls: 0 });
   });
 
   it('stops waiting when the Run is cancelled, and changes nothing on a Run that ended', async () => {

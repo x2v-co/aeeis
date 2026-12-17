@@ -37,6 +37,29 @@ describe('memory proposal cards in a chat', () => {
     expect(doc().getElementById('conversation-status')?.textContent).toContain('不记');
   });
 
+  it('folds several cards into one line, shows one as it is, and keeps the fold open once the owner opened it', async () => {
+    const view = fixture('bot');
+    let cards = ['a', 'b', 'c'].map(id => card({ id: `mem_${id}`, status: 'candidate', text: `第 ${id} 条`, conversationId: view.id }));
+    const h = harness(view, { owned: true, handler(url, request) {
+      if (url === `/api/memories/proposals?conversation=${encodeURIComponent(view.id)}`) return response({ memories: cards });
+      if (request.method === 'POST' && url.startsWith('/api/memories/')) { cards = cards.filter(item => !url.includes(item.id as string)); return response({ id: 'done' }); }
+    } });
+    start(h.fetch, { local: { 'aeeis.bot': ownedBot.id } }); await ready();
+    const host = () => doc().getElementById('conversation-memory-cards')!;
+    const fold = () => host().querySelector<HTMLDetailsElement>('details')!;
+    const dismiss = (id: string) => host().querySelector<HTMLButtonElement>(`[data-memory="${id}"] button:nth-of-type(3)`)!.click();
+    await vi.waitFor(() => expect(fold()?.querySelector('summary')!.textContent).toBe('3 条想记住的，等你确认'));
+    expect(fold().open).toBe(false);
+    fold().open = true;
+    fold().dispatchEvent(new (doc().defaultView as any).Event('toggle'));
+    dismiss('mem_a');
+    await vi.waitFor(() => expect(fold().querySelector('summary')!.textContent).toBe('2 条想记住的，等你确认'));
+    expect(fold().open).toBe(true);
+    dismiss('mem_b');
+    await vi.waitFor(() => expect(fold()).toBeNull());
+    expect(host().querySelector('[data-memory="mem_c"]')).not.toBeNull();
+  });
+
   it('does not fetch the cards again on every progress update of a Run; a status change or a new line does', async () => {
     const view = fixture('bot') as ReturnType<typeof fixture> & { tasks: Array<Record<string, unknown>> };
     view.tasks[0] = { ...view.tasks[0], status: 'running', execution: { steps: [{ title: '第 1 步', state: 'current' }] } };
