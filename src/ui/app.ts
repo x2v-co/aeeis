@@ -23,6 +23,8 @@ interface HumanStepView { kind: HumanStepKind; label?: string; reason: string; r
 /** The line of a sign-up card's reason that says why to look twice: outside text, or a Run started by something else. */
 function signUpCaution(reason: string): string | undefined { return reason.split('\n')[2]?.trim() || undefined; }
 function waitsForPerson(run: RunView): boolean { return run.status === 'needs_input' && run.humanStep?.status === 'waiting' && !run.question; }
+/** A card about an API key (stage 6b): the reason's second line is its note, written by the server (approvalReason). */
+function apiKeyNote(reason: string): string | undefined { const line = reason.split('\n')[1]?.trim(); return line?.startsWith('API Key') ? line : undefined; }
 function credentialCardTitle(reason: string): string { return reason.split('\n')[0]!.trim() || '这个 Bot 想用你存的一个登录'; }
 
 window.addEventListener('pagehide', releaseArtifactDownloads);
@@ -1846,7 +1848,9 @@ loadMyMemory();
 // 密码与登录 (credential vault §10, stage 6a-3b): my saved logins. Values go in and never come back out: there is no
 // 「显示密码」, the list shows a masked username only, and a password is typed only into a password box.
 interface CredentialRow {
-  id: string; label: string; kind: string; origins: string[]; auxiliaryHosts: string[];
+  id: string; label: string; kind: string;
+  /** Stage 6b: where an API key goes, and whether it may change things. */
+  apiKey?: { header: string; bearer: boolean; changes: boolean }; origins: string[]; auxiliaryHosts: string[];
   /** §5.6: a Bot's sign-up. */
   createdBy?: { kind: 'person'; id: string } | { kind: 'bot'; botId: string; runId: string };
   weakPassword?: true; suggestedOrigins?: string[]; unconfirmedAt?: string;
@@ -1862,7 +1866,7 @@ const CREDENTIAL_APPROVAL: Record<CredentialRow['policy']['approval'], string> =
 const CREDENTIAL_STATUS: Record<CredentialRow['status'], string> = { active: '可用', signing_up: '注册中', unconfirmed: '没确认注册成功', awaiting_acceptance: '等群里收下', frozen: '已冻结' };
 const CREDENTIAL_ACTION: Record<string, string> = {
   create: '加上了', update: '改了', delete: '删了', grant: '允许了', revoke: '撤回了允许', fill: '填了', session_restore: '用存下的登录态进去了',
-  use_denied: '没让用', fill_denied: '没让填', path_denied: '挡住了一个页面', reveal_denied: '挡住了读取', leak_redacted: '隐藏了页面里的值',
+  api: '调用了', use_denied: '没让用', fill_denied: '没让填', path_denied: '挡住了一个页面', reveal_denied: '挡住了读取', leak_redacted: '隐藏了页面里的值',
   secret_pattern_redacted: '隐藏了像秘密的内容', session_saved: '存下了登录态', sign_up: 'Bot 开始注册', signed_up: '注册成功了', keep: '留下了',
 };
 const CREDENTIAL_FIELD: Record<string, string> = { username: '用户名', password: '密码', totp: '两步验证码' };
@@ -1935,12 +1939,33 @@ async function withEdgeSpaceCheck<T>(send: (confirmEdgeSpaces: boolean) => Promi
     return send(true);
   }
 }
+/** Where an API key goes (stage 6b): the usual two, or a header of the service's own. */
+function apiKeyFields(apiKey?: CredentialRow['apiKey']): { nodes: HTMLElement[]; read: () => { header: string; bearer: boolean; changes: boolean } } {
+  const where = element('label', '', 'credential-field');
+  const select = document.createElement('select'); select.name = 'header';
+  for (const [value, label] of [['bearer', 'Authorization: Bearer（最常见）'], ['x-api-key', 'X-Api-Key'], ['other', '别的请求头']] as const) { const option = document.createElement('option'); option.value = value; option.textContent = label; select.append(option); }
+  select.value = !apiKey || (apiKey.bearer && apiKey.header.toLowerCase() === 'authorization') ? 'bearer' : !apiKey.bearer && apiKey.header.toLowerCase() === 'x-api-key' ? 'x-api-key' : 'other';
+  where.append(element('span', '放在哪个请求头（看服务的文档）'), select);
+  const own = credentialInput('请求头的名字（值照原样放进去，要带前缀就写在 Key 里）', 'text', { name: 'headerName', value: select.value === 'other' ? apiKey!.header : '', placeholder: 'Authorization' });
+  const show = () => { own.wrap.hidden = select.value !== 'other'; own.input.required = select.value === 'other'; };
+  select.addEventListener('change', show); show();
+  const changes = element('label', '', 'memory-check');
+  const check = document.createElement('input'); check.type = 'checkbox'; check.name = 'changes'; check.checked = Boolean(apiKey?.changes);
+  changes.append(check, document.createTextNode(' 让 Bot 用它改东西（POST、PUT、PATCH、DELETE）'));
+  const note = element('small', '不勾就只能读取（GET）。有的服务用 GET 也能改东西，有的读取要用 POST（比如 GraphQL）。最稳的办法是在那个服务里给 Key 只开该有的权限。', 'muted');
+  return { nodes: [where, own.wrap, changes, note], read: () => ({
+    // A key kept as 「Bearer」 under a header of its own stays that way unless another choice is made.
+    ...(select.value === 'bearer' ? { header: 'Authorization', bearer: true } : select.value === 'x-api-key' ? { header: 'X-Api-Key', bearer: false } : { header: own.input.value.trim(), bearer: Boolean(apiKey?.bearer && apiKey.header.toLowerCase() !== 'authorization') }),
+    changes: check.checked,
+  }) };
+}
 function renderCredentialsPanel(host: HTMLElement): void {
   const note = element('p', '', 'muted');
   note.setAttribute('role', 'status');
   let opened: { id: string; part: 'edit' | 'password' | 'grants' | 'uses' } | undefined;
   // Kept across redraws, so opening a row never throws away what is being typed here; rebuilt after a save.
   let adder: { node: HTMLElement; fill: () => void } | undefined;
+  let keyAdder: typeof adder;
   let openFill: (() => void) | undefined;
   let shown: CredentialRow[] | undefined;
   // The Bots the rows were last drawn with. The page re-reads the Bot list every few seconds; the rows are drawn
@@ -1951,7 +1976,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
   // name the Bots (the add form is kept, so nothing typed is lost).
   refreshCredentialBots = () => {
     if (!host.isConnected) return;
-    adder?.fill();
+    adder?.fill(); keyAdder?.fill();
     if (opened) openFill?.();
     else if (shown && botNames() !== drawnBots) draw(shown);
   };
@@ -2007,7 +2032,60 @@ function renderCredentialsPanel(host: HTMLElement): void {
     details.append(form);
     return { node: details, fill: policy.fill };
   };
+  const keyAddForm = (): { node: HTMLElement; fill: () => void } => {
+    const details = document.createElement('details');
+    details.className = 'credential-add'; details.dataset.credentialAdd = 'api-key';
+    details.append(element('summary', '加一个 API Key'));
+    const form = document.createElement('form');
+    form.className = 'memory-form credential-form';
+    form.autocomplete = 'off';
+    const label = credentialInput('名字', 'text', { name: 'label', required: true, placeholder: '比如：GitHub 只读' });
+    const site = credentialInput('API 的主机（只写一个，常常和网站不一样）', 'text', { name: 'origin', required: true, placeholder: 'api.github.com' });
+    const value = credentialInput('API Key', 'password', { name: 'value', required: true, autocomplete: 'new-password' });
+    const where = apiKeyFields();
+    const policy = credentialPolicyFields();
+    const save = element('button', '存下') as HTMLButtonElement; save.type = 'submit';
+    form.append(label.wrap, site.wrap, value.wrap, ...where.nodes, ...policy.nodes, save);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      save.disabled = true;
+      void run(async () => {
+        const created = await api('/credentials', { kind: 'api_key', label: label.input.value, origin: credentialOrigins(site.input.value)[0] ?? '', value: value.input.value, ...where.read(), policy: policy.read() }, 'POST');
+        value.input.value = '';
+        keyAdder = undefined;
+        return created;
+      }, '存下了。这个值不会再显示，丢了就去那个服务重新生成。').finally(() => { if (save.isConnected) save.disabled = false; });
+    });
+    details.append(form);
+    return { node: details, fill: policy.fill };
+  };
+  const keyEditForm = (credential: CredentialRow): HTMLElement => {
+    const form = document.createElement('form');
+    form.className = 'memory-form credential-form';
+    form.autocomplete = 'off';
+    const label = credentialInput('名字', 'text', { name: 'label', required: true, value: credential.label });
+    const site = credentialInput('API 的主机', 'text', { name: 'origin', required: true, value: credential.origins[0] ?? '' });
+    const value = credentialInput('新的 API Key（不换就空着）', 'password', { name: 'value', autocomplete: 'new-password' });
+    const where = apiKeyFields(credential.apiKey);
+    const policy = credentialPolicyFields(credential.policy);
+    openFill = policy.fill;
+    const save = element('button', '保存') as HTMLButtonElement; save.type = 'submit';
+    const cancel = element('button', '取消', 'quiet-button') as HTMLButtonElement; cancel.type = 'button';
+    cancel.addEventListener('click', () => { opened = undefined; void load(); });
+    form.append(label.wrap, site.wrap, element('small', '改了主机，之前的「允许」都作废。', 'muted'), value.wrap, ...where.nodes, ...policy.nodes, save, cancel);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      void run(async () => {
+        const changed = await api(`/credentials/${encodeURIComponent(credential.id)}`, { label: label.input.value, origin: credentialOrigins(site.input.value)[0] ?? '', ...(value.input.value.trim() ? { value: value.input.value } : {}), ...where.read(), policy: policy.read() }, 'PUT');
+        value.input.value = '';
+        opened = undefined;
+        return changed;
+      }, '改好了。');
+    });
+    return form;
+  };
   const editForm = (credential: CredentialRow): HTMLElement => {
+    if (credential.kind === 'api_key') return keyEditForm(credential);
     const form = document.createElement('form');
     form.className = 'memory-form credential-form';
     form.autocomplete = 'off';
@@ -2094,6 +2172,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
         const what = cleared ? '清掉了登录态'
           : use.action === 'grant' && !byBot && use.botId ? `允许 ${credentialBotName(use.botId)} 用`
           : use.action === 'revoke' && !byBot && use.botId ? `撤回了 ${credentialBotName(use.botId)} 的允许`
+          : credential.kind === 'api_key' && use.action === 'path_denied' ? '没让发一个请求'
           : `${CREDENTIAL_ACTION[use.action] ?? use.action}${use.field ? CREDENTIAL_FIELD[use.field] ?? '' : ''}`;
         const where = use.origin ? `（${credentialSites([use.origin])}）` : '';
         const why = use.reason && !cleared ? `：${use.reason}` : '';
@@ -2104,20 +2183,22 @@ function renderCredentialsPanel(host: HTMLElement): void {
     return box;
   };
   const draw = (credentials: CredentialRow[]): void => {
-    adder ??= addForm();
+    adder ??= addForm(); keyAdder ??= keyAddForm();
     openFill = undefined;
     shown = credentials;
     drawnBots = botNames();
-    host.replaceChildren(adder.node);
+    host.replaceChildren(adder.node, keyAdder.node);
     const list = element('div', '', 'member-list');
-    if (!credentials.length) list.append(element('p', '还没有存登录。', 'muted'));
+    if (!credentials.length) list.append(element('p', '还没有存登录或 API Key。', 'muted'));
     for (const credential of credentials) {
+      const isKey = credential.kind === 'api_key';
       const item = element('div', '', 'member-row credential-row');
       item.dataset.credential = credential.id;
       const title = element('strong', credential.label);
       const tags = element('span', '', 'member-tags');
       if (credential.status !== 'active') tags.append(memberTag(CREDENTIAL_STATUS[credential.status] ?? credential.status, 'pending'));
-      if (credential.rotateSuggested) tags.append(memberTag('建议换密码', 'pending'));
+      if (credential.rotateSuggested) tags.append(memberTag(isKey ? '建议换一个' : '建议换密码', 'pending'));
+      if (isKey) tags.append(memberTag('API Key'), memberTag(credential.apiKey?.changes ? '能改东西' : '只读'));
       if (credential.fillLimited && Date.now() - Date.parse(credential.fillLimited.at) < 60 * 60_000) tags.append(memberTag('这一小时登录太多次', 'pending'));
       if (credential.hasTotp) tags.append(memberTag('有两步验证'));
       if (credential.createdBy?.kind === 'bot') tags.append(memberTag(`${credentialBotName(credential.createdBy.botId)} 注册的`));
@@ -2155,13 +2236,13 @@ function renderCredentialsPanel(host: HTMLElement): void {
       clear.addEventListener('click', () => { void run(() => api(`/credentials/${encodeURIComponent(credential.id)}/session`, undefined, 'DELETE'), `清掉了「${credential.label}」的登录态，下次重新登录。正在用它的 Run 可能在结束前再存一份；要彻底清掉，等它结束再点一次。`); });
       const remove = element('button', '删除', 'quiet-button') as HTMLButtonElement; remove.type = 'button';
       remove.addEventListener('click', () => {
-        if (!window.confirm(`删除「${credential.label}」？存下的密码、登录态和允许一起删掉，删了找不回来。正在用它的 Run 下一步就停。`)) return;
+        if (!window.confirm(isKey ? `删除「${credential.label}」？存下的 Key 和允许一起删掉，删了找不回来。正在用它的 Run 下一个请求就失败。` : `删除「${credential.label}」？存下的密码、登录态和允许一起删掉，删了找不回来。正在用它的 Run 下一步就停。`)) return;
         void run(() => api(`/credentials/${encodeURIComponent(credential.id)}`, undefined, 'DELETE'), `删了「${credential.label}」。`);
       });
       const keep = element('button', '留下', 'quiet-button') as HTMLButtonElement; keep.type = 'button';
       keep.dataset.credentialKeep = credential.id;
       keep.addEventListener('click', () => { void run(() => api(`/credentials/${encodeURIComponent(credential.id)}/keep`, {}, 'POST'), `留下了「${credential.label}」，现在可以用了。`); });
-      actions.append(...(credential.status === 'unconfirmed' ? [keep] : []), ...(frozen ? [] : [toggle('edit', '改'), toggle('password', '换密码')]), toggle('grants', '允许记录'), toggle('uses', '最近使用'), ...(frozen ? [] : [clear]), remove);
+      actions.append(...(credential.status === 'unconfirmed' ? [keep] : []), ...(frozen ? [] : [toggle('edit', '改'), ...(isKey ? [] : [toggle('password', '换密码')])]), toggle('grants', '允许记录'), toggle('uses', '最近使用'), ...(frozen || isKey ? [] : [clear]), remove);
       item.append(actions);
       if (opened?.id === credential.id) item.append(opened.part === 'edit' ? editForm(credential) : opened.part === 'password' ? passwordForm(credential) : opened.part === 'grants' ? grantsBox(credential) : usesBox(credential));
       list.append(item);
@@ -6800,9 +6881,10 @@ function conversationDecisionCard(task: ConversationTaskView, answerDraft = ''):
   if (action && action.ref.startsWith(CREDENTIAL_REF_PREFIX)) {
     // Stage 6a-3 (credential vault §7): the words come from the vault (the credential's name and site), never the model.
     card.dataset.kind = 'credential';
-    card.setAttribute('aria-label', `「${task.title}」想用你存的登录`);
+    const keyNote = apiKeyNote(action.reason);
+    card.setAttribute('aria-label', `「${task.title}」想用你存的${keyNote ? ' API Key' : '登录'}`);
     card.append(element('strong', credentialCardTitle(action.reason), 'decision-card-title'));
-    card.append(element('p', '它看不到密码：密码由单独的登录浏览器填，只填进这个登录绑定的网站。允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run。', 'decision-card-note'));
+    card.append(element('p', keyNote ?? '它看不到密码：密码由单独的登录浏览器填，只填进这个登录绑定的网站。允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run。', 'decision-card-note'));
     const actions = element('div', '', 'decision-card-actions');
     const allow = dashboardButton('允许', () => decideConversationAction(task, 'always'));
     allow.className = 'decision-primary'; allow.dataset.cardDecision = 'always';
@@ -6907,7 +6989,7 @@ async function decideConversationAction(task: ConversationTaskView, decision: 'o
       block: `没让它注册，「${task.title}」会接着做，并知道你没同意。`,
     } : credential ? {
       once: `只给这个 Run 用这一次，「${task.title}」接着做。`,
-      always: kept ? `这个登录设成每个 Run 都要你允许，这次只给这个 Run 用；「${task.title}」接着做。` : `已允许这个 Bot 以后用这个登录，「${task.title}」接着做。`,
+      always: kept ? `${apiKeyNote(action.reason) ? '这条 Key' : '这个登录'}设成每个 Run 都要你允许，这次只给这个 Run 用；「${task.title}」接着做。` : `已允许这个 Bot 以后用${apiKeyNote(action.reason) ? '这条 Key' : '这个登录'}，「${task.title}」接着做。`,
       deny: `没让它用，「${task.title}」会接着做，并知道你没同意。`,
       block: `没让它用，「${task.title}」会接着做，并知道你没同意。`,
     } : {
@@ -10887,9 +10969,10 @@ function renderRunDecision(run: RunView): void {
       }
     } else if (isReview && pendingAction && pendingAction.ref.startsWith(CREDENTIAL_REF_PREFIX)) {
       const item = element('div', '', 'review-fact');
-      item.append(element('small', '想用你存的登录'), element('strong', credentialCardTitle(pendingAction.reason)));
+      const keyNote = apiKeyNote(pendingAction.reason);
+      item.append(element('small', keyNote ? '想用你存的 API Key' : '想用你存的登录'), element('strong', credentialCardTitle(pendingAction.reason)));
       reviewGrid.append(item);
-      reviewTasks.append(element('p', '它看不到密码：密码由单独的登录浏览器填，只填进这个登录绑定的网站。允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run；拒绝时这一步不做，Run 会继续，执行器会知道原因。', 'muted'));
+      reviewTasks.append(element('p', keyNote ? `${keyNote}拒绝时这一步不做，Run 会继续。` : '它看不到密码：密码由单独的登录浏览器填，只填进这个登录绑定的网站。允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run；拒绝时这一步不做，Run 会继续，执行器会知道原因。', 'muted'));
       if (!readOnlyShare && run.canEdit !== false) {
         const decide = (decision: 'once' | 'always' | 'deny') => () => command('approve-action', { idempotencyKey: pendingAction.idempotencyKey, decision });
         const allow = button('允许', decide('always'));

@@ -351,3 +351,40 @@ describe('Settings → 密码与登录', () => {
     expect(calls.find(call => call.method === 'DELETE')!.url).toBe(`/api/credentials/${ID}`);
   });
 });
+
+describe('API keys in Settings (§6, §10)', () => {
+  const apiKey = (over: Record<string, unknown> = {}) => login({ label: 'GitHub 只读', kind: 'api_key', origins: ['https://api.github.com'], usernameHint: '', hasTotp: false, apiKey: { header: 'Authorization', bearer: true, changes: false }, ...over });
+  const adder = () => panel().querySelector<HTMLElement>('[data-credential-add="api-key"]')!;
+
+  it('adds one that only reads unless the box is ticked, and never shows the value again', async () => {
+    const { calls } = open();
+    await listed();
+    const form = adder().querySelector('form')!;
+    set(form, 'label', 'Linear'); set(form, 'origin', 'api.linear.app'); set(form, 'value', SECRET);
+    const header = form.querySelector<HTMLSelectElement>('select[name="header"]')!;
+    const own = form.querySelector<HTMLInputElement>('input[name="headerName"]')!;
+    expect(own.closest('label')!.hidden).toBe(true);
+    header.value = 'other'; header.dispatchEvent(new dom.window.Event('change'));
+    expect(own.closest('label')!.hidden).toBe(false);
+    own.value = 'Authorization';
+    expect(form.querySelector<HTMLInputElement>('input[name="value"]')!.type).toBe('password');
+    send(form);
+    await vi.waitFor(() => expect(status()).toContain('存下了'));
+    expect(calls.find(call => call.method === 'POST')!.body).toEqual({ kind: 'api_key', label: 'Linear', origin: 'https://api.linear.app', value: SECRET, header: 'Authorization', bearer: false, changes: false, policy: { approval: 'first_use' } });
+    expect(panel().innerHTML).not.toContain(SECRET);
+    expect(adder().querySelector<HTMLInputElement>('input[name="value"]')!.value).toBe('');
+  });
+
+  it('lists one as a key with what it may do, without the actions of a login, and edits it', async () => {
+    const { calls } = open({ page: { enabled: true, credentials: [apiKey()] } });
+    await listed();
+    expect(row().textContent).toContain('API Key'); expect(row().textContent).toContain('只读');
+    expect([...row().querySelectorAll('.member-actions button')].map(item => item.textContent)).toEqual(['改', '允许记录', '最近使用', '删除']);
+    button('改').click();
+    const form = row().querySelector('form')!;
+    form.querySelector<HTMLInputElement>('input[name="changes"]')!.checked = true;
+    send(form);
+    await vi.waitFor(() => expect(status()).toBe('改好了。'));
+    expect(calls.find(call => call.method === 'PUT')!.body).toEqual({ label: 'GitHub 只读', origin: 'https://api.github.com', header: 'Authorization', bearer: true, changes: true, policy: { approval: 'first_use' } });
+  });
+});

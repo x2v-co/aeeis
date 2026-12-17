@@ -11,9 +11,9 @@ const runId = 'run_00000000-0000-4000-8000-000000000001';
 const session = `cred_${'b'.repeat(32)}`;
 let root: string, gateway: LocalToolGateway;
 
-async function load(sandbox: Record<string, unknown>) {
+async function load(sandbox: Record<string, unknown>, tools = ['browser']) {
   const filename = join(root, 'tools.json');
-  await writeFile(filename, JSON.stringify({ schemaVersion: 'local-tools/1', workspaceRoot: join(root, 'work'), stateDirectory: join(root, 'state'), tools: ['browser'], defaultAllowedTools: [], webHosts: ['example.com'], sandbox }));
+  await writeFile(filename, JSON.stringify({ schemaVersion: 'local-tools/1', workspaceRoot: join(root, 'work'), stateDirectory: join(root, 'state'), tools, defaultAllowedTools: [], webHosts: ['example.com'], sandbox }));
   gateway = await LocalToolGateway.load(filename);
   return gateway;
 }
@@ -67,6 +67,20 @@ describe('browser with a saved login', () => {
     gateway.issueRunPass = async () => 'aeeis-pass.1.claims.sig';
     vi.spyOn(DockerSandbox.prototype, 'execute').mockResolvedValue({ status: 'completed', output: {}, files: null } as any);
     expect((await call(input)).status).toBe(status);
+  });
+
+  it('hands a command that names API keys the Run’s pass, and keeps the ids out of the container (§6)', async () => {
+    await load(proxied, ['shell']);
+    expect(gateway.toolRefs().map(tool => tool.id)).toEqual(['shell']);
+    gateway.issueRunPass = async () => 'aeeis-pass.1.claims.sig';
+    const execute = vi.spyOn(DockerSandbox.prototype, 'execute').mockResolvedValue({ status: 'completed', output: {}, files: null } as any);
+    const shell = (input: unknown, n: number) => gateway.invoke({ toolId: 'shell', toolVersion: '3', taskId: 'work', input, purpose: 'Call', capabilityGrant: `run:${runId}:shell`, idempotencyKey: `${runId}:keys:${n}`, timeoutMs: 5000 } as any);
+    expect((await shell({ command: 'curl x', keys: [session] }, 1)).status).toBe('completed');
+    expect(execute.mock.calls[0]![2]).toEqual({ command: 'curl x', keys: undefined });
+    expect(execute.mock.calls[0]![7]).toBe('aeeis-pass.1.claims.sig');
+    expect((await shell({ command: 'ls' }, 2)).status).toBe('completed');
+    expect(execute.mock.calls[1]![7]).toBeUndefined();
+    expect((await shell({ command: 'ls', keys: ['cred_x'] }, 3)).status).toBe('failed');
   });
 
   it('says saved logins are ready only with a credential host and a pass signer', async () => {

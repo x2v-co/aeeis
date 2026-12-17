@@ -196,7 +196,7 @@ export function sandboxCreateArgs(config: SandboxConfig, name: string, imageId: 
 function proxyEnvArgs(_name: string): string[] {
   const proxy = `http://${PROXY_ALIAS}:${PROXY_PORT}`;
   return ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'].flatMap(key => ['--env', `${key}=${proxy}`])
-    .concat(['--env', 'NO_PROXY=localhost,127.0.0.1', '--env', 'no_proxy=localhost,127.0.0.1']);
+    .concat(['--env', 'NO_PROXY=localhost,127.0.0.1,aeeis-proxy', '--env', 'no_proxy=localhost,127.0.0.1,aeeis-proxy']);
 }
 /** The Run's only route out: a small, locked-down container on both the Run's internal network and an egress network. */
 export function proxyCreateArgs(config: SandboxConfig, name: string, imageId: string, owner: string, runId = 'test', principal?: string): string[] {

@@ -25,6 +25,9 @@ password; from then on the browser is that credential's, under its id, which the
 `POST /close` with `{"session": ...}` closes that login browser. Browsers idle for AEEIS_LOGIN_BROWSER_IDLE_SECONDS
 close on their own.
 
+`GET|POST|... /key/<cred_id>/<path>` is one request with an API key (section 6): the same three checks, then the API
+decides about this method and path and hands over the value, and key_relay.py makes the request.
+
 Settings (environment; `NAME_FILE` reads NAME from a file):
   AEEIS_RUN_PASS_PUBLIC_KEY      base64 of the API's 32-byte Ed25519 public key (scripts/run-pass-key.mjs)
   AEEIS_CREDENTIAL_HOST_TOKEN    the token the API expects from this host
@@ -50,6 +53,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ed25519  # noqa: E402
+import key_relay  # noqa: E402
 
 PASS_PREFIX = 'aeeis-pass.1'
 PASS_HEADER = 'X-Aeeis-Run-Pass'
@@ -66,6 +70,8 @@ PASS_TTL = 15 * 60
 # picture goes to the API when the API says nothing (a person looking is told by the API).
 HOLD_SECONDS = 24 * 60 * 60
 RELAY_WAIT_MS = (100, 5000)
+# Requests with API keys at once, over all Runs: each may hold a request and a whole answer in memory.
+KEY_CALLS = 16
 # The API's answer when the pass names a Run that is finished or not this requester's (src/credential-host-api.ts).
 RUN_ENDED = '这个 Run 已经结束了'
 
@@ -229,6 +235,7 @@ class Host:
         self.lock = threading.Lock()
         self.verified = {}
         self.alive = {}
+        self.key_calls = threading.BoundedSemaphore(KEY_CALLS)
 
     # -- the three checks before anything (section 5.1) ---------------------------------------------------------
 
@@ -597,6 +604,34 @@ class Host:
             return served, True
         return served, False
 
+    # -- API keys (section 6) -------------------------------------------------------------------------------------
+
+    def key_request(self, token, address, credential_id, method, path, headers, read_body, write):
+        """One request with an API key. Nothing is written before the answer may be passed on (or its first piece)."""
+        if not self.key_calls.acquire(blocking=False):
+            raise Refusal(429, 'API Key 的请求太多了，稍后再试')
+        try:
+            try:
+                self.admit(token, address)
+            except Refusal as refusal:
+                if 'claims' in refusal.extra:
+                    self.deny(token, credential_id, str(refusal))
+                raise
+            body = read_body()
+            use = self.api.call('key', token, {'credentialId': credential_id, 'method': method, 'path': path if path.startswith('/') else '/' + path})
+            if not use.get('ok'):
+                hint = f'。在 shell 或 python 调用里加上 "keys": ["{credential_id}"]，主人会收到卡片' if use.get('needsApproval') else ''
+                raise Refusal(403, str(use.get('reason') or '不能用这条 Key') + hint)
+            redactor = key_relay.relay(write, use, credential_id, method, headers, body)
+        finally:
+            self.key_calls.release()
+        if redactor.value_hits or redactor.format_hits:
+            reason = '对方的响应里有这条 Key，已隐藏' if redactor.value_hits else '响应里有像秘密的内容，已隐藏'
+            try:
+                self.api.call('report', token, {'credentialId': credential_id, 'report': {'action': 'secret_pattern_redacted', 'reason': reason, 'origin': use['origin']}})
+            except Refusal:
+                pass
+
     def reap(self):
         with self.lock:
             browsers = list(self.browsers.items())
@@ -617,7 +652,47 @@ def handler_for(host):
             self.end_headers()
             self.wfile.write(data)
 
+        def key(self):
+            """`/key/<cred_id>/<path>` (section 6). True when this was such a request."""
+            match = key_relay.KEY_PATH.match(self.path)
+            if not match:
+                return False
+            started = []
+
+            def write(data):
+                started.append(True)
+                self.wfile.write(data)
+                self.wfile.flush()
+
+            def read_body():
+                length = self.headers.get('Content-Length') or '0'
+                if self.headers.get('Transfer-Encoding') or not length.isdigit() or int(length) > key_relay.MAX_REQUEST:
+                    raise Refusal(413, '请求体最多 5 MB，要写 Content-Length')
+                data = self.rfile.read(int(length))
+                if len(data) != int(length):
+                    raise Refusal(400, '请求体不完整')
+                return data
+            self.close_connection = True
+            # A container that stops reading its answer must not keep one of the KEY_CALLS places.
+            self.connection.settimeout(key_relay.CLIENT_SECONDS)
+            try:
+                host.key_request(self.headers.get(PASS_HEADER, ''), self.client_address[0], match.group(1), self.command, match.group(2) or '/', list(self.headers.items()), read_body, write)
+            except (Refusal, key_relay.RelayRefusal) as refusal:
+                # Once part of the answer is out, it just ends without its last chunk: the client sees it was cut.
+                if not started:
+                    write(key_relay.error_bytes(getattr(refusal, 'status', 502), str(refusal)))
+            except OSError:
+                pass  # the container went away
+            return True
+
+        def other(self):
+            if not self.key():
+                self.reply(404, {'error': 'not found'})
+        do_GET = do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = other
+
         def do_POST(self):
+            if self.key():
+                return
             try:
                 length = int(self.headers.get('Content-Length') or 0)
                 if length <= 0 or length > MAX_BODY:

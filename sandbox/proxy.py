@@ -296,6 +296,12 @@ async def relay(reader, writer):
 CREDENTIAL_HOST = os.environ.get('AEEIS_CREDENTIAL_HOST_URL', '').rstrip('/')
 CREDENTIAL_PORT = int(os.environ.get('AEEIS_CREDENTIAL_PORT', '3130'))
 CREDENTIAL_PATHS = ('/browse', '/close')
+# Requests with an API key (section 6): `/key/<cred_id>/<path>`, any method, passed on and answered as a stream.
+KEY_PREFIX = '/key/'
+KEY_MAX_REQUEST = 5 * 1024 * 1024
+KEY_CALLS = 8
+KEY_IDLE_SECONDS = 150
+key_waiting = {'count': 0}
 CREDENTIAL_MAX_REQUEST = 64 * 1024
 CREDENTIAL_MAX_RESPONSE = 16 * 1024 * 1024
 CREDENTIAL_SECONDS = 200
@@ -327,6 +333,52 @@ def credential_call(path, body, token):
         return 502, json.dumps({'error': '连不上凭据主机'}).encode()
 
 
+async def key_forward(reader, writer, method, target, lines, headers):
+    """One request with an API key. The value is added on the credential host; this process never has it."""
+    length = headers.get('content-length', '0')
+    if 'transfer-encoding' in headers or not length.isdigit() or int(length) > KEY_MAX_REQUEST:
+        return await credential_reply(writer, 413, {'error': '请求体最多 5 MB，要写 Content-Length'})
+    token = run_pass['value']
+    if not token:
+        return await credential_reply(writer, 503, {'error': '这个 Run 还没有用凭据的通行证。在 shell 或 python 调用里加上 "keys"'})
+    if key_waiting['count'] >= KEY_CALLS:
+        return await credential_reply(writer, 429, {'error': 'API Key 的请求太多了，等前面的做完'})
+    key_waiting['count'] += 1
+    upstream_writer = None
+    try:
+        if headers.get('expect', '').lower() == '100-continue':
+            writer.write(b'HTTP/1.1 100 Continue\r\n\r\n')
+            await writer.drain()
+        body = await asyncio.wait_for(reader.readexactly(int(length)), 60)
+        host = urlsplit(CREDENTIAL_HOST)
+        secure = ssl.create_default_context() if host.scheme == 'https' else None
+        try:
+            upstream_reader, upstream_writer = await asyncio.wait_for(asyncio.open_connection(host.hostname, host.port or (443 if secure else 80), ssl=secure), 15)
+        except Exception:
+            return await credential_reply(writer, 502, {'error': '连不上凭据主机'})
+        kept = [line for line in lines[1:] if line and not line.lower().startswith(('host:', 'connection:', 'proxy-', 'content-length:', 'expect:', 'x-aeeis-'))]
+        request = '\r\n'.join([f'{method} {target} HTTP/1.1', f'Host: {host.netloc}', *kept, f'X-Aeeis-Run-Pass: {token}', f'Content-Length: {len(body)}', 'Connection: close', '', ''])
+        upstream_writer.write(request.encode('latin-1') + body)
+        await upstream_writer.drain()
+        log('credential', host.hostname or '', CREDENTIAL_PORT, f'key {method}')
+        while True:
+            data = await asyncio.wait_for(upstream_reader.read(65536), KEY_IDLE_SECONDS)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, OSError):
+        pass
+    finally:
+        key_waiting['count'] -= 1
+        for stream in (upstream_writer, writer):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+
+
 async def credential_forward(reader, writer):
     try:
         head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 30)
@@ -343,6 +395,8 @@ async def credential_forward(reader, writer):
         name, _, value = line.partition(':')
         if name:
             headers[name.strip().lower()] = value.strip()
+    if target.startswith(KEY_PREFIX):
+        return await key_forward(reader, writer, method, target, lines, headers)
     path = target.split('?')[0]
     if method != 'POST' or path not in CREDENTIAL_PATHS:
         log('deny', 'credential', CREDENTIAL_PORT, f'path {path[:80]}')

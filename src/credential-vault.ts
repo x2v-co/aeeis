@@ -83,6 +83,12 @@ export const DEFAULT_BLOCKED_PATHS: readonly string[] = [
   '/-/user_settings/personal_access_tokens', '/-/profile/personal_access_tokens',
   'POST /app/installations/*/access_tokens',
 ];
+/** Stage 6b (§6): the calls of the common code hosts that hand out new tokens or keys, for API keys. */
+export const DEFAULT_API_BLOCKED_PATHS: readonly string[] = [
+  'POST /app/installations/*/access_tokens', '/authorizations', 'POST /user/keys', 'POST /repos/*/*/keys',
+  'POST /api/v4/personal_access_tokens', 'POST /api/v4/user/personal_access_tokens', 'POST /api/v4/users/*/personal_access_tokens',
+  'POST /api/v4/users/*/impersonation_tokens', 'POST /api/v4/projects/*/access_tokens', 'POST /api/v4/groups/*/access_tokens', 'POST /api/v4/user/keys',
+];
 
 /** Whether the page or request is one the owner blocked. Unparseable rules block nothing; the schema refuses them. */
 export function isBlocked(rules: readonly string[], target: URL, method: string, credentialOrigins: readonly string[]): string | undefined {
@@ -127,6 +133,18 @@ export const policyPatchSchema = z.object({
   blockedPaths: z.array(blockedPathSchema).max(50).optional(),
 }).strict();
 
+/** Headers the relay sets or drops itself, or that say where and how a request goes: never where a key is put. */
+const RESERVED_HEADERS = /^(?:host|connection|content-.*|transfer-encoding|te|trailer|upgrade|expect|cookie|accept.*|range|if-.*|forwarded|via|proxy-.*|x-forwarded-.*|x-http-method.*|x-method-override|x-original-.*|x-rewrite-.*|x-aeeis-.*|user-agent)$/i;
+/** Stage 6b (§6): where an API key goes, and whether it may change things. */
+export const apiKeyUseSchema = z.object({
+  header: z.string().regex(/^[A-Za-z][A-Za-z0-9-]{0,63}$/, '请求头只写名字，比如 X-Api-Key').refine(name => !RESERVED_HEADERS.test(name), '这个请求头不能放 API Key'),
+  /** `Bearer ` in front of the value. */
+  bearer: z.boolean(),
+  /** Off: GET and HEAD only. */
+  changes: z.boolean(),
+}).strict();
+export type ApiKeyUse = z.infer<typeof apiKeyUseSchema>;
+
 export const credentialSchema = z.object({
   schemaVersion: z.literal(1),
   id: credentialIdSchema,
@@ -135,8 +153,10 @@ export const credentialSchema = z.object({
   /** A person's id, or the group's room id. */
   ownerId: identity,
   label: z.string().trim().min(1).max(LABEL_MAX).refine(noControl),
-  /** 6a: website logins. API keys come with the relay (6b). */
-  kind: z.literal('login'),
+  /** A website login (6a), or an API key used through the relay (6b). */
+  kind: z.enum(['login', 'api_key']),
+  /** API keys only, and always there for one. */
+  apiKey: apiKeyUseSchema.optional(),
   origins: z.array(z.string().url()).min(1).max(20),
   /**
    * Other hosts these sites' login pages load from (§5.1, e.g. `github.githubassets.com`): the login browser may fetch
@@ -173,16 +193,20 @@ export const credentialSchema = z.object({
   rotateSuggested: z.literal(true).optional(),
   /** The last time the hourly login limit refused a password fill (§5.2), and in which Run: the owner is told, by push and in Settings. */
   fillLimited: z.object({ at: isoDate, runId: z.string().min(1).max(200) }).strict().optional(),
-}).strict();
+}).strict().refine(credential => (credential.kind === 'api_key') === Boolean(credential.apiKey), 'Only an API key says where it goes')
+  .refine(credential => credential.kind === 'login' || credential.origins.length === 1, 'An API key is for one host');
 export type Credential = z.infer<typeof credentialSchema>;
 
-export const credentialSecretSchema = z.object({
+const loginSecretSchema = z.object({
   kind: z.literal('login'),
   username: z.string().min(1).max(320),
   password: z.string().min(1).max(SECRET_MAX_BYTES),
   /** Base32 TOTP seed. */
   totp: z.string().regex(/^[A-Z2-7]{16,128}$/).optional(),
 }).strict();
+const apiKeySecretSchema = z.object({ kind: z.literal('api_key'), value: z.string().min(1).max(SECRET_MAX_BYTES) }).strict();
+export const credentialSecretSchema = z.discriminatedUnion('kind', [loginSecretSchema, apiKeySecretSchema]);
+export type LoginSecret = z.infer<typeof loginSecretSchema>;
 export type CredentialSecret = z.infer<typeof credentialSecretSchema>;
 
 export const credentialGrantSchema = z.object({
@@ -203,7 +227,7 @@ export type CredentialGrant = z.infer<typeof credentialGrantSchema>;
 
 export const credentialActionSchema = z.enum([
   'create', 'update', 'delete', 'grant', 'revoke', 'fill', 'session_restore', 'sign_up', 'signed_up', 'keep',
-  'use_denied', 'fill_denied', 'path_denied', 'reveal_denied', 'leak_redacted', 'secret_pattern_redacted', 'session_saved',
+  'api', 'use_denied', 'fill_denied', 'path_denied', 'reveal_denied', 'leak_redacted', 'secret_pattern_redacted', 'session_saved',
 ]);
 export const credentialFieldSchema = z.enum(['username', 'password', 'totp']);
 export type CredentialField = z.infer<typeof credentialFieldSchema>;
@@ -237,6 +261,14 @@ export function normalizeSecret(raw: string, what = '密码'): { value: string; 
   if (Buffer.byteLength(value, 'utf8') > SECRET_MAX_BYTES) throw new CredentialProblem(400, `${what}最多 8 KB`);
   if (!noControl(value)) throw new CredentialProblem(400, `${what}不能含控制字符（中间的换行、制表符也不行）`);
   return { value, edgeSpaces: /^\s|\s$/u.test(value) };
+}
+
+/** An API key as it goes into a header: printable ASCII, spaces around it dropped, and a pasted `Bearer ` too. */
+export function normalizeApiKey(raw: string, bearer: boolean): string {
+  const trimmed = normalizeSecret(raw.replace(/^\uFEFF/, '').trim(), 'API Key').value;
+  const value = bearer ? normalizeSecret(trimmed.replace(/^Bearer\s+/i, ''), 'API Key').value : trimmed;
+  if (!/^[\x20-\x7e]+$/.test(value)) throw new CredentialProblem(400, 'API Key 只能是英文字母、数字和符号：它要放进请求头');
+  return value;
 }
 
 function normalizeTotp(raw: string): string {
@@ -822,14 +854,14 @@ export class PostgresCredentialStore implements CredentialStore {
 export interface VaultScope { owner: string; tenantId: string }
 /** What the settings page shows. Never the username or the value. */
 export interface CredentialView {
-  id: string; label: string; kind: Credential['kind']; origins: string[]; auxiliaryHosts: string[]; status: CredentialStatus; policy: CredentialPolicy;
+  id: string; label: string; kind: Credential['kind']; apiKey?: ApiKeyUse; origins: string[]; auxiliaryHosts: string[]; status: CredentialStatus; policy: CredentialPolicy;
   usernameHint: string; hasTotp: boolean; createdAt: string; updatedAt: string; lastUsedAt?: string; rotateSuggested?: true;
   fillLimited?: { at: string; runId: string };
   createdBy: Credential['createdBy'];
   weakPassword?: true; suggestedOrigins?: string[]; unconfirmedAt?: string;
 }
 /** What `credentials.list` gives the model (§5.2). The masked username only in the owner's own private Runs. */
-export interface RunCredentialView { id: string; label: string; origins: string[]; usernameHint?: string; hasTotp: boolean }
+export interface RunCredentialView { id: string; label: string; kind?: Credential['kind']; origins: string[]; usernameHint?: string; hasTotp: boolean; /** API keys: whether more than GET and HEAD goes through. */ changes?: boolean }
 
 /** A plain host name for `auxiliaryHosts`: lower-case letters, digits, dots and hyphens; no port, no address. */
 export const auxiliaryHostSchema = z.string().trim().toLowerCase().max(253)
@@ -858,6 +890,27 @@ export const updateCredentialSchema = z.object({
   confirmEdgeSpaces: z.boolean().optional(),
 }).strict();
 
+/** Stage 6b (§6): an API key. `value` goes in and never comes back out. */
+export const createApiKeySchema = z.object({
+  kind: z.literal('api_key'),
+  label: createCredentialSchema.shape.label,
+  origin: credentialOriginSchema,
+  value: z.string().max(SECRET_MAX_BYTES + 16),
+  header: apiKeyUseSchema.shape.header.default('Authorization'),
+  bearer: z.boolean().default(true),
+  changes: z.boolean().default(false),
+  policy: policyPatchSchema.optional(),
+}).strict();
+export const updateApiKeySchema = z.object({
+  label: createCredentialSchema.shape.label.optional(),
+  origin: credentialOriginSchema.optional(),
+  value: z.string().max(SECRET_MAX_BYTES + 16).optional(),
+  header: apiKeyUseSchema.shape.header.optional(),
+  bearer: z.boolean().optional(),
+  changes: z.boolean().optional(),
+  policy: policyPatchSchema.optional(),
+}).strict();
+
 export interface CredentialVaultDeps {
   /** The person's own live Bots; `policy.bots` may only name these. */
   ownedBotIds(scope: VaultScope): Promise<string[]>;
@@ -876,6 +929,7 @@ export interface CredentialVaultDeps {
 
 /** Password fills per credential per hour, across all Runs (§5.2). Restoring a saved login does not count. */
 export const FILLS_PER_HOUR = 5;
+const NOT_A_LOGIN = '这是 API Key，不是网站登录：在 shell 或 python 里用 keys';
 export const FILL_LIMIT_REASON = '这个账号这一小时登录太多次';
 /** What the login browser needs to know about a credential. Never the username or a value. */
 export interface HostCredential { id: string; label: string; origins: string[]; auxiliaryHosts: string[]; blockedPaths: string[]; hasTotp: boolean; version: number }
@@ -884,6 +938,10 @@ export type UseRefusal = { ok: false; needsApproval: boolean; reason: string; li
 /** `signingUp`: the account was made by this Run and its sign-up is not recognised yet (§5.6), so the browser goes on looking. */
 export type HostOpen = { ok: true; credential: HostCredential; session?: SavedLogin; redact: Array<{ label: string; value: string }>; signingUp?: true } | UseRefusal;
 export type HostFill = { ok: true; value: string } | UseRefusal;
+/** One request through the relay (§6), as the credential host asks for it. */
+export const keyRequestSchema = z.object({ method: z.enum(METHODS), path: z.string().min(1).max(8000) }).strict();
+/** `target` is the path to send: the one that was checked. `redact`: what to hide in the answer. */
+export type HostKeyUse = { ok: true; label: string; origin: string; target: string; header: { name: string; value: string }; redact: string[] } | UseRefusal;
 /** What the login browser may report about a credential it has open (§5.3, §5.4, §8). */
 export const hostReportSchema = z.object({
   action: z.enum(['use_denied', 'fill_denied', 'path_denied', 'leak_redacted', 'secret_pattern_redacted']),
@@ -1016,7 +1074,7 @@ export class CredentialVault {
 
   static view(credential: Credential): CredentialView {
     return {
-      id: credential.id, label: credential.label, kind: credential.kind, origins: [...credential.origins], auxiliaryHosts: [...(credential.auxiliaryHosts ?? [])], status: credential.status,
+      id: credential.id, label: credential.label, kind: credential.kind, ...(credential.apiKey ? { apiKey: { ...credential.apiKey } } : {}), origins: [...credential.origins], auxiliaryHosts: [...(credential.auxiliaryHosts ?? [])], status: credential.status,
       policy: structuredClone(credential.policy), usernameHint: credential.usernameHint, hasTotp: credential.hasTotp,
       ...(credential.weakPassword ? { weakPassword: true as const } : {}), ...(credential.suggestedOrigins?.length ? { suggestedOrigins: [...credential.suggestedOrigins] } : {}),
       ...(credential.unconfirmedAt ? { unconfirmedAt: credential.unconfirmedAt } : {}),
@@ -1142,7 +1200,41 @@ export class CredentialVault {
     return CredentialVault.view(next);
   }
 
+  private async createApiKey(scope: VaultScope, input: unknown): Promise<CredentialView> {
+    const body = createApiKeySchema.parse(input);
+    const value = normalizeApiKey(body.value, body.bearer);
+    const at = this.now();
+    const credential: Credential = {
+      schemaVersion: 1, id: newCredentialId(), tenantId: scope.tenantId, ownerKind: 'user', ownerId: scope.owner,
+      label: body.label, kind: 'api_key', apiKey: { header: body.header, bearer: body.bearer, changes: body.changes }, origins: [body.origin], source: 'builtin',
+      policy: await this.checkedPolicy(scope, credentialPolicySchema.parse({ blockedPaths: [...DEFAULT_API_BLOCKED_PATHS] }), body.policy),
+      status: 'active', version: 1, usernameHint: '', hasTotp: false,
+      createdBy: { kind: 'person', id: scope.owner }, createdAt: at, updatedAt: at,
+    };
+    await this.store.insert(credential, { kind: 'api_key', value }, { tenantId: scope.tenantId, credentialId: credential.id, action: 'create', actor: scope.owner, outcome: 'ok', at });
+    return CredentialVault.view(credential);
+  }
+
+  private async updateApiKey(scope: VaultScope, id: string, input: unknown): Promise<CredentialView> {
+    const body = updateApiKeySchema.parse(input);
+    await this.checkedPolicy(scope, credentialPolicySchema.parse({}), { bots: body.policy?.bots, rooms: body.policy?.rooms });
+    const at = this.now();
+    const next = await this.store.update(scope.tenantId, id, credential => {
+      if (credential.ownerKind !== 'user' || credential.ownerId !== scope.owner || !credential.apiKey) throw new CredentialProblem(404, '没有这条凭据');
+      if (credential.status === 'frozen') throw new CredentialProblem(409, '这条凭据已冻结，不能改');
+      const apiKey = { header: body.header ?? credential.apiKey.header, bearer: body.bearer ?? credential.apiKey.bearer, changes: body.changes ?? credential.apiKey.changes };
+      const origin = body.origin ?? credential.origins[0]!;
+      const secret = body.value === undefined ? undefined : { kind: 'api_key' as const, value: normalizeApiKey(body.value, apiKey.bearer) };
+      const updated: Credential = { ...credential, label: body.label ?? credential.label, origins: [origin], apiKey, policy: mergePolicy(credential.policy, body.policy), updatedAt: at, ...(secret ? { version: credential.version + 1 } : {}) };
+      if (secret) delete updated.rotateSuggested;
+      const revoke = revocation(credential, updated, origin !== credential.origins[0]);
+      return { credential: updated, ...(secret ? { secret } : {}), ...(revoke ? { revoke } : {}) };
+    }, credential => ({ tenantId: scope.tenantId, credentialId: credential.id, action: 'update', actor: scope.owner, outcome: 'ok', at }));
+    return CredentialVault.view(next);
+  }
+
   async create(scope: VaultScope, input: unknown): Promise<CredentialView> {
+    if ((input as { kind?: unknown } | null)?.kind === 'api_key') return this.createApiKey(scope, input);
     const body = createCredentialSchema.parse(input);
     const username = normalizeUsername(body.username);
     const password = CredentialVault.password(body.password, body.confirmEdgeSpaces);
@@ -1162,8 +1254,8 @@ export class CredentialVault {
   }
 
   async update(scope: VaultScope, id: string, input: unknown): Promise<CredentialView> {
+    if ((await this.mine(scope, id)).kind === 'api_key') return this.updateApiKey(scope, id, input);
     const body = updateCredentialSchema.parse(input);
-    await this.mine(scope, id);
     const valueChanges = body.username !== undefined || body.password !== undefined || body.totp !== undefined;
     // Bot checks and value checks happen before the lock; the change itself is decided on the current record.
     const policyPatch = body.policy;
@@ -1181,11 +1273,12 @@ export class CredentialVault {
       const policy = mergePolicy(credential.policy, policyPatch);
       const origins = body.origins ? [...new Set(body.origins)] : credential.origins;
       const originsChanged = origins.length !== credential.origins.length || origins.some(origin => !credential.origins.includes(origin));
-      const secret = valueChanges && current ? {
+      const stored = current?.secret.kind === 'login' ? current.secret : undefined;
+      const secret = valueChanges && stored ? {
         kind: 'login' as const,
-        username: username ?? current.secret.username,
-        password: password ?? current.secret.password,
-        ...(totp === null ? {} : totp ? { totp } : current.secret.totp ? { totp: current.secret.totp } : {}),
+        username: username ?? stored.username,
+        password: password ?? stored.password,
+        ...(totp === null ? {} : totp ? { totp } : stored.totp ? { totp: stored.totp } : {}),
       } : undefined;
       const updated: Credential = {
         ...credential, label: body.label ?? credential.label, origins, policy, updatedAt: at,
@@ -1312,6 +1405,48 @@ export class CredentialVault {
     return { tenantId: run.tenantId, credentialId: id, action, actor: `bot:${run.botId}`, runId: run.runId, botId: run.botId, outcome, at: this.now(), ...extra };
   }
 
+  /** Records a use that worked, and when it was: kept on the credential at most once a minute, for 「上次用」 in Settings. */
+  private async recordUsed(credential: Credential, use: CredentialUse): Promise<void> {
+    if (credential.lastUsedAt && Date.parse(use.at) - Date.parse(credential.lastUsedAt) < 60_000) return this.store.recordUse(use);
+    await this.store.update(credential.tenantId, credential.id, current => ({ credential: { ...current, lastUsedAt: use.at } }), () => use);
+  }
+
+  /**
+   * One request with an API key (§6), checked as it is made: checks 1 and 2, the method (reading only unless the owner
+   * let it change things), and the paths the owner blocked. The value goes to the credential host, which puts it into
+   * the header; the path sent is the one checked here.
+   */
+  async useKeyForHost(run: RunUseContext, id: string, input: unknown): Promise<HostKeyUse> {
+    const request = keyRequestSchema.parse(input);
+    const decision = await this.check(run, id);
+    if (!decision.ok) return decision;
+    const found = await this.store.secret(run.tenantId, id);
+    if (!found) return { ok: false, needsApproval: false, reason: '没有这条凭据' };
+    const { credential, secret } = found;
+    if (secret.kind !== 'api_key' || !credential.apiKey) return { ok: false, needsApproval: false, reason: '这是网站登录，不是 API Key：用 browser 的 session' };
+    const origin = credential.origins[0]!;
+    const deny = async (reason: string): Promise<UseRefusal> => {
+      await this.store.recordUse(this.use(run, id, 'path_denied', 'denied', { origin, reason: reason.slice(0, 300) }));
+      return { ok: false, needsApproval: false, reason };
+    };
+    let url: URL | undefined;
+    if (request.path.startsWith('/')) try { url = new URL(origin + request.path); } catch { /* refused below */ }
+    // `..` left after parsing is one the server may still resolve (`%2e%2e%2f`): the path would not be the one checked.
+    if (!url || url.origin !== origin || pathSegments(url.pathname).some(part => part === '.' || part === '..' || part.includes('\\'))) return deny('地址写得不对：只写这个主机上的路径，不带 ..');
+    const shown = `${request.method} ${url.pathname}`.slice(0, 200);
+    if (!credential.apiKey.changes && request.method !== 'GET' && request.method !== 'HEAD') return deny(`这条 Key 只开了读取（GET），没发 ${shown}。要改东西，主人在设置里打开`);
+    if (isBlocked(credential.policy.blockedPaths, url, request.method, credential.origins)) return deny(`主人挡住了这个接口：${shown}`);
+    try { await this.recordUsed(credential, this.use(run, id, 'api', 'ok', { origin, reason: shown })); }
+    catch (error) { if (error instanceof CredentialProblem) return { ok: false, needsApproval: false, reason: error.message }; throw error; }
+    // A value kept with its scheme (`Basic …`, `token …`) is hidden without it too: that part is the secret.
+    const bare = secret.value.split(/\s+/).at(-1)!;
+    return {
+      ok: true, label: credential.label, origin, target: url.pathname + url.search,
+      header: { name: credential.apiKey.header, value: credential.apiKey.bearer ? `Bearer ${secret.value}` : secret.value },
+      redact: [...new Set([secret.value, ...(bare.length >= SECRET_MIN_CHARS ? [bare] : [])])],
+    };
+  }
+
   /**
    * Before the login browser opens (§5.3): checks 1 and 2, then the saved login if there is one, recorded as
    * `session_restore` because restoring is a use. The password comes along only for the Run's redaction table (§8).
@@ -1322,8 +1457,9 @@ export class CredentialVault {
     const found = await this.store.secret(run.tenantId, id);
     if (!found) return { ok: false, needsApproval: false, reason: '没有这条凭据' };
     const { credential, secret } = found;
+    if (secret.kind !== 'login') return { ok: false, needsApproval: false, reason: NOT_A_LOGIN };
     const session = await this.store.loadSession(run.tenantId, id, this.now());
-    if (session) await this.store.recordUse(this.use(run, id, 'session_restore', 'ok', { origin: session.origin }));
+    if (session) await this.recordUsed(credential, this.use(run, id, 'session_restore', 'ok', { origin: session.origin }));
     return {
       ok: true,
       credential: CredentialVault.hostView(credential),
@@ -1347,6 +1483,7 @@ export class CredentialVault {
     const found = await this.store.secret(run.tenantId, id);
     if (!found) return { ok: false, needsApproval: false, reason: '没有这条凭据' };
     const { credential, secret } = found;
+    if (secret.kind !== 'login') return { ok: false, needsApproval: false, reason: NOT_A_LOGIN };
     const pageOrigin = originOf(origin);
     if (!pageOrigin || !credential.origins.includes(pageOrigin)) {
       // §5.6: a site a sign-up ended on, waiting for the owner's 「加上」, says so instead of a bare refusal.
@@ -1365,7 +1502,7 @@ export class CredentialVault {
       return { ok: true, value: totpCode(secret.totp, (this.deps.now?.() ?? new Date()).getTime()) };
     }
     if (field === 'username') {
-      await this.store.recordUse(this.use(run, id, 'fill', 'ok', { origin: pageOrigin, field }));
+      await this.recordUsed(credential, this.use(run, id, 'fill', 'ok', { origin: pageOrigin, field }));
       return { ok: true, value: secret.username };
     }
     const now = this.deps.now?.() ?? new Date();
@@ -1517,7 +1654,7 @@ export class CredentialVault {
     const personal = await this.store.list(run.tenantId, 'user', run.botOwner);
     const channel = run.roomId ? await this.store.list(run.tenantId, 'channel', run.roomId) : [];
     return [...personal, ...channel].filter(credential => !ineligibility(credential, run)).map(credential => ({
-      id: credential.id, label: credential.label, origins: [...credential.origins], hasTotp: credential.hasTotp,
+      id: credential.id, label: credential.label, kind: credential.kind, origins: [...credential.origins], hasTotp: credential.hasTotp, ...(credential.apiKey ? { changes: credential.apiKey.changes } : {}),
       // §7: in a group Run, nobody sees the owner's username, not even masked.
       ...(!run.roomId && credential.ownerKind === 'user' ? { usernameHint: credential.usernameHint } : {}),
     }));

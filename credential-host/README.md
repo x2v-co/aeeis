@@ -16,6 +16,21 @@ Run 容器 ──browse.py──▶ Run 的 proxy 容器（转发，带 Run 通�
 - 值：通过第 3、4 条之后才向 API 要，一次一个字段；密码每条凭据每小时最多填 5 次（所有 Run 加起来）。TOTP 验证码在 API 里算，种子不出 API。
 - 回给模型的地址、标题、页面文字都过抹除表；截图里填过的输入框和会被抹除的文字涂黑。命中记 `leak_redacted`（凭据标成「建议更换」）或 `secret_pattern_redacted`。
 
+## API Key（第 6 节）
+
+`/key/<cred_id>/<path>` 是容器里的命令用一条 API Key 发的一个请求（`key_relay.py`）：
+
+- 同样先查通行证、来源和 Run；然后**每个请求**都问 API（`/credential-host/key`）：能不能用、有没有允许、这个方法和路径行不行。都过了才拿到值，放进那一个请求头，用 TLS 发给这条 Key 绑定的主机。
+- 主机解析到内网地址就拒绝；跳转不跟。凭据主机自己要能连外网的 443。
+- 响应只放行文本类，抹掉这条 Key 和像秘密的内容。流式响应边到边发，只留住还可能是秘密开头的那一截。
+- 请求体最多 5 MB，不按流式来的响应最多 10 MB，同时最多 16 个请求。
+
+更新这一部分要三样一起上：API、凭据主机镜像、沙箱镜像（里面的 `proxy.py` 转发 `/key/`）。旧的沙箱镜像会回 `403 Only login-browser steps are forwarded`。
+
+宿主机上 `host.py` 旁边要有 `key_relay.py`，少了它 `host.py` 起不来。先上 API，再上凭据主机。
+
+回退前先删掉所有 API Key：旧的 API 不认识这一类凭据，读到就报错，那个人的整个凭据列表都打不开。
+
 ## 配置
 
 API（`stack.env` 或 secrets）：
@@ -51,7 +66,3 @@ API（`stack.env` 或 secrets）：
 `--log-driver none` 不能省：登录浏览器用标准输出和 `host.py` 说话，人来处理时的画面、登录成功后要存的会话（cookie）都从这里过。Docker 默认会把标准输出写进宿主机的日志文件，直到容器删掉。
 
 这时 `host.py` 要能用 Docker（跑在 VM 上，或者容器里挂 Docker socket）。
-
-## 还没有的（第 6a-3 步）
-
-Run 里的 `browse.py` 带 `session` 发到转发口（proxy 容器的 3130）、引擎开 Run 时签发和续发通行证（`DockerSandbox.deliverRunPass`）、`credentials.list`、审批卡片、人来一下的画面、Bot 注册、设置里的标签、超过每小时次数时通知主人。

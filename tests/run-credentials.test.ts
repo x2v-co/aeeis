@@ -248,3 +248,94 @@ describe('saved logins in the engine', () => {
     expect(JSON.stringify((await h.repository.get(run.id)).steps.flatMap(step => step.observations))).toContain('credentials_unavailable');
   });
 });
+
+describe('API keys in the engine (§6)', () => {
+  const KEY_A = `cred_${'b'.repeat(32)}`, KEY_B = `cred_${'c'.repeat(32)}`;
+  function keyHarness(keys: string[], options: { login?: boolean; tools?: string[] } = {}) {
+    const vault = fakeVault();
+    vi.mocked(vault.port.listForRun).mockImplementation(async () => [
+      { id: CRED, label: 'GitHub 工作号', kind: 'login', origins: ['https://github.com'], hasTotp: true },
+      { id: KEY_A, label: 'GitHub 只读', kind: 'api_key', origins: ['https://api.github.com'], hasTotp: false, changes: false },
+      { id: KEY_B, label: 'Linear', kind: 'api_key', origins: ['https://api.linear.app'], hasTotp: false, changes: true },
+    ]);
+    const repository = new InMemoryRunRepository();
+    const tool = (options.tools ?? ['shell'])[0]!;
+    const invoke = vi.fn<ToolGateway['invoke']>(async request => ({ status: 'completed', output: { stdout: '{"login":"x"}' }, outputRefs: ['out'], receipt: {
+      schemaVersion: 'receipt/1', receiptId: 'receipt_00000000-0000-0000-0000-000000000001', provider: 'local', operation: request.toolId, requestHash: 'a'.repeat(64), inputRefs: [request.taskId], outputRefs: ['out'], capabilitiesUsed: ['network'], startedAt: new Date().toISOString(), status: 'completed' } }));
+    const tools: ToolGateway = { listTools: async () => (options.tools ?? ['shell']).map(id => ({ id, version: '3', capabilities: ['network', 'write'], inputSchema: {}, outputSchema: {} })), invoke };
+    const prompts: string[] = [];
+    const complete = vi.fn(async (request: ModelRequest) => {
+      const input = request.input as any;
+      if (request.system.includes('Plan a real deliverable')) return { value: { summary: 'Call it', nodes: [{ id: 'call', title: 'Call', instruction: 'Call the API', dependsOn: [] }] } };
+      if (request.system.includes('Independently review')) return { value: { verdict: 'accepted', summary: 'Checked' } };
+      prompts.push(request.system);
+      if (!input.observations.length && !input.executionBudget.finalOnly) return { value: { type: 'tool', tool: 'credentials.list' } };
+      if (input.observations.length === 1 && !input.executionBudget.finalOnly) return { value: { type: 'capability', toolId: tool, toolVersion: '3', purpose: 'Read', input: tool === 'browser' ? { session: CRED } : { command: 'curl x', keys } } };
+      const refs = (input.availableEvidenceRefs as string[]).slice(0, 1);
+      return { value: { type: 'finish', title: 'Done', content: `Done. [${refs[0]}]`, evidenceRefs: refs, limitations: ['x'] } };
+    });
+    const engine = new AgentEngine(repository, { model: { pin: { model: 'fixture', endpoint: 'http://localhost', promptVersion: 'test' }, complete }, tools, executionLimits: { maxNodeIterations: 4 }, credentials: vault.port });
+    const settle = async (id: string) => {
+      for (let i = 0; i < 30; i++) {
+        const status = await engine.advance(id);
+        const run = await repository.get(id);
+        if (status === 'needs_approval' && !run.actionApproval) { const plan = run.plans.at(-1)!; await engine.command(id, 'approve', { planHash: plan.hash, planVersion: plan.version }); continue; }
+        if (status === 'needs_approval' && run.actionApproval?.status !== 'pending') { const plan = run.plans.at(-1)!; await engine.command(id, 'approve', { planHash: plan.hash, planVersion: plan.version }); continue; }
+        if (['succeeded', 'failed', 'unknown', 'needs_approval'].includes(status)) return status;
+      }
+      return (await repository.get(id)).status;
+    };
+    const create = () => engine.create({ goal: 'Call GitHub', allowedTools: options.tools ?? ['shell'], materials: [{ title: 'T', source: 'user-input', content: 'Call it' }], actionPolicy: { allow: options.tools ?? ['shell'] }, credentials: { botId: 'bot_1' } } as any);
+    return { vault, repository, engine, invoke, prompts, settle, create };
+  }
+  const listing = (run: any) => run.steps.flatMap((step: any) => step.observations).find((item: any) => item.tool === 'credentials.list').result;
+
+  it('asks for each key on its own card before the command runs, and runs it once', async () => {
+    const h = keyHarness([KEY_A, KEY_B]);
+    const run = await h.create();
+    expect(await h.settle(run.id)).toBe('needs_approval');
+    let waiting = await h.repository.get(run.id);
+    expect(listing(waiting)).toMatchObject({ credentials: [], keys: [{ id: KEY_A, host: 'api.github.com', url: `http://aeeis-proxy:3130/key/${KEY_A}`, changes: false }, { id: KEY_B, changes: true }] });
+    expect(h.prompts[0]).toContain('API keys: this Run');
+    expect(h.prompts[0]).not.toContain('Saved logins: this Run');
+    expect(waiting.actionApproval).toMatchObject({ ref: credentialRef(KEY_A), reason: expect.stringContaining('调用 api.github.com') });
+    expect(explainRun(waiting).attention.nextAction).toContain('API Key');
+    await h.engine.command(run.id, 'approve-action', { idempotencyKey: waiting.actionApproval!.idempotencyKey, decision: 'always' });
+    expect(await h.settle(run.id)).toBe('needs_approval');
+    waiting = await h.repository.get(run.id);
+    expect(waiting.actionApproval).toMatchObject({ ref: credentialRef(KEY_B), reason: expect.stringContaining('能改东西') });
+    expect(h.invoke).not.toHaveBeenCalled();
+    await h.engine.command(run.id, 'approve-action', { idempotencyKey: waiting.actionApproval!.idempotencyKey, decision: 'once' });
+    expect(await h.settle(run.id)).toBe('succeeded');
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+    expect(h.vault.grants.map(grant => [grant.id, grant.kind])).toEqual([[KEY_A, 'lasting'], [KEY_B, 'run']]);
+  });
+
+  it('runs nothing when the owner says no, and says which key', async () => {
+    const h = keyHarness([KEY_A]);
+    const run = await h.create();
+    await h.settle(run.id);
+    await h.engine.command(run.id, 'approve-action', { idempotencyKey: (await h.repository.get(run.id)).actionApproval!.idempotencyKey, decision: 'deny' });
+    await h.settle(run.id);
+    expect(h.invoke).not.toHaveBeenCalled();
+    const observed = (await h.repository.get(run.id)).steps.flatMap(step => step.observations).find(item => item.argument === credentialRef(KEY_A))!;
+    expect(observed).toMatchObject({ tool: 'shell' });
+    expect(JSON.stringify(observed.result)).toContain(`API key ${KEY_A}`);
+  });
+
+  it('does not take a website login for a key, and shows each kind only to a Run with the tool for it', async () => {
+    const wrong = keyHarness([CRED]);
+    const run = await wrong.create();
+    await wrong.settle(run.id);
+    const ended = await wrong.repository.get(run.id);
+    expect(wrong.invoke).not.toHaveBeenCalled();
+    expect(ended.actionApproval).toBeUndefined();
+    expect(JSON.stringify(ended.steps)).toContain('website login, not an API key');
+    const browser = keyHarness([], { tools: ['browser'] });
+    const other = await browser.create();
+    await browser.settle(other.id);
+    const seen = listing(await browser.repository.get(other.id));
+    expect(seen.credentials.map((item: any) => item.id)).toEqual([CRED]);
+    expect(seen.keys).toBeUndefined();
+  });
+});

@@ -6,9 +6,9 @@ import { response, date, runId, ownedBot, fixture, runFixture, harness, start, d
  * vault, with 允许 / 只允许这一次 / 拒绝 and no 阻止.
  */
 const CRED = `cred_${'d'.repeat(32)}`;
-const reason = '这个 Bot 想用「GitHub。工作号」登录 github.com\n允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run。';
+const loginReason = '这个 Bot 想用「GitHub。工作号」登录 github.com\n允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run。';
 
-function waitingView() {
+function waitingView(reason = loginReason) {
   const view = fixture('bot');
   view.tasks[0] = { ...view.tasks[0]!, status: 'needs_approval', runId, latestRunId: runId,
     pendingAction: { kind: 'tool', ref: `credential:${CRED}`, reason, idempotencyKey: 'login-key-1', step: '登录 GitHub' },
@@ -18,8 +18,8 @@ function waitingView() {
 }
 const card = () => doc().querySelector<HTMLElement>('#conversation-messages .decision-card[data-decision-task="task_a"]');
 
-async function open(granted?: 'always' | 'once') {
-  const h = harness(waitingView(), { owned: true, handler: (url: string, init: any) => init?.method === 'POST' && url === `/api/runs/${runId}/approve-action`
+async function open(granted?: 'always' | 'once', reason?: string) {
+  const h = harness(waitingView(reason), { owned: true, handler: (url: string, init: any) => init?.method === 'POST' && url === `/api/runs/${runId}/approve-action`
     ? response({ id: runId, status: 'running', actionApproval: { status: 'approved', idempotencyKey: 'login-key-1', decision: granted ?? JSON.parse(init.body).decision } })
     : undefined });
   start(h.fetch, { local: { 'aeeis.bot': ownedBot.id } });
@@ -56,10 +56,19 @@ describe('the saved-login card in the chat', () => {
   });
 });
 
+it('words the card of an API key as one: no password, no login browser (§6)', async () => {
+  await open('always', '这个 Bot 想用「GitHub 只读」调用 api.github.com\nAPI Key：它看不到这个值，请求只发给 api.github.com。只能读取（GET）。');
+  expect(card()!.querySelector('.decision-card-title')!.textContent).toBe('这个 Bot 想用「GitHub 只读」调用 api.github.com');
+  expect(card()!.querySelector('.decision-card-note')!.textContent).toBe('API Key：它看不到这个值，请求只发给 api.github.com。只能读取（GET）。');
+  expect(card()!.textContent).not.toContain('密码');
+  card()!.querySelector<HTMLButtonElement>('[data-card-decision="always"]')!.click();
+  await vi.waitFor(() => expect(el('conversation-status').textContent).toContain('以后用这条 Key'));
+});
+
 describe('the saved-login card on the Run page', () => {
   it('shows the vault\'s words and sends 允许, 只允许这一次 or 拒绝, never 阻止', async () => {
     const waiting = { ...runFixture(), status: 'needs_approval', steps: [{ taskId: 'node_report', status: 'running' }],
-      actionApproval: { status: 'pending', kind: 'tool', ref: `credential:${CRED}`, taskId: 'node_report', idempotencyKey: 'login-key-1', reason, requestedAt: date } };
+      actionApproval: { status: 'pending', kind: 'tool', ref: `credential:${CRED}`, taskId: 'node_report', idempotencyKey: 'login-key-1', reason: loginReason, requestedAt: date } };
     const h = harness(fixture('bot'), { handler: (url: string) => url === `/api/runs/${runId}` ? response(waiting) : undefined });
     start(h.fetch, { path: `/runs/${runId}` });
     const panel = () => el('decision-review-actions');
