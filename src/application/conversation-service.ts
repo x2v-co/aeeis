@@ -27,6 +27,7 @@ export class ReplayablePreparationError extends Conflict {
 }
 import { followupHash, followupRunId, idempotencyKeySchema } from '../runtime/thread-followups.js';
 import { redactRunData } from '../runtime/run-debug.js';
+import { credentialOfRef, isSignUpRef, SIGN_UP_REF_PREFIX } from '../runtime/run-credentials.js';
 import { ThreadService } from './thread-service.js';
 
 const idSchema = z.string().min(1).max(100);
@@ -264,6 +265,15 @@ function pendingAction(run: AgentRun | undefined): { kind: 'tool' | 'agent'; ref
   const step = clipTitle(run.plans.at(-1)?.nodes.find(node => node.id === action.taskId)?.title ?? '');
   const reason = action.reason.trim();
   return { kind: action.kind, ref: action.ref, reason: reason.length > 600 ? `${reason.slice(0, 600)}…` : reason, idempotencyKey: action.idempotencyKey, ...(step ? { step } : {}) };
+}
+/**
+ * The words of a sign-up or saved-login card, for the owner, who decides by the site and the username: nothing written
+ * elsewhere in the chat may hide them (vault §5.6). AEEIS writes these words, and takes the host from the URL; anything else
+ * that looks like a secret by itself still goes.
+ */
+function credentialCardReason(action: { ref: string; reason: string }): string {
+  const host = isSignUpRef(action.ref) ? action.ref.slice(SIGN_UP_REF_PREFIX.length) : '';
+  return host ? action.reason.split(host).map(part => redactRunData(part)).join(host) : redactRunData(action.reason);
 }
 function pendingQuestion(run: { status: string; question?: { text?: string } } | undefined): { text: string } | undefined {
   if (!run || run.status !== 'needs_input') return;
@@ -561,7 +571,14 @@ export class ConversationService implements LifeThreadInbox {
     const comparisons = this.ownerActor(actor, scope) ? await this.readTaskComparisons(conversation, scope, actor, storedSettings) : undefined;
     const taskSettings = storedSettings || comparisons?.length ? { skills: storedSettings?.skills ?? [], models: storedSettings?.models ?? [], ...(comparisons?.length ? { comparisons } : {}) } : undefined;
     const borrowed = await this.borrowedView(conversation, scope);
-    return redactRunData({ ...conversation, tasks, ...(borrowed ? { borrowed } : {}), ...(lastDelivery ? { lastDelivery } : {}), ...(acceptedPractice ? { acceptedPractice } : {}), ...(taskSettings ? { taskSettings } : {}), messages: visibleConversationMessages(conversation.messages).slice(-100).map(message => { const reply = message.execution ? replies.get(message.execution.runId) : undefined; return { ...this.messageView(message), effectiveTaskIds: effectiveTasks(conversation, message), ...(reply ? { reply } : {}) }; }), hasEarlierMessages: visibleConversationMessages(conversation.messages).length > 100 });
+    const shown = redactRunData({ ...conversation, tasks, ...(borrowed ? { borrowed } : {}), ...(lastDelivery ? { lastDelivery } : {}), ...(acceptedPractice ? { acceptedPractice } : {}), ...(taskSettings ? { taskSettings } : {}), messages: visibleConversationMessages(conversation.messages).slice(-100).map(message => { const reply = message.execution ? replies.get(message.execution.runId) : undefined; return { ...this.messageView(message), effectiveTaskIds: effectiveTasks(conversation, message), ...(reply ? { reply } : {}) }; }), hasEarlierMessages: visibleConversationMessages(conversation.messages).length > 100 });
+    if (owner && Array.isArray(shown.tasks)) for (const { run, task } of loaded) {
+      const { action, humanStep } = run ?? {};
+      const view = shown.tasks.find(item => item.id === task.id) as { pendingAction?: { reason: string }; pendingHumanStep?: { label?: string } } | undefined;
+      if (action && view?.pendingAction && (isSignUpRef(action.ref) || credentialOfRef(action.ref))) view.pendingAction = { ...view.pendingAction, reason: credentialCardReason(action) };
+      if (humanStep?.label && view?.pendingHumanStep) view.pendingHumanStep = { ...view.pendingHumanStep, label: redactRunData(humanStep.label) };
+    }
+    return shown;
   }
   /** For a conversation with someone else's Bot: whose it is and whether it is still open to this person. */
   private async borrowedView(conversation: Conversation, scope: Ownership): Promise<{ owner: string; ownerName: string; state: 'open' | 'closed' | 'retired' } | undefined> {

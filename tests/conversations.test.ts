@@ -1,3 +1,4 @@
+import { approvalReason, credentialRef, SIGN_UP_CAUTION, signUpReason, signUpRef } from '../src/runtime/run-credentials.js';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -1501,6 +1502,44 @@ describe('single-entry conversation routing', () => {
     expect(JSON.stringify(waiting)).not.toContain('Complete task');
     await f.repository.mutate(runId, run => { run.actionApproval = { ...run.actionApproval!, status: 'denied', decision: 'deny' }; run.status = 'running'; });
     expect((await f.fresh(entry.id)).tasks.find((item: { id: string }) => item.id === aId).pendingAction).toBeUndefined();
+  });
+  it('shows the owner the real username on a sign-up card, whatever else the chat says about it', async () => {
+    const f = await fixture(), entry = await f.create();
+    const a = await f.addTask(entry.id, '任务甲');
+    const aId = a.message.route.taskIds[0];
+    // Text that makes the filter hide the address everywhere else in the chat.
+    const said = await f.post(entry.id, { text: '备注 password=bot-demo@example.org', taskIds: [aId], expectedRevision: a.conversation.revision, intent: 'discuss' });
+    expect(said.statusCode, said.body).toBeLessThan(300);
+    const started = await f.post(entry.id, { text: '用 bot-demo@example.org 注册', taskIds: [aId], expectedRevision: said.json().conversation.revision, intent: 'execute' });
+    expect(started.statusCode, started.body).toBe(202);
+    const runId = started.json().runId;
+    const reason = signUpReason({ host: 'signup.example.com', username: 'bot-demo@example.org' }, SIGN_UP_CAUTION.untrusted);
+    const ask = (ref: string, words: string) => f.repository.mutate(runId, run => {
+      run.status = 'needs_approval';
+      run.actionApproval = { status: 'pending', kind: 'tool', ref, taskId: 'work', idempotencyKey: 'call-key-1', inputHash: 'h', reason: words, requestedAt: new Date().toISOString() };
+    });
+    const card = async () => { const view = await f.fresh(entry.id); return { view, reason: view.tasks.find((item: { id: string }) => item.id === aId).pendingAction.reason as string }; };
+    await ask(signUpRef('signup.example.com'), reason);
+    const shown = await card();
+    expect(shown.reason).toBe(reason);
+    expect(JSON.stringify(shown.view.messages)).not.toContain('bot-demo@example.org');
+    // Something that is a secret by itself still goes, and other actions' reasons keep the whole filter.
+    await ask(signUpRef('signup.example.com'), signUpReason({ host: 'signup.example.com', username: 'sk-ant-abcdefghijkl' }));
+    expect((await card()).reason).not.toContain('sk-ant-abcdefghijkl');
+    const withPort = signUpReason({ host: 'token.example.com:8443', username: 'bot-demo@example.org' });
+    await ask(signUpRef('token.example.com:8443'), withPort);
+    expect((await card()).reason).toBe(withPort);
+    const login = approvalReason({ label: 'bot-demo@example.org', origins: ['https://example.com'] });
+    await ask(credentialRef(`cred_${'c'.repeat(32)}`), login);
+    expect((await card()).reason).toBe(login);
+    await ask('publish@1', '发给 bot-demo@example.org');
+    expect((await card()).reason).toBe('发给 [REDACTED]');
+    // The card that asks for a person names the saved login too.
+    await f.repository.mutate(runId, run => {
+      run.status = 'needs_input'; delete run.actionApproval;
+      run.humanStep = { status: 'waiting', kind: 'captcha', credentialId: `cred_${'c'.repeat(32)}`, label: 'bot-demo@example.org', reason: '验证', taskId: 'work', requestedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() };
+    });
+    expect((await f.fresh(entry.id)).tasks.find((item: { id: string }) => item.id === aId).pendingHumanStep.label).toBe('bot-demo@example.org');
   });
   it('answers and retries from the task row without moving focus, and priority only changes scheduling rank', async () => {
     const f = await fixture(), entry = await f.create();

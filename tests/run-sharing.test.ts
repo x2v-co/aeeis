@@ -235,6 +235,18 @@ describe('share storage and redaction helpers', () => {
     for (const secret of ['hidden-value', 'env-value', 'abcdefgh', 'query-secret', 'user:pass', 'json-secret']) expect(JSON.stringify(result)).not.toContain(secret);
     expect(Buffer.byteLength(capDebugField('😀'.repeat(9000)))).toBeLessThanOrEqual(MAX_DEBUG_FIELD_BYTES);
   });
+  it('does not take a sign-in form field or a selector for a credential, and still hides real ones', () => {
+    const say = (text: string) => redactRunData({ text, copy: 'bot-demo@example.org hunter2-value' });
+    for (const field of ['auth-email', 'auth_email', 'auth-username', 'auth-user-name', 'auth-phone']) {
+      expect(say(`type #${field}=bot-demo@example.org`)).toEqual({ text: `type #${field}=bot-demo@example.org`, copy: 'bot-demo@example.org hunter2-value' });
+    }
+    expect(say('click #auth-go:has-text("Create account")').text).toBe('click #auth-go:has-text("Create account")');
+    // Only a colon directly before the pseudo-class is a selector.
+    for (const text of ['password=not(hunter2-value', 'password: has(hunter2-value']) expect(say(text).text).not.toContain('hunter2-value');
+    for (const field of ['auth', 'auth-pass', 'auth-email-token', 'auth-email-code', 'x-auth-key', 'password', 'email-password', 'auth-username-secret']) {
+      expect(JSON.stringify(say(`type #${field}=hunter2-value`)), field).not.toContain('hunter2-value');
+    }
+  });
   it('scrubs short credentials, private keys and fenced or incomplete JSON environment data', () => {
     const result = redactRunData({ password: 'pin', note: 'password was pin',
       output: '```json\n{"env":{"CUSTOM":"fenced-secret"},"note":"fenced-secret"}\n```',
