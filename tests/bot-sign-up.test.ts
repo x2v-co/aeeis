@@ -1,3 +1,4 @@
+import { LOCAL_TOOLS_PROVIDER } from '../src/tool-failures.js';
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.js';
@@ -262,12 +263,12 @@ describe('the engine before a sign-up goes out (§5.6)', () => {
     { action: 'new_credential', label: 'Example', username: 'bot-demo@example.org', selector: '#password' },
     { action: 'click', selector: '[type=submit]' },
   ] };
-  function harness(executionReview?: 'required' | 'auto' | 'yolo', lookFirst = false, allow = ['browser']) {
+  function harness(executionReview?: 'required' | 'auto' | 'yolo', lookFirst = false, allow = ['browser'], provider = 'local') {
     const repository = new InMemoryRunRepository();
     const vault: RunCredentialPort = { listForRun: vi.fn(async () => []), check: vi.fn(async () => ({ ok: true as const, via: 'signing_up' as const })), grant: vi.fn() as any };
     const invoke = vi.fn<ToolGateway['invoke']>(async request => ({
       status: 'completed', output: { credentialId: `cred_${'c'.repeat(32)}`, signedUp: true, title: 'Welcome' }, outputRefs: ['page'], receipt: {
-        schemaVersion: 'receipt/1', receiptId: `receipt_00000000-0000-0000-0000-${String(invoke.mock.calls.length).padStart(12, '0')}`, provider: 'local', operation: request.toolId,
+        schemaVersion: 'receipt/1', receiptId: `receipt_00000000-0000-0000-0000-${String(invoke.mock.calls.length).padStart(12, '0')}`, provider, operation: request.toolId,
         requestHash: 'a'.repeat(64), inputRefs: [request.taskId], outputRefs: ['page'], capabilitiesUsed: ['network'], startedAt: new Date().toISOString(), status: 'completed',
       },
     }));
@@ -350,11 +351,18 @@ describe('the engine before a sign-up goes out (§5.6)', () => {
     expect((await repository.get(run.id)).events.filter(item => item.type === 'action.approval_requested')).toHaveLength(1);
   });
 
-  it('says outside text was read also when the browser is not on the allow list, as a Run in a chat has it', async () => {
-    const { repository, create, settle } = harness('required', true, []);
+  it.each(['local', LOCAL_TOOLS_PROVIDER])('says outside text was read also when the browser is not on the allow list, as a Run in a chat has it (%s)', async provider => {
+    const { repository, create, settle } = harness('required', true, [], provider);
     const run = await create();
     expect(await settle(run.id, ref => ref.startsWith('signup:') ? undefined : 'once')).toEqual({ status: 'needs_approval', cards: ['browser@3', 'signup:signup.example.com'] });
     expect((await repository.get(run.id)).actionApproval!.reason.split('\n')[2]).toContain('读过外面来的文字');
+  });
+
+  it('gives no such warning when the Run has read nothing yet', async () => {
+    const { repository, create, settle } = harness('required', false, [], LOCAL_TOOLS_PROVIDER);
+    const run = await create();
+    await settle(run.id, () => undefined);
+    expect((await repository.get(run.id)).actionApproval!.reason.split('\n')).toHaveLength(2);
   });
 
   it('tells the Bot when the owner says no, and sends nothing', async () => {

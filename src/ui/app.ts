@@ -7768,6 +7768,9 @@ async function sendConversation(intent: 'discuss' | 'execute', retry = false, se
     if (epoch !== conversationEpoch) return;
     if (!result.conversation || result.conversation.id !== attempt.conversationId || !Array.isArray(result.conversation.messages) || !result.message || typeof result.response !== 'string') throw new Error('服务端回执不完整');
     conversationAttempt = undefined; saveConversationAttempt(); conversationReplyId = undefined; conversationCorrectionId = undefined;
+    // Sent: the routing part folds again, so it does not keep the room the messages and their cards need.
+    const route = document.querySelector<HTMLDetailsElement>('#conversation-route');
+    if (route) route.open = false;
     if ((JSON.parse(attempt.body) as { runOptions?: { acceptance?: unknown } }).runOptions?.acceptance) clearAcceptance();
     $<HTMLFormElement>('conversation-composer').reset();
     acceptConversation(result.conversation);
