@@ -684,7 +684,7 @@ def handler_for(host):
             except (Refusal, key_relay.RelayRefusal) as refusal:
                 # Once part of the answer is out, it just ends without its last chunk: the client sees it was cut.
                 if not started:
-                    write(key_relay.error_bytes(getattr(refusal, 'status', 502), str(refusal)))
+                    write(key_relay.error_bytes(getattr(refusal, 'status', 502), str(refusal), text=bool(git)))
             except OSError:
                 pass  # the container went away
             return True

@@ -315,9 +315,11 @@ credential_waiting = {'count': 0}
 run_pass = {'value': None}
 
 
-async def credential_reply(writer, code, body):
-    data = json.dumps(body, ensure_ascii=False).encode()
-    writer.write(f'HTTP/1.1 {code} {"OK" if code == 200 else "Refused"}\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n'.encode() + data)
+async def credential_reply(writer, code, body, text=False):
+    """`text` for git (section 6.2): git shows a text/plain body as `remote: ...`, and nothing of JSON."""
+    data = (body.get('error', '') + '\n').encode() if text else json.dumps(body, ensure_ascii=False).encode()
+    kind = 'text/plain; charset=utf-8' if text else 'application/json'
+    writer.write(f'HTTP/1.1 {code} {"OK" if code == 200 else "Refused"}\r\nContent-Type: {kind}\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n'.encode() + data)
     try:
         await writer.drain()
     finally:
@@ -337,14 +339,16 @@ def credential_call(path, body, token):
 
 async def key_forward(reader, writer, method, target, lines, headers):
     """One request with an API key. The value is added on the credential host; this process never has it."""
+    git = target.startswith(GIT_PREFIX)
     length = headers.get('content-length', '0')
     if 'transfer-encoding' in headers or not length.isdigit() or int(length) > KEY_MAX_REQUEST:
-        return await credential_reply(writer, 413, {'error': '请求体最多 5 MB，要写 Content-Length'})
+        hint = '。推送用 git -c http.postBuffer=5m push，超过 5 MB 的推送不支持' if git else ''
+        return await credential_reply(writer, 413, {'error': '请求体最多 5 MB，要写 Content-Length' + hint}, git)
     token = run_pass['value']
     if not token:
-        return await credential_reply(writer, 503, {'error': '这个 Run 还没有用凭据的通行证。在 shell 或 python 调用里加上 "keys"'})
+        return await credential_reply(writer, 503, {'error': '这个 Run 还没有用凭据的通行证。在 shell 或 python 调用里加上 "keys"'}, git)
     if key_waiting['count'] >= KEY_CALLS:
-        return await credential_reply(writer, 429, {'error': 'API Key 的请求太多了，等前面的做完'})
+        return await credential_reply(writer, 429, {'error': 'API Key 的请求太多了，等前面的做完'}, git)
     key_waiting['count'] += 1
     upstream_writer = None
     try:
@@ -357,7 +361,7 @@ async def key_forward(reader, writer, method, target, lines, headers):
         try:
             upstream_reader, upstream_writer = await asyncio.wait_for(asyncio.open_connection(host.hostname, host.port or (443 if secure else 80), ssl=secure), 15)
         except Exception:
-            return await credential_reply(writer, 502, {'error': '连不上凭据主机'})
+            return await credential_reply(writer, 502, {'error': '连不上凭据主机'}, git)
         kept = [line for line in lines[1:] if line and not line.lower().startswith(('host:', 'connection:', 'proxy-', 'content-length:', 'expect:', 'x-aeeis-'))]
         request = '\r\n'.join([f'{method} {target} HTTP/1.1', f'Host: {host.netloc}', *kept, f'X-Aeeis-Run-Pass: {token}', f'Content-Length: {len(body)}', 'Connection: close', '', ''])
         upstream_writer.write(request.encode('latin-1') + body)

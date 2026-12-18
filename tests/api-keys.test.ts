@@ -388,18 +388,28 @@ describe('git with the same key, for the chosen repos only (§6.2)', () => {
     expect(cloned.out).not.toContain(KEY);
     expect((await git(['-C', 'aeeis', 'fetch'], work)).code).toBe(0);
     const before = way.seen.length;
-    expect((await git(['clone', url('x2v-co/other'), 'other'], work)).code).not.toBe(0);
+    // git shows the relay's reason, as it shows a host's: a text/plain answer comes out as `remote: ...`.
+    const other = await git(['clone', url('x2v-co/other'), 'other'], work);
+    expect(other.code).not.toBe(0);
+    expect(other.out).toMatch(/remote: 这条 Key 没给仓库 x2v-co\/other/);
     expect(way.seen.length).toBe(before);
     // Read only: a push is refused before it reaches the host.
     await git(['-C', 'aeeis', 'commit', '-q', '--allow-empty', '-m', 'from the Bot'], work);
-    expect((await git(['-C', 'aeeis', '-c', 'http.postBuffer=5m', 'push', 'origin', 'HEAD:refs/heads/bot'], work)).code).not.toBe(0);
+    const refused = await git(['-C', 'aeeis', '-c', 'http.postBuffer=5m', 'push', 'origin', 'HEAD:refs/heads/bot'], work);
+    expect(refused.code).not.toBe(0);
+    expect(refused.out).toContain('remote: 这条 Key 只开了读取');
     expect(way.seen.length).toBe(before);
     await way.vault.update(alice, way.id, { changes: true });
     const pushed = await git(['-C', 'aeeis', '-c', 'http.postBuffer=5m', 'push', 'origin', 'HEAD:refs/heads/bot'], work);
     expect(pushed.code, pushed.out).toBe(0);
     expect(spawnSync('git', ['--git-dir', join(root, 'x2v-co/aeeis.git'), 'log', '-1', '--format=%s', 'bot'], { encoding: 'utf8' }).stdout.trim()).toBe('from the Bot');
-    // The API address of the same key does not reach git's host.
-    expect((await way.ask('GET', '/x2v-co/aeeis.git/info/refs?service=git-upload-pack')).status).not.toBe(200);
+    // The API address of the same key goes to the API host with the API header, which git's host does not take.
+    expect((await way.ask('GET', '/x2v-co/aeeis.git/info/refs?service=git-upload-pack')).status).toBe(401);
+    expect(way.seen.at(-1)!.headers).toMatchObject({ host: 'api.github.com', authorization: `Bearer ${KEY}` });
+    // A push too big to send in one piece says how to send it.
+    const big = await send(way.port, 'POST', `/git/${way.id}/x2v-co/aeeis.git/git-receive-pack`, { 'transfer-encoding': 'chunked' });
+    expect(big).toMatchObject({ status: 413, body: expect.stringContaining('http.postBuffer=5m') });
+    expect(big.headers['content-type']).toContain('text/plain');
   }, 60_000);
 
   it('passes the types the owner named as they are, and still refuses the rest', async () => {

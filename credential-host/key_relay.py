@@ -420,6 +420,10 @@ def relay(write, use, credential_id, method, headers, body, prefix='/key/'):
         connection.close()
 
 
-def error_bytes(status, message):
+def error_bytes(status, message, text=False):
+    """A refusal. `text` for git (section 6.2): git prints a text/plain body as `remote: ...`, and nothing of JSON."""
+    if text:
+        data = (message.strip() + '\n').encode()
+        return head_bytes(status, 'Refused', [('Content-Type', 'text/plain; charset=utf-8'), ('Content-Length', str(len(data)))]) + data
     data = json.dumps({'error': message}, ensure_ascii=False).encode()
     return head_bytes(status, 'Refused', [('Content-Type', 'application/json; charset=utf-8'), ('Content-Length', str(len(data)))]) + data
