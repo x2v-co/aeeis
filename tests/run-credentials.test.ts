@@ -1,3 +1,4 @@
+import { runContext } from '../src/credential-host-api.js';
 import { describe, expect, it, vi } from 'vitest';
 import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.js';
 import { AgentEngine } from '../src/runtime/engine.js';
@@ -91,11 +92,18 @@ describe('run credential helpers', () => {
     expect(runUseContext({ id: 'run_1', owner: 'u1', tenantId: 't1' })).toBeUndefined();
     expect(runUseContext({ id: 'run_1', owner: 'u1', tenantId: 't1', credentials: { botId: 'bot_1' } }))
       .toEqual({ tenantId: 't1', runId: 'run_1', botId: 'bot_1', botOwner: 'u1', requester: 'u1' });
+    // §7 (6b): a task handed out in a group names its group; only the group's owner hands out work, in their own chat.
+    expect(runUseContext({ id: 'run_1', owner: 'u1', tenantId: 't1', credentials: { botId: 'bot_1', roomId: 'room_1' } }))
+      .toEqual({ tenantId: 't1', runId: 'run_1', botId: 'bot_1', botOwner: 'u1', requester: 'u1', roomId: 'room_1' });
   });
 
   it('words the card from the vault, never the model', () => {
     expect(approvalReason({ label: 'GitHub 工作号', origins: ['https://github.com'] }).split('\n')[0]).toBe('这个 Bot 想用「GitHub 工作号」登录 github.com');
     expect(approvalReason(undefined)).toBe('这个 Bot 想用你存的一个登录');
+    // §7 (6b): in a group the card names the group, and 「允许」 covers that group only. A name cannot close the quote.
+    const inGroup = approvalReason({ label: 'GitHub 工作号', origins: ['https://github.com'] }, '市场」周报\n');
+    expect(inGroup.split('\n')).toEqual(['这个 Bot 想在「市场 周报」群里用「GitHub 工作号」登录 github.com', expect.stringContaining('允许：以后这个 Bot 在这个群里用它不再问')]);
+    expect(approvalReason(undefined, '')).toBe('这个 Bot 想在「一个群」群里用你存的一个登录');
   });
 });
 
@@ -104,6 +112,7 @@ describe('the Run pass', () => {
   const runs: Record<string, any> = {
     live: { id: 'run_live', owner: 'alice', tenantId: 'team-a', status: 'running', credentials: { botId: 'bot_1' } },
     plain: { id: 'run_plain', owner: 'alice', tenantId: 'team-a', status: 'running' },
+    group: { id: 'run_group', owner: 'alice', tenantId: 'team-a', status: 'running', credentials: { botId: 'bot_1', roomId: 'room_1' } },
     over: { id: 'run_over', owner: 'alice', tenantId: 'team-a', status: 'succeeded', credentials: { botId: 'bot_1' } },
   };
   const issue = runPassIssuer(async id => { const run = runs[id]; if (!run) throw new Error('Unknown run'); return run; }, subject => signer.sign(subject));
@@ -111,6 +120,11 @@ describe('the Run pass', () => {
   it('names the Run, its Bot, its owner and the sandbox host, and verifies', async () => {
     const pass = await issue('live', 'aeeis-sandbox-2');
     expect(signer.verify(pass)).toMatchObject({ runId: 'run_live', tenantId: 'team-a', botId: 'bot_1', botOwner: 'alice', requester: 'alice', host: 'aeeis-sandbox-2' });
+    expect(signer.verify(pass).roomId).toBeUndefined();
+    // §7 (6b): a group Run's pass names the group, so the credential host's every use is checked for it.
+    const group = signer.verify(await issue('group', 'aeeis-sandbox-2'));
+    expect(group).toMatchObject({ runId: 'run_group', roomId: 'room_1' });
+    expect(runContext(group)).toMatchObject({ roomId: 'room_1', botOwner: 'alice' });
   });
 
   it('is never issued for a Run without saved logins or one that has ended', async () => {
@@ -251,7 +265,7 @@ describe('saved logins in the engine', () => {
 
 describe('API keys in the engine (§6)', () => {
   const KEY_A = `cred_${'b'.repeat(32)}`, KEY_B = `cred_${'c'.repeat(32)}`;
-  function keyHarness(keys: string[], options: { tools?: string[]; problemOnce?: string; problemAlways?: boolean; autoReview?: boolean } = {}) {
+  function keyHarness(keys: string[], options: { tools?: string[]; problemOnce?: string; problemAlways?: boolean; autoReview?: boolean; room?: string } = {}) {
     const vault = fakeVault();
     vi.mocked(vault.port.listForRun).mockImplementation(async () => [
       { id: CRED, label: 'GitHub 工作号', kind: 'login', origins: ['https://github.com'], hasTotp: true },
@@ -277,7 +291,9 @@ describe('API keys in the engine (§6)', () => {
       const refs = (input.availableEvidenceRefs as string[]).slice(0, 1);
       return { value: { type: 'finish', title: 'Done', content: `Done. [${refs[0]}]`, evidenceRefs: refs, limitations: ['x'] } };
     });
-    const engine = new AgentEngine(repository, { model: { pin: { model: 'fixture', endpoint: 'http://localhost', promptVersion: 'test' }, complete }, tools, executionLimits: { maxNodeIterations: 4 }, credentials: vault.port });
+    const engine = new AgentEngine(repository, { model: { pin: { model: 'fixture', endpoint: 'http://localhost', promptVersion: 'test' }, complete }, tools, executionLimits: { maxNodeIterations: 4 }, credentials: vault.port,
+      // §7 (6b): the card reads the group's name as the Run's owner.
+      ...(options.room ? { domain: { getRoomForPrincipal: vi.fn(async (roomId: string) => ({ id: roomId, title: '市场周报' })) } as any } : {}) });
     const settle = async (id: string) => {
       for (let i = 0; i < 30; i++) {
         const status = await engine.advance(id);
@@ -288,10 +304,19 @@ describe('API keys in the engine (§6)', () => {
       }
       return (await repository.get(id)).status;
     };
-    const create = () => engine.create({ goal: 'Call GitHub', allowedTools: options.tools ?? ['shell'], materials: [{ title: 'T', source: 'user-input', content: 'Call it' }], ...(options.autoReview ? { executionReview: 'auto' } : { actionPolicy: { allow: options.tools ?? ['shell'] } }), credentials: { botId: 'bot_1' } } as any);
+    const create = () => engine.create({ goal: 'Call GitHub', allowedTools: options.tools ?? ['shell'], materials: [{ title: 'T', source: 'user-input', content: 'Call it' }], ...(options.autoReview ? { executionReview: 'auto' } : { actionPolicy: { allow: options.tools ?? ['shell'] } }), credentials: { botId: 'bot_1', ...(options.room ? { roomId: options.room } : {}) } } as any);
     return { vault, repository, engine, invoke, prompts, reviews, settle, create };
   }
   const listing = (run: any) => run.steps.flatMap((step: any) => step.observations).find((item: any) => item.tool === 'credentials.list').result;
+
+  it('names the group on the card of a group Run, read as the Run\'s owner (§7, 6b)', async () => {
+    const h = keyHarness([KEY_A], { room: 'room_1' });
+    const run = await h.create();
+    expect(await h.settle(run.id)).toBe('needs_approval');
+    const waiting = await h.repository.get(run.id);
+    expect(waiting.actionApproval?.reason?.split('\n')[0]).toBe('这个 Bot 想在「市场周报」群里用「GitHub 只读」调用 api.github.com，也用 git 访问 github.com');
+    expect(vi.mocked(h.vault.port.check).mock.calls[0]![0]).toMatchObject({ roomId: 'room_1', botId: 'bot_1' });
+  });
 
   it('asks for each key on its own card before the command runs, and runs it once', async () => {
     const h = keyHarness([KEY_A, KEY_B]);

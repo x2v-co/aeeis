@@ -1441,6 +1441,11 @@ export function buildApp(options: Options) {
     try { return { enabled: true, credentials: await setup.vault.list(conversationScope(request)) }; }
     catch (error) { return credentialFailure(reply, error); }
   });
+  // §7 (6b): the groups the person may name on a credential (「在哪些群里也能用」).
+  app.get('/api/credentials/rooms', async (request, reply) => {
+    try { return { rooms: await vault().rooms(conversationScope(request)) }; }
+    catch (error) { return credentialFailure(reply, error); }
+  });
   app.post('/api/credentials', { bodyLimit: 64 * 1024 }, async (request, reply) => {
     try { return reply.code(201).send(await vault().create(conversationScope(request), request.body)); }
     catch (error) { return credentialFailure(reply, error); }

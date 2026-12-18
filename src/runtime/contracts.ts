@@ -116,8 +116,9 @@ export const requestSchema = z.object({
    * the owner cannot read brings nothing. */
   channelMemory: z.object({ roomId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/) }).strict().optional(),
   /** Stage 6a-3 (credential vault §7): the owner's own Bot this Run works as. Its saved logins may be used, after the
-   * vault's checks; the vault also checks that the Bot is the owner's. Private Runs only until stage 6b. */
-  credentials: z.object({ botId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/) }).strict().optional(),
+   * vault's checks; the vault also checks that the Bot is the owner's. `roomId` (6b): a task handed out in this group,
+   * which may use only the owner's credentials that name the group, while the owner is still in it. */
+  credentials: z.object({ botId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/), roomId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/).optional() }).strict().optional(),
 }).strict();
 export const nodeSchema = z.object({
   id: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
@@ -423,7 +424,7 @@ export interface AgentRun {
   limitations?: string[];
   schemaVersion: 1; id: string; revision: number; owner: string; tenantId?: string;
   /** Stage 6a-3: the owner's Bot whose saved logins this Run may use (TaskRequest.credentials). */
-  credentials?: { botId: string };
+  credentials?: { botId: string; roomId?: string | undefined };
   /** Optional cross-run conversation membership, assigned by the repository. */
   threadId?: string; parentRunId?: string; threadSequence?: number;
   goal: string; goalId?: string; domainPlanId?: string;

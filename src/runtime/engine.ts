@@ -3897,6 +3897,12 @@ export class AgentEngine {
   }
   /** Credential vault §5.5: told when a Run starts waiting for a person, so the API can end the wait after a day. */
   onHumanStepWaiting?: (run: Pick<AgentRun, 'id' | 'owner' | 'tenantId' | 'humanStep'>) => void;
+  /** §7 (6b): the group a group Run's card names, read as the Run's owner. Undefined for a private Run. */
+  private async roomTitle(run: AgentRun, context: RunUseContext): Promise<string | undefined> {
+    if (!context.roomId) return undefined;
+    const room = await this.domain?.getRoomForPrincipal(context.roomId, run.owner, run.tenantId ?? 'local').catch(() => undefined);
+    return room?.title ?? '';
+  }
   /** A saved login's name for a card, when this Run may still see it. */
   private async credentialLabel(run: AgentRun, id: string): Promise<string | undefined> {
     const context = runUseContext(run);
@@ -3947,9 +3953,10 @@ export class AgentEngine {
     // A login named as a key would get a card about signing in, and then nothing that works.
     if (isKey && view && view.kind !== 'api_key') { await drop('credential_refused', `Nothing was run: ${id} is a website login, not an API key. Use it as "session" in a browser call.`); return false; }
     if (decision.ok) return true;
+    const room = await this.roomTitle(run, runContext);
     await this.repository.mutate(run.id, current => {
       if (!still(current)) return;
-      const ref = credentialRef(id), reason = approvalReason(view);
+      const ref = credentialRef(id), reason = approvalReason(view, room);
       current.actionApproval = { status: 'pending', kind: 'tool', ref, taskId: pending.taskId, idempotencyKey: pending.idempotencyKey, inputHash: digest(pending.input ?? null), reason, requestedAt: now() };
       current.status = 'needs_approval';
       event(current, 'action.approval_requested', { taskId: pending.taskId, ref, idempotencyKey: pending.idempotencyKey, rule: 'credential', reason });

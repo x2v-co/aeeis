@@ -11,11 +11,14 @@ import { buildApp } from '../src/runtime/http.js';
 const alice = { owner: 'alice', tenantId: 'team-a' };
 const bob = { owner: 'bob', tenantId: 'team-a' };
 const PASSWORD = 'Sup3r-Secret-Pa55';
-function setup(bots: Record<string, string[]> = { alice: ['bot-a', 'bot-b'], bob: ['bot-z'] }) {
+function setup(bots: Record<string, string[]> = { alice: ['bot-a', 'bot-b'], bob: ['bot-z'] }, rooms: Record<string, string[]> = { alice: ['room-1'] }) {
   const store = new InMemoryCredentialStore(vaultCipher(randomBytes(32)));
   let clock = Date.parse('2026-12-05T10:00:00Z');
-  const vault = new CredentialVault(store, { ownedBotIds: async scope => bots[scope.owner] ?? [], now: () => new Date(clock += 1000) });
-  return { store, vault };
+  const vault = new CredentialVault(store, {
+    ownedBotIds: async scope => bots[scope.owner] ?? [], now: () => new Date(clock += 1000),
+    activeRooms: async (_tenantId, principal) => (rooms[principal] ?? []).map(id => ({ id, title: `群 ${id}` })),
+  });
+  return { store, vault, rooms };
 }
 const login = (extra: Record<string, unknown> = {}) => ({ label: 'GitHub 工作号', origins: ['https://github.com'], username: 'alice@example.com', password: PASSWORD, ...extra });
 const privateRun = (extra: Partial<RunUseContext> = {}): RunUseContext => ({ tenantId: 'team-a', runId: 'run-1', botId: 'bot-a', botOwner: 'alice', requester: 'alice', ...extra });
@@ -123,15 +126,32 @@ describe('the vault (§3, §4, §10)', () => {
     expect((await store.get('team-a', created.id))?.policy).toEqual({ bots: ['bot-b'], rooms: [], approval: 'each_run', blockedPaths: [] });
   });
 
-  it('gives a lasting permission only under first_use, and names no group before 6b', async () => {
+  it('gives a lasting permission only under first_use', async () => {
     const { vault } = setup();
     const created = await vault.create(alice, login({ policy: { approval: 'each_run' } }));
     await expect(vault.grant(alice, created.id, privateRun(), 'lasting')).rejects.toMatchObject({ status: 409 });
     expect((await vault.grant(alice, created.id, privateRun(), 'run')).scope).toBe('run');
     await vault.update(alice, created.id, { policy: { approval: 'auto' } });
     await expect(vault.grant(alice, created.id, privateRun(), 'lasting')).rejects.toMatchObject({ status: 409 });
-    await expect(vault.create(alice, login({ policy: { rooms: ['room-1'] } }))).rejects.toThrow('群里用');
-    await expect(vault.update(alice, created.id, { policy: { rooms: ['room-1'] } })).rejects.toThrow('群里用');
+  });
+
+  it('names only groups the owner is in now, and keeps one they left without letting it work (§7, 6b)', async () => {
+    const { vault, rooms } = setup();
+    expect(await vault.rooms(alice)).toEqual([{ id: 'room-1', title: '群 room-1' }]);
+    await expect(vault.create(alice, login({ policy: { rooms: ['room-2'] } }))).rejects.toThrow('只能选你现在在的群');
+    const created = await vault.create(alice, login({ policy: { rooms: ['room-1'] } }));
+    expect(created.policy.rooms).toEqual(['room-1']);
+    const key = await vault.create(alice, { kind: 'api_key', label: 'Key', origin: 'https://api.github.com', value: 'k'.repeat(20), policy: { rooms: ['room-1'] } });
+    rooms.alice = [];
+    // Left: still listed and kept on other edits, but a group they are not in cannot be added.
+    expect((await vault.update(alice, created.id, { policy: { rooms: ['room-1'], approval: 'each_run' } })).policy.rooms).toEqual(['room-1']);
+    expect((await vault.update(alice, key.id, { policy: { rooms: ['room-1'] } })).policy.rooms).toEqual(['room-1']);
+    await expect(vault.update(alice, created.id, { policy: { rooms: ['room-1', 'room-2'] } })).rejects.toThrow('只能选你现在在的群');
+    expect((await vault.update(alice, created.id, { policy: { rooms: [] } })).policy.rooms).toEqual([]);
+    // Without a way to read groups, none can be named or used.
+    const bare = new CredentialVault(new InMemoryCredentialStore(vaultCipher(randomBytes(32))), { ownedBotIds: async () => [] });
+    await expect(bare.rooms(alice)).rejects.toMatchObject({ status: 503 });
+    await expect(bare.create(alice, login({ policy: { rooms: ['room-1'] } }))).rejects.toMatchObject({ status: 503 });
   });
 
   it('changes the value under a new version and keeps what was not changed', async () => {
@@ -265,11 +285,9 @@ describe('who may use it (§5.3 checks 1 and 2, §7)', () => {
   });
 
   it('records refusals and lists for a Run without usernames in groups', async () => {
-    const { store, vault } = setup();
+    const { store, vault, rooms } = setup();
     const created = await vault.create(alice, login());
-    // Group use opens in 6b; set the group straight in the store to see how a group Run lists it.
-    await store.update('team-a', created.id, credential => ({ credential: { ...credential, policy: { ...credential.policy, rooms: ['room-1'] } } }),
-      credential => ({ tenantId: 'team-a', credentialId: credential.id, action: 'update', actor: 'alice', outcome: 'ok', at: credential.updatedAt }));
+    await vault.update(alice, created.id, { policy: { rooms: ['room-1'] } });
     expect(await vault.check(privateRun(), created.id)).toMatchObject({ ok: false, needsApproval: true });
     expect(await vault.check(privateRun({ requester: 'bob' }), created.id)).toMatchObject({ ok: false, needsApproval: false });
     // Waiting for the owner is not a refusal: only the borrowed chat is recorded.
@@ -281,6 +299,17 @@ describe('who may use it (§5.3 checks 1 and 2, §7)', () => {
     expect(await vault.listForRun(privateRun({ roomId: 'room-2', requester: 'carol' }))).toEqual([]);
     expect(await vault.listForRun(privateRun({ requester: 'bob' }))).toEqual([]);
     await expect(vault.grant(alice, created.id, privateRun({ requester: 'bob' }), 'lasting')).rejects.toMatchObject({ status: 409 });
+    // §7 (6b): a lasting 「允许」 in a group covers that group only.
+    const inGroup = privateRun({ roomId: 'room-1', runId: 'run-g' });
+    expect(await vault.check(inGroup, created.id)).toMatchObject({ ok: false, needsApproval: true });
+    expect((await vault.grant(alice, created.id, inGroup, 'lasting')).roomId).toBe('room-1');
+    expect(await vault.check({ ...inGroup, runId: 'run-g2' }, created.id)).toEqual({ ok: true, via: 'lasting' });
+    // The owner left the group (or it was archived): refused at the next use, gone from the list, no new 「允许」.
+    rooms.alice = [];
+    expect(await vault.check(inGroup, created.id)).toEqual({ ok: false, needsApproval: false, reason: '凭据的主人已经不在这个群里，或者这个群归档了' });
+    expect(await vault.listForRun(inGroup)).toEqual([]);
+    await expect(vault.grant(alice, created.id, inGroup, 'run')).rejects.toMatchObject({ status: 409 });
+    expect(await vault.check(privateRun({ runId: 'run-p' }), created.id)).toEqual({ ok: true, via: 'lasting' });
   });
 });
 

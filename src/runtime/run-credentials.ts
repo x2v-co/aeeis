@@ -77,10 +77,13 @@ export interface RunCredentialPort {
   ready?(runId: string): Promise<boolean>;
 }
 
-/** Who a Run is to the vault: in a private Run (6a) the owner is both whom it works for and the Bot's owner. */
+/**
+ * Who a Run is to the vault. The owner is both whom it works for and the Bot's owner: in a group (6b) too, because only
+ * the group's owner hands out work there, in their own chat. A group Run also names its group.
+ */
 export function runUseContext(run: Pick<AgentRun, 'id' | 'owner' | 'tenantId' | 'credentials'>): RunUseContext | undefined {
   if (!run.credentials) return undefined;
-  return { tenantId: run.tenantId ?? 'local', runId: run.id, botId: run.credentials.botId, botOwner: run.owner, requester: run.owner };
+  return { tenantId: run.tenantId ?? 'local', runId: run.id, botId: run.credentials.botId, botOwner: run.owner, requester: run.owner, ...(run.credentials.roomId ? { roomId: run.credentials.roomId } : {}) };
 }
 
 const FINISHED = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
@@ -141,15 +144,18 @@ export function credentialOfRef(ref: string): string | undefined {
 }
 
 /** The card's words are fixed, never the model's (§5.5, §7): the credential's name and site come from the vault. */
-export function approvalReason(view: Pick<RunCredentialView, 'label' | 'origins' | 'kind' | 'changes' | 'git' | 'passTypes'> | undefined): string {
-  if (!view) return '这个 Bot 想用你存的一个登录';
+export function approvalReason(view: Pick<RunCredentialView, 'label' | 'origins' | 'kind' | 'changes' | 'git' | 'passTypes'> | undefined, room?: string): string {
+  // §7 (6b): in a group Run the card says which group, and 「允许」 covers only that group.
+  const where = room !== undefined ? `在「${room.replace(/[\u0000-\u001f\u007f」]/g, ' ').trim().slice(0, 60) || '一个群'}」群里` : '';
+  const later = room !== undefined ? '以后这个 Bot 在这个群里用它不再问' : '以后这个 Bot 用它不再问';
+  if (!view) return `这个 Bot 想${where}用你存的一个登录`;
   const site = view.origins[0] ? new URL(view.origins[0]).host : '';
   // The page shows the second line as the card's note (apiKeyNote in src/ui/app.ts).
   if (view.kind === 'api_key') {
     const git = view.git ? { host: new URL(view.git.host).host, repos: view.git.repos.slice(0, 5).join('、') + (view.git.repos.length > 5 ? ` 等 ${view.git.repos.length} 个` : '') } : undefined;
     const gitLine = git ? `${git.host} 上只给仓库 ${git.repos}，${view.changes ? '能 clone、fetch 和推送' : '只能 clone 和 fetch'}；仓库内容不做抹除。` : '';
     const typesLine = view.passTypes?.length ? `${view.passTypes.join('、')} 类型的响应原样给它，不做抹除。` : '';
-    return `这个 Bot 想用「${view.label}」调用 ${site}${git ? `，也用 git 访问 ${git.host}` : ''}\nAPI Key：它看不到这个值，请求只发给 ${git ? `${site} 和 ${git.host}` : site}。${view.changes ? '这条 Key 能改东西，不只是读取。' : '只能读取（GET）。'}${gitLine}${typesLine}允许：以后这个 Bot 用它不再问（设成每个 Run 都问的除外）；只允许这一次：只给这个 Run。`;
+    return `这个 Bot 想${where}用「${view.label}」调用 ${site}${git ? `，也用 git 访问 ${git.host}` : ''}\nAPI Key：它看不到这个值，请求只发给 ${git ? `${site} 和 ${git.host}` : site}。${view.changes ? '这条 Key 能改东西，不只是读取。' : '只能读取（GET）。'}${gitLine}${typesLine}允许：${later}（设成每个 Run 都问的除外）；只允许这一次：只给这个 Run。`;
   }
-  return `这个 Bot 想用「${view.label}」${site ? `登录 ${site}` : ''}\n允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run。`;
+  return `这个 Bot 想${where}用「${view.label}」${site ? `登录 ${site}` : ''}\n允许：${later}（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run。`;
 }
