@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DockerSandbox } from '../src/docker-sandbox.js';
-import { LocalToolGateway } from '../src/local-tools.js';
+import { CombinedToolGateway, LocalToolGateway } from '../src/local-tools.js';
 
 // Stage 6a-3 (credential vault §5.1, §5.2): a browser call naming a saved login carries a fresh Run pass to the sandbox
 // host, and never the credential's values.
@@ -167,6 +167,19 @@ describe('browser with a saved login', () => {
 });
 
 describe('arguments that do not fit any local tool', () => {
+  it('can be told apart without a machine, so that nobody is asked about a call that cannot run', async () => {
+    await load({ network: 'proxied', egressHosts: ['example.com'] }, ['shell', 'browser']);
+    const combined = new CombinedToolGateway([gateway]);
+    for (const tools of [gateway, combined]) {
+      // As sent on 2026-12-17: the command under the wrong name.
+      expect(tools.inputProblem('shell', '3', { input: 'curl x' })).toMatch(/^Invalid tool arguments: command: .*Unrecognized key: "input"/);
+      expect(tools.inputProblem('shell', '3', { command: 'curl x', keys: [session] })).toBeUndefined();
+      expect(tools.inputProblem('shell', '3', { command: 'curl x', keys: ['GitHub'] })).toContain('keys.0');
+      // Not served here, or another version: not judged.
+      for (const [id, version] of [['python', '3'], ['shell', '2'], ['web-search', '1'], ['constructor', '3']] as const) expect(tools.inputProblem(id, version, {})).toBeUndefined();
+    }
+  });
+
   it('come back as the model’s to correct, with a readable message, for every tool and not only the browser', async () => {
     const filename = join(root, 'tools.json');
     await writeFile(filename, JSON.stringify({ schemaVersion: 'local-tools/1', workspaceRoot: join(root, 'work'), stateDirectory: join(root, 'state'), tools: ['read', 'shell', 'python', 'browser', 'web-fetch'], defaultAllowedTools: [], webHosts: ['allowed.example'], sandbox: {} }));

@@ -4,7 +4,7 @@ import { AgentEngine } from '../src/runtime/engine.js';
 import type { ModelRequest } from '../src/runtime/model.js';
 import type { ToolGateway } from '../src/integrations.js';
 import type { RunUseContext, UseDecision } from '../src/credential-vault.js';
-import { approvalReason, browserSession, credentialOfRef, credentialRef, runPassIssuer, runUseContext, type RunCredentialPort } from '../src/runtime/run-credentials.js';
+import { approvalReason, browserSession, credentialOfRef, credentialRef, runPassIssuer, runUseContext, type RunCredentialPort, missingToolGuidance } from '../src/runtime/run-credentials.js';
 import { RunPassSigner } from '../src/run-pass.js';
 import { InMemoryActionPolicyStore } from '../src/action-policy-store.js';
 import { explainRun } from '../src/runtime/explanation.js';
@@ -251,7 +251,7 @@ describe('saved logins in the engine', () => {
 
 describe('API keys in the engine (§6)', () => {
   const KEY_A = `cred_${'b'.repeat(32)}`, KEY_B = `cred_${'c'.repeat(32)}`;
-  function keyHarness(keys: string[], options: { login?: boolean; tools?: string[] } = {}) {
+  function keyHarness(keys: string[], options: { tools?: string[]; problemOnce?: string; problemAlways?: boolean } = {}) {
     const vault = fakeVault();
     vi.mocked(vault.port.listForRun).mockImplementation(async () => [
       { id: CRED, label: 'GitHub 工作号', kind: 'login', origins: ['https://github.com'], hasTotp: true },
@@ -262,7 +262,8 @@ describe('API keys in the engine (§6)', () => {
     const tool = (options.tools ?? ['shell'])[0]!;
     const invoke = vi.fn<ToolGateway['invoke']>(async request => ({ status: 'completed', output: { stdout: '{"login":"x"}' }, outputRefs: ['out'], receipt: {
       schemaVersion: 'receipt/1', receiptId: 'receipt_00000000-0000-0000-0000-000000000001', provider: 'local', operation: request.toolId, requestHash: 'a'.repeat(64), inputRefs: [request.taskId], outputRefs: ['out'], capabilitiesUsed: ['network'], startedAt: new Date().toISOString(), status: 'completed' } }));
-    const tools: ToolGateway = { listTools: async () => (options.tools ?? ['shell']).map(id => ({ id, version: '3', capabilities: ['network', 'write'], inputSchema: {}, outputSchema: {} })), invoke };
+    let problems = options.problemOnce ? 1 : 0;
+    const tools: ToolGateway = { inputProblem: () => options.problemAlways || problems-- > 0 ? options.problemOnce : undefined, listTools: async () => (options.tools ?? ['shell']).map(id => ({ id, version: '3', capabilities: ['network', 'write'], inputSchema: {}, outputSchema: {} })), invoke };
     const prompts: string[] = [];
     const complete = vi.fn(async (request: ModelRequest) => {
       const input = request.input as any;
@@ -270,7 +271,7 @@ describe('API keys in the engine (§6)', () => {
       if (request.system.includes('Independently review')) return { value: { verdict: 'accepted', summary: 'Checked' } };
       prompts.push(request.system);
       if (!input.observations.length && !input.executionBudget.finalOnly) return { value: { type: 'tool', tool: 'credentials.list' } };
-      if (input.observations.length === 1 && !input.executionBudget.finalOnly) return { value: { type: 'capability', toolId: tool, toolVersion: '3', purpose: 'Read', input: tool === 'browser' ? { session: CRED } : { command: 'curl x', keys } } };
+      if (!input.observations.some((item: any) => item.tool === tool && item.result?.error?.errorCode !== 'invalid_input') && !input.executionBudget.finalOnly) return { value: { type: 'capability', toolId: tool, toolVersion: '3', purpose: 'Read', input: tool === 'browser' ? { session: CRED } : { command: 'curl x', keys } } };
       const refs = (input.availableEvidenceRefs as string[]).slice(0, 1);
       return { value: { type: 'finish', title: 'Done', content: `Done. [${refs[0]}]`, evidenceRefs: refs, limitations: ['x'] } };
     });
@@ -309,6 +310,42 @@ describe('API keys in the engine (§6)', () => {
     expect(await h.settle(run.id)).toBe('succeeded');
     expect(h.invoke).toHaveBeenCalledTimes(1);
     expect(h.vault.grants.map(grant => [grant.id, grant.kind])).toEqual([[KEY_A, 'lasting'], [KEY_B, 'run']]);
+  });
+
+  it('sends arguments the tool would refuse back to the model before anyone is asked', async () => {
+    const h = keyHarness([KEY_A], { problemOnce: 'Invalid tool arguments: command: Required' });
+    const run = await h.create();
+    await h.settle(run.id);
+    const waiting = await h.repository.get(run.id);
+    const asked = waiting.events.filter(item => item.type === 'action.approval_requested');
+    expect(asked).toHaveLength(1);
+    expect(waiting.actionApproval).toMatchObject({ ref: credentialRef(KEY_A), status: 'pending' });
+    expect(JSON.stringify(waiting.steps.flatMap(step => step.observations))).toContain('Invalid tool arguments: command: Required. Nothing was run');
+    expect(waiting.events.find(item => item.type === 'tool.failed_recoverable')?.data).toMatchObject({ errorCode: 'invalid_input' });
+    expect(h.invoke).not.toHaveBeenCalled();
+  });
+
+  it('never asks for a model that keeps getting the arguments wrong, and ends within the Run’s limits', async () => {
+    const h = keyHarness([KEY_A], { problemOnce: 'Invalid tool arguments: command: Required', problemAlways: true });
+    const run = await h.create();
+    expect(['succeeded', 'failed']).toContain(await h.settle(run.id));
+    const ended = await h.repository.get(run.id);
+    expect(ended.events.filter(item => item.type === 'action.approval_requested')).toHaveLength(0);
+    expect(h.invoke).not.toHaveBeenCalled();
+  });
+
+  it('tells a Run without the tool which saved credentials it cannot use, and what the owner can do', async () => {
+    const h = keyHarness([], { tools: ['web-search'] });
+    const run = await h.create();
+    await h.settle(run.id);
+    expect(h.prompts[0]).toContain('API keys ["GitHub 只读","Linear"] need the shell tool');
+    expect(h.prompts[0]).toContain('website logins ["GitHub 工作号"] need the browser tool');
+    expect(h.prompts[0]).toContain('这次带上');
+    const shell = keyHarness([KEY_A]);
+    await shell.settle((await shell.create()).id);
+    expect(shell.prompts[0]).not.toContain('need the shell tool');
+    expect(shell.prompts[0]).toContain('need the browser tool');
+    expect(missingToolGuidance([], [])).toBe('');
   });
 
   it('runs nothing when the owner says no, and says which key', async () => {

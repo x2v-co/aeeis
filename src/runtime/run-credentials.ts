@@ -29,6 +29,17 @@ export const KEY_TOOLS: readonly string[] = ['shell', 'python'];
 export const KEY_BASE_URL = 'http://aeeis-proxy:3130/key/';
 export const keysGuidance = `\nAPI keys: this Run may call services with API keys the owner saved, without ever seeing a key. Use {"type":"tool","tool":"credentials.list"} to see which (id, name, host, url). In a shell or python call, add "keys": ["<id>"] and send the request to the key's url followed by the path, over plain http, with no key or Authorization header: for example curl -sS "${KEY_BASE_URL}<id>/user" reaches https://<host>/user. The key is added on another machine. Links in answers name the real host: replace it with the key's url before following them. Unless changes is true only GET and HEAD go through. Answers are text only, with the key and anything that looks like a secret hidden. If the owner has not allowed this Bot yet, the Run waits for them.`;
 
+/** For a Run in the owner's chat that has saved credentials but not the tool they need: the tools are the owner's choice, so they are told. */
+export function missingToolGuidance(keys: ReadonlyArray<Pick<RunCredentialView, 'label'>>, logins: ReadonlyArray<Pick<RunCredentialView, 'label'>>): string {
+  const names = (items: ReadonlyArray<Pick<RunCredentialView, 'label'>>) => JSON.stringify(items.slice(0, 10).map(item => item.label));
+  const parts = [
+    ...(keys.length ? [`API keys ${names(keys)} need the shell tool`] : []),
+    ...(logins.length ? [`website logins ${names(logins)} need the browser tool`] : []),
+  ];
+  if (!parts.length) return '';
+  return `\nSaved credentials this Run cannot use: the owner saved ${parts.join(', and ')}, which this Run was not given. Ignore this unless the request needs one of them. If it does, do not guess or work around it: say at the start of the result which tool is missing, and that the owner can send the request again after clicking 「这次带上 …」 under the message box, or after adding the tool to 「允许使用的 Tool」 in Settings.`;
+}
+
 /** The API keys a `shell` or `python` call says it uses. */
 export function keysOf(toolId: string, input: unknown): string[] {
   if (!KEY_TOOLS.includes(toolId) || !input || typeof input !== 'object') return [];

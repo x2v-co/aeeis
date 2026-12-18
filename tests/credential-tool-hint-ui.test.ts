@@ -1,0 +1,76 @@
+import { describe, expect, it, vi } from 'vitest';
+import { dom, response, ownedBot, fixture, harness, start, doc, el, ready } from './support/conversations-ui.js';
+
+/** Credential vault §6.1: a message naming a saved key or login gets an offer to bring the tool it needs, for that message only. */
+const credential = (over: Record<string, unknown> = {}) => ({ id: `cred_${'a'.repeat(32)}`, label: 'GitHub 测试', kind: 'api_key', apiKey: { header: 'Authorization', bearer: true, changes: false }, origins: ['https://api.github.com'], auxiliaryHosts: [], status: 'active',
+  policy: { bots: [], rooms: [], approval: 'first_use', blockedPaths: [] }, usernameHint: '', hasTotp: false, createdAt: '2026-12-17T08:00:00Z', updatedAt: '2026-12-17T08:00:00Z', ...over });
+async function open(credentials: unknown[], tools = ['web-search', 'shell', 'browser']) {
+  const h = harness(fixture('bot'), { owned: true, model: true, handler: (url: string) => url === '/api/credentials' ? response({ enabled: true, credentials })
+    : url === '/api/tools' ? response({ tools: tools.map(id => ({ id })), defaultAllowedTools: ['web-search@1'] }) : undefined });
+  start(h.fetch, { local: { 'aeeis.bot': ownedBot.id } });
+  await ready();
+  await vi.waitFor(() => expect(el<HTMLInputElement>('allowed-tools').value).toBe('web-search@1'));
+  return h;
+}
+const type = (text: string) => { const box = el<HTMLTextAreaElement>('conversation-text'); box.value = text; box.dispatchEvent(new dom.window.Event('input', { bubbles: true })); };
+const hint = () => el('conversation-tool-hint');
+const send = () => el('conversation-composer').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+
+describe('a message that needs a tool the chat does not give', () => {
+  it('offers shell for a saved key by its name, sends it once, and forgets it', async () => {
+    const h = await open([credential()]);
+    type('用「github 测试」看看我的仓库列表');
+    await vi.waitFor(() => expect(hint().hidden).toBe(false));
+    expect(hint().textContent).toContain('用「GitHub 测试」要 shell');
+    hint().querySelector('button')!.click();
+    expect(hint().textContent).toContain('这次会带上 shell，只管下一条');
+    expect(el('entry-defaults-text').textContent).toContain('shell');
+    expect(el<HTMLInputElement>('allowed-tools').value).toBe('web-search@1');
+    send();
+    await vi.waitFor(() => expect(h.posts.some(post => post.url.endsWith('/messages'))).toBe(true));
+    expect(h.posts.find(post => post.url.endsWith('/messages'))!.body.runOptions).toMatchObject({ allowedTools: ['web-search@1', 'shell'], planning: 'dag' });
+    await vi.waitFor(() => expect(hint().hidden).toBe(true));
+    expect(el('entry-defaults-text').textContent).not.toContain('shell');
+  });
+
+  it('sends only the usual tools when the offer is left alone or taken back', async () => {
+    const h = await open([credential()]);
+    type('用我存的 API Key 看看 rate limit');
+    await vi.waitFor(() => expect(hint().hidden).toBe(false));
+    hint().querySelector('button')!.click();
+    [...hint().querySelectorAll('button')].find(button => button.textContent === '不带了')!.click();
+    expect(hint().textContent).toContain('这次带上 shell');
+    send();
+    await vi.waitFor(() => expect(h.posts.some(post => post.url.endsWith('/messages'))).toBe(true));
+    expect(h.posts.find(post => post.url.endsWith('/messages'))!.body.runOptions.allowedTools).toEqual(['web-search@1']);
+  });
+
+  it('offers the browser for a saved login by its site', async () => {
+    await open([credential({ kind: 'login', apiKey: undefined, label: '工作号', origins: ['https://cn.toolkit.fun'] })]);
+    type('登录 cn.toolkit.fun 看看余额');
+    await vi.waitFor(() => expect(hint().textContent).toContain('用「工作号」要 browser'));
+  });
+
+  it.each([
+    ['nothing saved is named', [credential()], undefined, '写一段周报，说说本周进展'],
+    ['another Bot may use it, not this one', [credential({ policy: { bots: ['bot_other'], rooms: [], approval: 'first_use', blockedPaths: [] } })], undefined, '用 GitHub 测试'],
+    ['it is frozen', [credential({ status: 'frozen' })], undefined, '用 GitHub 测试'],
+    ['the server has no shell to offer', [credential()], ['web-search'], '用 GitHub 测试'],
+  ] as const)('says nothing when %s', async (_name, credentials, tools, text) => {
+    const h = await open([...credentials], tools ? [...tools] : undefined);
+    type(text);
+    await vi.waitFor(() => expect(h.fetch.mock.calls.some((call: any[]) => String(call[0]).endsWith('/api/credentials'))).toBe(true));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    type(`${text}。`);
+    expect(hint().hidden).toBe(true);
+  });
+
+  it('says nothing once the tool is in the Settings list', async () => {
+    await open([credential()]);
+    type('用 GitHub 测试');
+    await vi.waitFor(() => expect(hint().hidden).toBe(false));
+    const tools = el<HTMLInputElement>('allowed-tools'); tools.value = 'web-search@1, shell@3'; tools.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    expect(hint().hidden).toBe(true);
+    expect(doc().querySelectorAll('#conversation-tool-hint button')).toHaveLength(0);
+  });
+});

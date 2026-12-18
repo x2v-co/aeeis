@@ -74,6 +74,9 @@ export interface ToolGateway {
   /** For a tool this gateway's own code runs against an outside system: the Work Grant entry that may pre-approve this
    * call (e.g. `repo-push:sandbox`) and what it would do, in one line. Never read from tool metadata. */
   outwardAction?(toolId: string, input: unknown): { scope: string; summary: string } | undefined;
+  /** What is wrong with these arguments, when this gateway's own code would refuse them before running anything. Asked
+   * before the owner is, so a card never asks about a call that cannot run. */
+  inputProblem?(toolId: string, toolVersion: string, input: unknown): string | undefined;
 }
 
 /** Streamable JSON-RPC MCP client used for the normal AEEIS -> Toolkit path. */
