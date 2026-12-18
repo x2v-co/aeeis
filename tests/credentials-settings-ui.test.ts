@@ -145,6 +145,40 @@ describe('Settings → 密码与登录', () => {
     expect(calls.find(call => call.method === 'PUT')).toEqual({ method: 'PUT', url: `/api/credentials/${ID}`, body: { label: 'GitHub 个人号', origins: ['https://github.com', 'https://gist.github.com'], policy: { approval: 'auto' } } });
   });
 
+  it('offers the groups I am in, keeps one I left, sends groups only when ticked, and names the group of a grant (§7, 6b)', async () => {
+    const ROOM = 'room_market', GONE = 'room_gone';
+    const { calls } = open({
+      page: { enabled: true, credentials: [login({ policy: { bots: [], rooms: [GONE], approval: 'first_use', blockedPaths: [] } })] },
+      answer: call => call.url === '/api/credentials/rooms' ? response({ rooms: [{ id: ROOM, title: '市场周报' }] })
+        : call.url === `/api/credentials/${ID}/grants` ? response({ grants: [{ id: GRANT, botId: 'bot_00000001', roomId: ROOM, scope: 'lasting', grantedAt: date }] }) : undefined,
+    });
+    await listed();
+    expect(row().textContent).toContain('也在 1 个群里用');
+    await vi.waitFor(() => expect(panel().querySelector(`.credential-add input[type="checkbox"][value="${ROOM}"]`)).not.toBeNull());
+    button('改').click();
+    const form = row().querySelector<HTMLFormElement>('form')!;
+    const box = (id: string) => form.querySelector<HTMLInputElement>(`.credential-rooms input[value="${id}"]`)!;
+    expect(box(ROOM).checked).toBe(false);
+    expect(box(GONE).checked).toBe(true);
+    expect(box(GONE).closest('label')!.textContent).toContain('你已不在的群');
+    expect(form.querySelector('.credential-rooms')!.textContent).toContain('群里的人看得到结果，看不到值，也看不到用户名');
+    set(form, 'label', '只改名字');
+    send(form);
+    await vi.waitFor(() => expect(calls.filter(call => call.method === 'PUT')).toHaveLength(1));
+    expect(calls.find(call => call.method === 'PUT')!.body.policy).toEqual({ approval: 'first_use' });
+    await vi.waitFor(() => expect(status()).toBe('改好了。'));
+    button('改').click();
+    const again = row().querySelector<HTMLFormElement>('form')!;
+    const tick = (id: string, on: boolean) => { const input = again.querySelector<HTMLInputElement>(`.credential-rooms input[value="${id}"]`)!; input.checked = on; input.dispatchEvent(new dom.window.Event('change', { bubbles: true })); };
+    tick(ROOM, true); tick(GONE, false);
+    send(again);
+    await vi.waitFor(() => expect(calls.filter(call => call.method === 'PUT')).toHaveLength(2));
+    expect(calls.filter(call => call.method === 'PUT')[1]!.body.policy).toEqual({ rooms: [ROOM], approval: 'first_use' });
+    await vi.waitFor(() => expect(status()).toBe('改好了。'));
+    button('允许记录').click();
+    await vi.waitFor(() => expect(row().textContent).toContain('在「市场周报」群里以后都能用'));
+  });
+
   it('keeps a login\'s Bots unless one is ticked or unticked, and offers Bots that arrive later', async () => {
     const { calls } = open({ page: { enabled: true, credentials: [login({ policy: { bots: [ownedBot.id], rooms: [], approval: 'first_use', blockedPaths: [] } })] } });
     await listed();

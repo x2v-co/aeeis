@@ -382,6 +382,9 @@ const credentialSetup = await vaultFromEnv(vaultEnvironment, {
     const run = await withTenantScope(tenantId, () => repository.get(runId)).catch(error => { if (error instanceof NotFound) return undefined; throw error; });
     return !run || ['succeeded', 'failed', 'cancelled', 'unknown'].includes(run.status);
   },
+  // §7 (6b): groups the person is in and that are not archived. Called on requests, after `domain` exists.
+  activeRooms: async (tenantId, principalId) => (await withTenantScope(tenantId, () => domain.listRoomsForPrincipal(principalId, tenantId)))
+    .filter(room => room.status === 'active').map(room => ({ id: room.id, title: room.title })),
 });
 if (credentialSetup.vault) console.log(JSON.stringify({ protocol: 'aeeis-credential-vault/1', enabled: true }));
 // Stage 6a-2: the credential host's way in. It needs the vault, the pass key and the host's token; the public key is

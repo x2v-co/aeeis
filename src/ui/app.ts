@@ -1887,14 +1887,39 @@ function credentialInput(label: string, type: string, options: { value?: string;
 }
 /** Called when my Bot list arrives or changes, so the open login forms can offer every Bot. */
 let refreshCredentialBots: (() => void) | undefined;
+/** §7 (6b): the groups I am in now, which a login or key may name (「在哪些群里也能用」). Undefined until read. */
+let credentialRooms: Array<{ id: string; title: string }> | undefined;
+function credentialRoomName(id: string): string { return credentialRooms ? credentialRooms.find(room => room.id === id)?.title ?? '你已不在的群' : '一个群'; }
 /**
  * Which of my Bots may use it (none ticked: all of them) and when to ask; shared by the add and edit forms. `bots` is
  * sent only once the person ticks or unticks one: a form drawn before the Bot list arrived, or missing a listed Bot,
  * must never turn a login kept for some Bots into one for all of them.
  */
-function credentialPolicyFields(policy?: CredentialRow['policy']): { nodes: HTMLElement[]; fill: () => void; read: () => { bots?: string[]; approval: CredentialRow['policy']['approval'] } } {
+function credentialPolicyFields(policy?: CredentialRow['policy']): { nodes: HTMLElement[]; fill: () => void; read: () => { bots?: string[]; rooms?: string[]; approval: CredentialRow['policy']['approval'] } } {
   const checks: HTMLInputElement[] = [];
   let touched = false;
+  // §7 (6b): the groups it may also be used in. Sent only once one is ticked or unticked, like the Bots.
+  const roomChecks: HTMLInputElement[] = [];
+  let roomsTouched = false;
+  const rooms = element('div', '', 'memory-form-row credential-rooms');
+  rooms.append(element('span', '在哪些群里也能用（都不选就只在私聊里用）：', 'muted'));
+  const roomNote = element('small', '只有你在群里派的活会用到它。群里的人看得到结果，看不到值，也看不到用户名。离开或归档了这个群，就用不了了。', 'muted');
+  const fillRooms = () => {
+    // Until the groups are read, none is offered: a name could not be shown, and nothing unticked is sent.
+    if (!credentialRooms) { rooms.hidden = true; return; }
+    const known = [...(credentialRooms ?? []), ...(policy?.rooms ?? []).filter(id => !credentialRooms?.some(room => room.id === id)).map(id => ({ id, title: '' }))];
+    for (const room of known) {
+      if (roomChecks.some(check => check.value === room.id)) continue;
+      const label = element('label', '', 'memory-check');
+      const check = document.createElement('input'); check.type = 'checkbox'; check.value = room.id; check.checked = Boolean(policy?.rooms.includes(room.id));
+      check.addEventListener('change', () => { roomsTouched = true; });
+      roomChecks.push(check);
+      label.append(check, document.createTextNode(` ${room.title || credentialRoomName(room.id)}`));
+      rooms.insertBefore(label, roomNote);
+    }
+    rooms.hidden = !roomChecks.length;
+  };
+  rooms.append(roomNote);
   const bots = element('div', '', 'memory-form-row credential-bots');
   bots.append(element('span', '哪些 Bot 能用（都不选就是我所有的 Bot）：', 'muted'));
   const fill = () => {
@@ -1914,6 +1939,7 @@ function credentialPolicyFields(policy?: CredentialRow['policy']): { nodes: HTML
       bots.append(label);
     }
     bots.hidden = !checks.length;
+    fillRooms();
   };
   fill();
   const ask = element('label', '', 'credential-field');
@@ -1925,7 +1951,11 @@ function credentialPolicyFields(policy?: CredentialRow['policy']): { nodes: HTML
   const sayAsk = () => { askNote.textContent = select.value === 'auto' ? '不问：能用它的 Bot 随时可以登录，你只在使用记录里看到。' : select.value === 'each_run' ? '每个 Run 都问：改成这个后，之前的「允许」都撤回。' : '第一次问你；点「允许」以后这个 Bot 就不再问，可以在这里撤回。'; };
   select.addEventListener('change', sayAsk); sayAsk();
   ask.append(element('span', '要不要问我'), select, askNote);
-  return { nodes: [bots, ask], fill, read: () => ({ ...(touched ? { bots: checks.filter(check => check.checked).map(check => check.value) } : {}), approval: select.value as CredentialRow['policy']['approval'] }) };
+  return { nodes: [bots, rooms, ask], fill, read: () => ({
+    ...(touched ? { bots: checks.filter(check => check.checked).map(check => check.value) } : {}),
+    ...(roomsTouched ? { rooms: roomChecks.filter(check => check.checked).map(check => check.value) } : {}),
+    approval: select.value as CredentialRow['policy']['approval'],
+  }) };
 }
 function credentialOrigins(text: string): string[] {
   return text.split(/[\s,，、]+/).map(item => item.trim()).filter(Boolean).map(item => /^https?:\/\//i.test(item) ? item : `https://${item}`).map(item => { try { return new URL(item).origin; } catch { return item; } });
@@ -1996,6 +2026,11 @@ function renderCredentialsPanel(host: HTMLElement): void {
   let drawnBots = '';
   // The Bots arrived or changed: open forms offer them, and with no row open the rows are drawn again so their tags
   // name the Bots (the add form is kept, so nothing typed is lost).
+  // The groups arrive once per drawing of the panel; open forms then offer them.
+  void api<{ rooms?: Array<{ id: string; title: string }> }>('/credentials/rooms').then(answer => {
+    credentialRooms = answer.rooms ?? [];
+    refreshCredentialBots?.();
+  }, () => undefined);
   refreshCredentialBots = () => {
     if (!host.isConnected) return;
     adder?.fill(); keyAdder?.fill();
@@ -2167,7 +2202,8 @@ function renderCredentialsPanel(host: HTMLElement): void {
       for (const grant of live) {
         const line = element('div', '', 'credential-grant');
         line.dataset.grant = grant.id;
-        const what = grant.scope === 'lasting' ? `${credentialBotName(grant.botId)} 以后都能用` : `${credentialBotName(grant.botId)} 只在一个 Run 里能用`;
+        const where = grant.roomId ? `在「${credentialRoomName(grant.roomId)}」群里` : '';
+        const what = grant.scope === 'lasting' ? `${credentialBotName(grant.botId)} ${where}以后都能用` : `${credentialBotName(grant.botId)} ${where}只在一个 Run 里能用`;
         line.append(element('span', `${what}（${credentialWhen(grant.grantedAt)} 允许）`));
         const revoke = element('button', '撤回', 'quiet-button') as HTMLButtonElement; revoke.type = 'button';
         revoke.addEventListener('click', () => { void run(() => api(`/credentials/${encodeURIComponent(credential.id)}/grants/${encodeURIComponent(grant.id)}`, undefined, 'DELETE'), `撤回了：${credentialBotName(grant.botId)} 下次用会再问你。`); });
@@ -2229,6 +2265,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
       if (credential.weakPassword) tags.append(memberTag('密码较弱', 'pending'));
       if (credential.policy.approval !== 'first_use') tags.append(memberTag(credential.policy.approval === 'auto' ? '不问' : '每个 Run 都问'));
       if (credential.policy.bots.length) tags.append(memberTag(`只给 ${credential.policy.bots.map(credentialBotName).join('、')}`));
+      if (credential.policy.rooms.length) tags.append(memberTag(`也在 ${credential.policy.rooms.length} 个群里用`));
       title.append(tags);
       const facts = [credentialSites(credential.origins), credential.apiKey?.git ? `git ${credential.apiKey.git.host.replace(/^https:\/\//, '')}：${credential.apiKey.git.repos.join('、')}` : '', credential.usernameHint ? `用户名 ${credential.usernameHint}` : '', credential.lastUsedAt ? `上次用：${credentialWhen(credential.lastUsedAt)}` : '还没用过'].filter(Boolean).join(' · ');
       item.append(title, element('small', facts));

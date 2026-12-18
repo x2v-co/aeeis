@@ -259,8 +259,8 @@ describe('a group\'s Bot replies and Runs bring its channel memory (§3)', () =>
     expect(start.statusCode, start.body).toBe(202);
     const run = await f.repository.get(start.json().runId, { owner: 'alice', tenantId: 'team-a' });
     expect(run.context.channelMemory?.selected).toEqual([{ id: fact.id, tokens: expect.any(Number), rule: false }]);
-    // A group's card is the group's work: no saved logins until stage 6b.
-    expect(run.credentials).toBeUndefined();
+    // Stage 6b (credential vault §7): a group's card may use only the owner's credentials opened to this group.
+    expect(run.credentials).toEqual({ botId: f.writer.id, roomId: f.roomId });
     const fresh = (await f.conversations.list({ owner: 'alice', tenantId: 'team-a' })).find(item => item.id === chat.id)!;
     const own = await f.app.inject({ method: 'POST', url: `/api/conversations/${chat.id}/messages`, headers: { ...f.as('alice'), 'idempotency-key': 'own-task' }, payload: { text: '另外写一封信', intent: 'execute', newTask: { title: '写一封信' }, expectedRevision: fresh.revision } });
     expect(own.statusCode, own.body).toBe(202);
