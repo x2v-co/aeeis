@@ -252,6 +252,7 @@ HTTPS 走 `CONNECT` 隧道，代理看不到请求头，不能在代理上加。
 - **认证。** `git` 请求的头是 `Authorization: Basic base64(<username>:<值>)`，值和 API 用的是同一个（去掉 `Bearer` 之类的前缀）。
 - **响应。** `application/x-git-*` 原样传过去，不做抹除，最多 1 GB、15 分钟；对方回的是文本（出错时常见）照旧抹除。设置里写明「仓库内容不做抹除」。
 - **请求体。** 还是要写 `Content-Length`、最多 5 MB：给 Bot 的说明里让它 `git -c http.postBuffer=5m push …`，超过 5 MB 的推送直接拒绝并说明。分块上传以后再说。
+- **拒绝写成 git 看得懂的样子。** `/git/` 的拒绝（没给的仓库、只读时推送、请求体太大、没有通行证）用 `text/plain` 回，git 会把它打成 `remote: …`，Bot 看得到原因。2026-12-18 线上试用时它是 JSON，git 只显示 `error: 403`。
 - **点名放行的类型。** API Key 多一个 `passTypes`（最多 10 个，如 `application/pdf`、`image/png`，不收 `*/*` 和文本类）：这些类型原样传过去，不做抹除，最多 50 MB。设置里写明这一点。
 - **卡片和自动审查。** 卡片写出仓库和能不能推送；自动审查的中转说明加上 `git` 地址就是 `git.host` 上的这个仓库。
 - **部署。** 中继在凭据主机上（`host.py`、`key_relay.py`），沙箱主机多转发 `/git/` 前缀（`proxy.py`），所以要重建沙箱镜像（第 10 版）并换上凭据主机的代码。
