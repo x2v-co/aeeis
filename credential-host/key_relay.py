@@ -20,6 +20,8 @@ import zlib
 from vault_checks import FORMAT_LABEL, SECRET_FORMATS, placeholder, value_forms
 
 KEY_PATH = re.compile(r'^/key/(cred_[a-f0-9]{32})(?=[/?]|$)(.*)$', re.DOTALL)
+# Section 6.2: the same key used by git, `/git/<cred_id>/<owner>/<repo>.git/...`, for the repos the owner chose.
+GIT_PATH = re.compile(r'^/git/(cred_[a-f0-9]{32})(?=[/?]|$)(.*)$', re.DOTALL)
 METHODS = ('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS')
 MAX_REQUEST = 5 * 1024 * 1024
 MAX_WHOLE = 10 * 1024 * 1024
@@ -36,6 +38,11 @@ MAX_SECONDS = 15 * 60
 DROP_REQUEST = re.compile(r'^(?:host|connection|keep-alive|te|trailer|transfer-encoding|upgrade|expect|content-length|accept-encoding|authorization|x-api-key|cookie|range|if-range|forwarded|via|proxy-.*|x-forwarded-.*|x-real-ip|x-http-method.*|x-method-override|x-original-.*|x-rewrite-.*|x-aeeis-.*)$')
 DROP_RESPONSE = re.compile(r'^(?:connection|keep-alive|te|trailer|transfer-encoding|upgrade|content-length|content-encoding|set-cookie2?|alt-svc|proxy-.*)$')
 TEXT_TYPE = re.compile(r'^(?:text/[\w.+-]+|application/(?:json|xml|javascript|x-www-form-urlencoded|x-ndjson|ndjson|jsonl|json-seq|yaml|x-yaml|graphql|[\w.-]+\+(?:json|xml|yaml)))$')
+# Section 6.2: answers passed on as they are, without the search. git's own types only for a git request; other types only
+# when the owner named them on the key.
+GIT_TYPE = re.compile(r'^application/x-git-[\w.+-]+$')
+MAX_GIT = 1024 * 1024 * 1024
+MAX_PASSED = 50 * 1024 * 1024
 # Encodings in which ASCII is ASCII: in any other the forms looked for would not match.
 CHARSET = re.compile(r'^(?:utf-?8|us-ascii|ascii|iso-8859-\d+|latin-?1|windows-125\d)$')
 
@@ -293,8 +300,16 @@ def check_type(response):
     return kind == 'text/event-stream'
 
 
-def plain_pieces(response, deadline):
-    """The answer's body as latin-1 text, unpacked. A host may pack it although it was asked not to."""
+def passed_limit(response, passes):
+    """How much of an answer passed on as it is may come through, or None when it is searched like any other."""
+    kind = (response.headers.get('Content-Type') or '').partition(';')[0].strip().lower()
+    if 'git' in passes:
+        return MAX_GIT if GIT_TYPE.match(kind) else None
+    return MAX_PASSED if kind and kind in passes else None
+
+
+def unpacked(response, deadline):
+    """The answer's body in pieces of bytes, unpacked. A host may pack it although it was asked not to."""
     encoding = (response.headers.get('Content-Encoding') or 'identity').strip().lower()
     if encoding not in ('identity', 'gzip', 'x-gzip', 'deflate', ''):
         raise RelayRefusal(f'对方用了 {encoding[:40]} 压缩，没法检查')
@@ -317,12 +332,29 @@ def plain_pieces(response, deadline):
                 except zlib.error:
                     raise RelayRefusal('对方的压缩内容解不开')
                 data = unpack.unconsumed_tail
-            if b'\0' in piece:
-                raise RelayRefusal('响应里有二进制内容')
             if piece:
-                yield piece.decode('latin-1')
+                yield piece
     if unpack is not None and not unpack.eof:
         raise RelayRefusal('对方的压缩内容不完整')
+
+
+def plain_pieces(response, deadline):
+    """The answer's body as latin-1 text, unpacked."""
+    for piece in unpacked(response, deadline):
+        if b'\0' in piece:
+            raise RelayRefusal('响应里有二进制内容')
+        yield piece.decode('latin-1')
+
+
+def pass_through(write, response, deadline, limit):
+    """An answer of a type passed on as it is (section 6.2): unpacked, cut off past its limit, not searched."""
+    size = 0
+    for piece in unpacked(response, deadline):
+        size += len(piece)
+        if size > limit:
+            raise RelayRefusal(f'响应超过 {limit // (1024 * 1024)} MB')
+        write(f'{len(piece):x}\r\n'.encode() + piece + b'\r\n')
+    write(b'0\r\n\r\n')
 
 
 def answer_headers(response, redactor, origin, base):
@@ -346,7 +378,7 @@ def head_bytes(status, reason, headers):
     return '\r\n'.join(lines).encode('latin-1', 'replace')
 
 
-def relay(write, use, credential_id, method, headers, body):
+def relay(write, use, credential_id, method, headers, body, prefix='/key/'):
     """One request. `use` is the API's answer (checked, with the value). Returns the redactor, for what it hid.
 
     RelayRefusal before anything was written becomes an error answer (host.py knows whether it was). After that the
@@ -356,10 +388,15 @@ def relay(write, use, credential_id, method, headers, body):
     connection, response = ask(use['origin'], method, use['target'], headers, (use['header']['name'], use['header']['value']), body)
     deadline = time.monotonic() + MAX_SECONDS
     try:
-        passed = answer_headers(response, redactor, use['origin'], f'/key/{credential_id}')
+        passed = answer_headers(response, redactor, use['origin'], f'{prefix}{credential_id}')
         status, reason = response.status, redactor.redact(response.reason or '')
         if method == 'HEAD' or status in (204, 304) or status < 200 or response.length == 0:
             write(head_bytes(status, reason, passed + ([] if status in (204, 304) or method == 'HEAD' else [('Content-Length', '0')])))
+            return redactor
+        limit = passed_limit(response, use.get('pass') or [])
+        if limit is not None:
+            write(head_bytes(status, reason, passed + [('Transfer-Encoding', 'chunked')]))
+            pass_through(write, response, deadline, limit)
             return redactor
         events = check_type(response)
         pieces = plain_pieces(response, deadline)

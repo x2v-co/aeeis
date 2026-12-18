@@ -370,7 +370,7 @@ describe('API keys in Settings (§6, §10)', () => {
     expect(form.querySelector<HTMLInputElement>('input[name="value"]')!.type).toBe('password');
     send(form);
     await vi.waitFor(() => expect(status()).toContain('存下了'));
-    expect(calls.find(call => call.method === 'POST')!.body).toEqual({ kind: 'api_key', label: 'Linear', origin: 'https://api.linear.app', value: SECRET, header: 'Authorization', bearer: false, changes: false, policy: { approval: 'first_use' } });
+    expect(calls.find(call => call.method === 'POST')!.body).toEqual({ kind: 'api_key', label: 'Linear', origin: 'https://api.linear.app', value: SECRET, header: 'Authorization', bearer: false, changes: false, passTypes: [], policy: { approval: 'first_use' } });
     expect(panel().innerHTML).not.toContain(SECRET);
     expect(adder().querySelector<HTMLInputElement>('input[name="value"]')!.value).toBe('');
   });
@@ -385,6 +385,40 @@ describe('API keys in Settings (§6, §10)', () => {
     form.querySelector<HTMLInputElement>('input[name="changes"]')!.checked = true;
     send(form);
     await vi.waitFor(() => expect(status()).toBe('改好了。'));
-    expect(calls.find(call => call.method === 'PUT')!.body).toEqual({ label: 'GitHub 只读', origin: 'https://api.github.com', header: 'Authorization', bearer: true, changes: true, policy: { approval: 'first_use' } });
+    expect(calls.find(call => call.method === 'PUT')!.body).toEqual({ label: 'GitHub 只读', origin: 'https://api.github.com', header: 'Authorization', bearer: true, changes: true, passTypes: [], policy: { approval: 'first_use' } });
+  });
+
+  it('turns on git for the repos written, with types passed as they are, and says what is not hidden (§6.2)', async () => {
+    const { calls } = open();
+    await listed();
+    const form = adder().querySelector('form')!;
+    set(form, 'label', 'GitHub'); set(form, 'origin', 'api.github.com'); set(form, 'value', SECRET);
+    const gitBox = form.querySelector<HTMLInputElement>('input[name="git"]')!;
+    const repos = form.querySelector<HTMLTextAreaElement>('textarea[name="gitRepos"]')!;
+    expect(repos.closest('label')!.hidden).toBe(true);
+    gitBox.checked = true; gitBox.dispatchEvent(new dom.window.Event('change'));
+    expect(repos.closest('label')!.hidden).toBe(false);
+    expect(form.textContent).toContain('仓库内容原样给 Bot，不做抹除');
+    repos.value = 'x2v-co/aeeis\nhttps://github.com/x2v-co/site.git, x2v-co/aeeis';
+    set(form, 'passTypes', 'Application/PDF, image/png');
+    send(form);
+    await vi.waitFor(() => expect(status()).toContain('存下了'));
+    expect(calls.find(call => call.method === 'POST')!.body).toMatchObject({ git: { repos: ['x2v-co/aeeis', 'x2v-co/site'] }, passTypes: ['application/pdf', 'image/png'] });
+  });
+
+  it('shows a key’s repos, and turns git off with null', async () => {
+    const { calls } = open({ page: { enabled: true, credentials: [apiKey({ apiKey: { header: 'Authorization', bearer: true, changes: false, git: { host: 'https://github.com', repos: ['x2v-co/aeeis'], username: 'x-access-token' } } })] } });
+    await listed();
+    expect(row().textContent).toContain('git：1 个仓库');
+    expect(row().textContent).toContain('git github.com：x2v-co/aeeis');
+    button('改').click();
+    const form = row().querySelector('form')!;
+    expect(form.querySelector<HTMLTextAreaElement>('textarea[name="gitRepos"]')!.value).toBe('x2v-co/aeeis');
+    expect(form.querySelector<HTMLInputElement>('input[name="gitHost"]')!.value).toBe('github.com');
+    const gitBox = form.querySelector<HTMLInputElement>('input[name="git"]')!;
+    gitBox.checked = false; gitBox.dispatchEvent(new dom.window.Event('change'));
+    send(form);
+    await vi.waitFor(() => expect(status()).toBe('改好了。'));
+    expect(calls.find(call => call.method === 'PUT')!.body).toMatchObject({ git: null });
   });
 });

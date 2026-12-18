@@ -90,6 +90,24 @@ export const DEFAULT_API_BLOCKED_PATHS: readonly string[] = [
   'POST /api/v4/users/*/impersonation_tokens', 'POST /api/v4/projects/*/access_tokens', 'POST /api/v4/groups/*/access_tokens', 'POST /api/v4/user/keys',
 ];
 
+/**
+ * §6.2: one of git's smart HTTP requests, and for which repo. Only these three go through a git key: the ref list, a
+ * fetch (a read, though sent as POST) and a push.
+ */
+export function gitCall(url: URL, method: string): { repo: string; push: boolean } | undefined {
+  const match = /^\/(.+?)(?:\.git)?\/(info\/refs|git-upload-pack|git-receive-pack)$/.exec(url.pathname);
+  if (!match) return undefined;
+  const [, repo, endpoint] = match;
+  if (!gitRepoSchema.safeParse(repo).success) return undefined;
+  if (endpoint === 'info/refs') {
+    const service = url.searchParams.get('service');
+    if ((method !== 'GET' && method !== 'HEAD') || [...url.searchParams.keys()].length !== 1 || (service !== 'git-upload-pack' && service !== 'git-receive-pack')) return undefined;
+    return { repo: repo!, push: service === 'git-receive-pack' };
+  }
+  if (method !== 'POST' || url.search) return undefined;
+  return { repo: repo!, push: endpoint === 'git-receive-pack' };
+}
+
 /** Whether the page or request is one the owner blocked. Unparseable rules block nothing; the schema refuses them. */
 export function isBlocked(rules: readonly string[], target: URL, method: string, credentialOrigins: readonly string[]): string | undefined {
   const segments = pathSegments(target.pathname);
@@ -133,6 +151,37 @@ export const policyPatchSchema = z.object({
   blockedPaths: z.array(blockedPathSchema).max(50).optional(),
 }).strict();
 
+/** §6.2: a repo as `owner/name` (GitLab groups may nest: `group/sub/name`), without `.git`. */
+export const gitRepoSchema = z.string().trim().max(200).transform(value => value.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, ''))
+  .refine(value => /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+){1,4}$/.test(value) && !value.split('/').some(part => part === '.' || part === '..'), '仓库写成 owner/name，比如 x2v-co/aeeis');
+export const apiKeyGitSchema = z.object({
+  /** Where git goes, `https://host` with no path. */
+  host: z.string().url(),
+  repos: z.array(gitRepoSchema).min(1, '至少写一个仓库').max(20),
+  /** Basic sign-in's user name; the value is the password. */
+  username: z.string().trim().min(1).max(100).regex(/^[\x21-\x39\x3b-\x7e]+$/, 'git 用户名只用英文字母、数字和符号，不带冒号'),
+}).strict();
+export type ApiKeyGit = z.infer<typeof apiKeyGitSchema>;
+/** Text answers are searched anyway, and a wildcard would pass everything: only named non-text types. */
+const passTypeSchema = z.string().trim().toLowerCase().max(100)
+  .regex(/^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/, '类型写成 application/pdf 这样，不带 * 和参数')
+  .refine(type => !/^(?:text\/|application\/(?:json|xml|javascript|x-www-form-urlencoded|.*\+(?:json|xml|yaml)))/.test(type), '文本类的响应本来就放行，不用写')
+  .refine(type => !type.startsWith('application/x-git-'), 'git 的类型在「用于 git」里开');
+export const passTypesSchema = z.array(passTypeSchema).max(10).transform(types => [...new Set(types)]);
+/** Where git goes by default for a key's host: GitHub's API and git are on different hosts. */
+export function defaultGitHost(origin: string): string {
+  return new URL(origin).host === 'api.github.com' ? 'https://github.com' : new URL(origin).origin;
+}
+/** GitHub takes any user name with a token; GitLab wants `oauth2`. */
+export function defaultGitUsername(host: string): string {
+  return /(^|\.)gitlab\./.test(new URL(host).host) ? 'oauth2' : 'x-access-token';
+}
+const gitInputSchema = z.object({
+  host: z.lazy(() => credentialOriginSchema).optional(),
+  repos: z.array(gitRepoSchema).min(1, '至少写一个仓库').max(20),
+  username: apiKeyGitSchema.shape.username.optional(),
+}).strict();
+
 /** Headers the relay sets or drops itself, or that say where and how a request goes: never where a key is put. */
 const RESERVED_HEADERS = /^(?:host|connection|content-.*|transfer-encoding|te|trailer|upgrade|expect|cookie|accept.*|range|if-.*|forwarded|via|proxy-.*|x-forwarded-.*|x-http-method.*|x-method-override|x-original-.*|x-rewrite-.*|x-aeeis-.*|user-agent)$/i;
 /** Stage 6b (§6): where an API key goes, and whether it may change things. */
@@ -142,6 +191,10 @@ export const apiKeyUseSchema = z.object({
   bearer: z.boolean(),
   /** Off: GET and HEAD only. */
   changes: z.boolean(),
+  /** §6.2: the same key also used by `git`, on `host`, for these repos only. */
+  git: z.lazy(() => apiKeyGitSchema).optional(),
+  /** §6.2: answer types passed on as they are, without the secret search. */
+  passTypes: z.lazy(() => passTypesSchema).optional(),
 }).strict();
 export type ApiKeyUse = z.infer<typeof apiKeyUseSchema>;
 
@@ -861,7 +914,7 @@ export interface CredentialView {
   weakPassword?: true; suggestedOrigins?: string[]; unconfirmedAt?: string;
 }
 /** What `credentials.list` gives the model (§5.2). The masked username only in the owner's own private Runs. */
-export interface RunCredentialView { id: string; label: string; kind?: Credential['kind']; origins: string[]; usernameHint?: string; hasTotp: boolean; /** API keys: whether more than GET and HEAD goes through. */ changes?: boolean }
+export interface RunCredentialView { id: string; label: string; kind?: Credential['kind']; origins: string[]; usernameHint?: string; hasTotp: boolean; /** API keys: whether more than GET and HEAD goes through. */ changes?: boolean; /** §6.2 */ git?: { host: string; repos: string[] }; passTypes?: string[] }
 
 /** A plain host name for `auxiliaryHosts`: lower-case letters, digits, dots and hyphens; no port, no address. */
 export const auxiliaryHostSchema = z.string().trim().toLowerCase().max(253)
@@ -899,6 +952,8 @@ export const createApiKeySchema = z.object({
   header: apiKeyUseSchema.shape.header.default('Authorization'),
   bearer: z.boolean().default(true),
   changes: z.boolean().default(false),
+  git: gitInputSchema.optional(),
+  passTypes: passTypesSchema.optional(),
   policy: policyPatchSchema.optional(),
 }).strict();
 export const updateApiKeySchema = z.object({
@@ -908,8 +963,20 @@ export const updateApiKeySchema = z.object({
   header: apiKeyUseSchema.shape.header.optional(),
   bearer: z.boolean().optional(),
   changes: z.boolean().optional(),
+  /** null: no longer for git. */
+  git: gitInputSchema.nullable().optional(),
+  passTypes: passTypesSchema.optional(),
   policy: policyPatchSchema.optional(),
 }).strict();
+
+/** The git settings to keep, with the defaults filled in. */
+function gitSettings(origin: string, input: z.infer<typeof gitInputSchema> | null | undefined, before?: ApiKeyGit): ApiKeyGit | undefined {
+  if (input === null) return undefined;
+  if (input === undefined) return before ? { ...before, repos: [...before.repos] } : undefined;
+  const host = input.host ?? before?.host ?? defaultGitHost(origin);
+  const repos = [...new Map(input.repos.map(repo => [repo.toLowerCase(), repo])).values()];
+  return { host, repos, username: input.username ?? (before && before.host === host ? before.username : defaultGitUsername(host)) };
+}
 
 export interface CredentialVaultDeps {
   /** The person's own live Bots; `policy.bots` may only name these. */
@@ -939,9 +1006,12 @@ export type UseRefusal = { ok: false; needsApproval: boolean; reason: string; li
 export type HostOpen = { ok: true; credential: HostCredential; session?: SavedLogin; redact: Array<{ label: string; value: string }>; signingUp?: true } | UseRefusal;
 export type HostFill = { ok: true; value: string } | UseRefusal;
 /** One request through the relay (§6), as the credential host asks for it. */
-export const keyRequestSchema = z.object({ method: z.enum(METHODS), path: z.string().min(1).max(8000) }).strict();
-/** `target` is the path to send: the one that was checked. `redact`: what to hide in the answer. */
-export type HostKeyUse = { ok: true; label: string; origin: string; target: string; header: { name: string; value: string }; redact: string[] } | UseRefusal;
+export const keyRequestSchema = z.object({ method: z.enum(METHODS), path: z.string().min(1).max(8000), git: z.boolean().optional() }).strict();
+/**
+ * `target` is the path to send: the one that was checked. `redact`: what to hide in the answer. `pass`: answer types
+ * passed on as they are (§6.2), `git` for a git request.
+ */
+export type HostKeyUse = { ok: true; label: string; origin: string; target: string; header: { name: string; value: string }; redact: string[]; pass: string[] } | UseRefusal;
 /** What the login browser may report about a credential it has open (§5.3, §5.4, §8). */
 export const hostReportSchema = z.object({
   action: z.enum(['use_denied', 'fill_denied', 'path_denied', 'leak_redacted', 'secret_pattern_redacted']),
@@ -1204,9 +1274,10 @@ export class CredentialVault {
     const body = createApiKeySchema.parse(input);
     const value = normalizeApiKey(body.value, body.bearer);
     const at = this.now();
+    const git = gitSettings(body.origin, body.git);
     const credential: Credential = {
       schemaVersion: 1, id: newCredentialId(), tenantId: scope.tenantId, ownerKind: 'user', ownerId: scope.owner,
-      label: body.label, kind: 'api_key', apiKey: { header: body.header, bearer: body.bearer, changes: body.changes }, origins: [body.origin], source: 'builtin',
+      label: body.label, kind: 'api_key', apiKey: { header: body.header, bearer: body.bearer, changes: body.changes, ...(git ? { git } : {}), ...(body.passTypes?.length ? { passTypes: body.passTypes } : {}) }, origins: [body.origin], source: 'builtin',
       policy: await this.checkedPolicy(scope, credentialPolicySchema.parse({ blockedPaths: [...DEFAULT_API_BLOCKED_PATHS] }), body.policy),
       status: 'active', version: 1, usernameHint: '', hasTotp: false,
       createdBy: { kind: 'person', id: scope.owner }, createdAt: at, updatedAt: at,
@@ -1222,12 +1293,17 @@ export class CredentialVault {
     const next = await this.store.update(scope.tenantId, id, credential => {
       if (credential.ownerKind !== 'user' || credential.ownerId !== scope.owner || !credential.apiKey) throw new CredentialProblem(404, '没有这条凭据');
       if (credential.status === 'frozen') throw new CredentialProblem(409, '这条凭据已冻结，不能改');
-      const apiKey = { header: body.header ?? credential.apiKey.header, bearer: body.bearer ?? credential.apiKey.bearer, changes: body.changes ?? credential.apiKey.changes };
       const origin = body.origin ?? credential.origins[0]!;
+      const git = gitSettings(origin, body.git, credential.apiKey.git);
+      const passTypes = body.passTypes ?? credential.apiKey.passTypes ?? [];
+      const apiKey: ApiKeyUse = { header: body.header ?? credential.apiKey.header, bearer: body.bearer ?? credential.apiKey.bearer, changes: body.changes ?? credential.apiKey.changes, ...(git ? { git } : {}), ...(passTypes.length ? { passTypes } : {}) };
       const secret = body.value === undefined ? undefined : { kind: 'api_key' as const, value: normalizeApiKey(body.value, apiKey.bearer) };
       const updated: Credential = { ...credential, label: body.label ?? credential.label, origins: [origin], apiKey, policy: mergePolicy(credential.policy, body.policy), updatedAt: at, ...(secret ? { version: credential.version + 1 } : {}) };
       if (secret) delete updated.rotateSuggested;
-      const revoke = revocation(credential, updated, origin !== credential.origins[0]);
+      // Reaching more than before (another git host, a repo added) is asked again, like another site.
+      const before = credential.apiKey.git;
+      const wider = Boolean(git && (!before || before.host !== git.host || git.repos.some(repo => !before.repos.some(item => item.toLowerCase() === repo.toLowerCase()))));
+      const revoke = revocation(credential, updated, origin !== credential.origins[0] || wider);
       return { credential: updated, ...(secret ? { secret } : {}), ...(revoke ? { revoke } : {}) };
     }, credential => ({ tenantId: scope.tenantId, credentialId: credential.id, action: 'update', actor: scope.owner, outcome: 'ok', at }));
     return CredentialVault.view(next);
@@ -1424,7 +1500,9 @@ export class CredentialVault {
     if (!found) return { ok: false, needsApproval: false, reason: '没有这条凭据' };
     const { credential, secret } = found;
     if (secret.kind !== 'api_key' || !credential.apiKey) return { ok: false, needsApproval: false, reason: '这是网站登录，不是 API Key：用 browser 的 session' };
-    const origin = credential.origins[0]!;
+    const git = request.git ? credential.apiKey.git : undefined;
+    if (request.git && !git) return { ok: false, needsApproval: false, reason: '这条 Key 没开 git：主人在设置里「用于 git」写上仓库' };
+    const origin = git ? git.host : credential.origins[0]!;
     const deny = async (reason: string): Promise<UseRefusal> => {
       await this.store.recordUse(this.use(run, id, 'path_denied', 'denied', { origin, reason: reason.slice(0, 300) }));
       return { ok: false, needsApproval: false, reason };
@@ -1433,17 +1511,31 @@ export class CredentialVault {
     if (request.path.startsWith('/')) try { url = new URL(origin + request.path); } catch { /* refused below */ }
     // `..` left after parsing is one the server may still resolve (`%2e%2e%2f`): the path would not be the one checked.
     if (!url || url.origin !== origin || pathSegments(url.pathname).some(part => part === '.' || part === '..' || part.includes('\\'))) return deny('地址写得不对：只写这个主机上的路径，不带 ..');
-    const shown = `${request.method} ${url.pathname}`.slice(0, 200);
-    if (!credential.apiKey.changes && request.method !== 'GET' && request.method !== 'HEAD') return deny(`这条 Key 只开了读取（GET），没发 ${shown}。要改东西，主人在设置里打开`);
-    if (isBlocked(credential.policy.blockedPaths, url, request.method, credential.origins)) return deny(`主人挡住了这个接口：${shown}`);
+    const shown = `${git ? 'git ' : ''}${request.method} ${url.pathname}`.slice(0, 200);
+    if (git) {
+      const call = gitCall(url, request.method);
+      if (!call) return deny(`git 只走 clone、fetch 和 push 的地址，没发 ${shown}`);
+      if (!git.repos.some(repo => repo.toLowerCase() === call.repo.toLowerCase())) return deny(`这条 Key 没给仓库 ${call.repo.slice(0, 120)}，只给了 ${git.repos.join('、').slice(0, 300)}`);
+      if (call.push && !credential.apiKey.changes) return deny(`这条 Key 只开了读取：能 clone、fetch，不能 push ${call.repo.slice(0, 120)}。要推送，主人在设置里打开「能改东西」`);
+    } else if (!credential.apiKey.changes && request.method !== 'GET' && request.method !== 'HEAD') return deny(`这条 Key 只开了读取（GET），没发 ${shown}。要改东西，主人在设置里打开`);
+    // A rule with no host is for the host the request goes to (git's, for git). Git hosts read repo names in any case,
+    // so for git a rule written in one case holds for the others.
+    const hosts = git ? [git.host] : credential.origins;
+    const lowerPath = (rule: string) => rule.replace(/(?<![:/])\/(?!\/).*$/, path => path.toLowerCase());
+    const blocked = git
+      ? isBlocked(credential.policy.blockedPaths.map(lowerPath), new URL(url.origin + url.pathname.toLowerCase() + url.search), request.method, hosts)
+      : isBlocked(credential.policy.blockedPaths, url, request.method, hosts);
+    if (blocked) return deny(`主人挡住了这个接口：${shown}`);
     try { await this.recordUsed(credential, this.use(run, id, 'api', 'ok', { origin, reason: shown })); }
     catch (error) { if (error instanceof CredentialProblem) return { ok: false, needsApproval: false, reason: error.message }; throw error; }
     // A value kept with its scheme (`Basic …`, `token …`) is hidden without it too: that part is the secret.
     const bare = secret.value.split(/\s+/).at(-1)!;
+    const basic = git ? Buffer.from(`${git.username}:${bare}`).toString('base64') : '';
     return {
       ok: true, label: credential.label, origin, target: url.pathname + url.search,
-      header: { name: credential.apiKey.header, value: credential.apiKey.bearer ? `Bearer ${secret.value}` : secret.value },
-      redact: [...new Set([secret.value, ...(bare.length >= SECRET_MIN_CHARS ? [bare] : [])])],
+      header: git ? { name: 'Authorization', value: `Basic ${basic}` } : { name: credential.apiKey.header, value: credential.apiKey.bearer ? `Bearer ${secret.value}` : secret.value },
+      redact: [...new Set([secret.value, ...(bare.length >= SECRET_MIN_CHARS ? [bare] : []), ...(git ? [basic] : [])])],
+      pass: git ? ['git'] : [...(credential.apiKey.passTypes ?? [])],
     };
   }
 
@@ -1655,6 +1747,8 @@ export class CredentialVault {
     const channel = run.roomId ? await this.store.list(run.tenantId, 'channel', run.roomId) : [];
     return [...personal, ...channel].filter(credential => !ineligibility(credential, run)).map(credential => ({
       id: credential.id, label: credential.label, kind: credential.kind, origins: [...credential.origins], hasTotp: credential.hasTotp, ...(credential.apiKey ? { changes: credential.apiKey.changes } : {}),
+      ...(credential.apiKey?.git ? { git: { host: credential.apiKey.git.host, repos: [...credential.apiKey.git.repos] } } : {}),
+      ...(credential.apiKey?.passTypes?.length ? { passTypes: [...credential.apiKey.passTypes] } : {}),
       // §7: in a group Run, nobody sees the owner's username, not even masked.
       ...(!run.roomId && credential.ownerKind === 'user' ? { usernameHint: credential.usernameHint } : {}),
     }));

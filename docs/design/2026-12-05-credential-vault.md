@@ -244,6 +244,19 @@ HTTPS 走 `CONNECT` 隧道，代理看不到请求头，不能在代理上加。
 - **响应**按上面的规则抹除。声明了非 ASCII 兼容编码（UTF-16 等）或者内容里有 NUL 的拒绝：那样抹除表对不上。主人点名放行别的类型留到第 2 个 PR。
 - API 回显 Key 本身只隐藏并记 `secret_pattern_redacted`，不标「建议更换」：那是对方发回来的，不是我们哪一层漏了。
 
+### 6.2 git 和放行的类型（6b 的第 2 个 PR）
+
+- **一条 Key 也能管 git。** 2026-12-18 定下：同一个 token 既调 API 又走 `git`，不用存两次。API Key 多一个可选的 `git`：`host`（git 所在的主机，填 `api.github.com` 时默认 `github.com`，其余默认和 Key 同一个主机）、`repos`（`owner/name`，最多 20 个，必填）、`username`（Basic 认证用的用户名，GitHub 默认 `x-access-token`，GitLab 默认 `oauth2`）。「一条 Key 只绑一个主机」放宽成：API 请求只发 Key 自己的主机，`git` 请求只发 `git.host`，各查各的。
+- **地址分开。** API 还是 `http://aeeis-proxy:3130/key/<id>/<path>`；`git` 用 `http://aeeis-proxy:3130/git/<id>/<owner>/<repo>.git`，不会和 API 的路径撞上。`credentials.list` 给出每个仓库的这个地址，Bot 直接 `git clone` 它，不用改 git 配置。
+- **只放行 smart HTTP 的三个口子，只对选定的仓库。** `GET …/info/refs?service=git-upload-pack|git-receive-pack`、`POST …/git-upload-pack`、`POST …/git-receive-pack`，别的路径一律拒绝，记 `path_denied`。`upload-pack` 是读：只开了读取的 Key 也能 `clone`、`fetch`（虽然是 `POST`）；`receive-pack`（`push`，含 `info/refs?service=git-receive-pack`）要打开「能改东西」。`blockedPaths` 照查。
+- **认证。** `git` 请求的头是 `Authorization: Basic base64(<username>:<值>)`，值和 API 用的是同一个（去掉 `Bearer` 之类的前缀）。
+- **响应。** `application/x-git-*` 原样传过去，不做抹除，最多 1 GB、15 分钟；对方回的是文本（出错时常见）照旧抹除。设置里写明「仓库内容不做抹除」。
+- **请求体。** 还是要写 `Content-Length`、最多 5 MB：给 Bot 的说明里让它 `git -c http.postBuffer=5m push …`，超过 5 MB 的推送直接拒绝并说明。分块上传以后再说。
+- **点名放行的类型。** API Key 多一个 `passTypes`（最多 10 个，如 `application/pdf`、`image/png`，不收 `*/*` 和文本类）：这些类型原样传过去，不做抹除，最多 50 MB。设置里写明这一点。
+- **卡片和自动审查。** 卡片写出仓库和能不能推送；自动审查的中转说明加上 `git` 地址就是 `git.host` 上的这个仓库。
+- **部署。** 中继在凭据主机上（`host.py`、`key_relay.py`），沙箱主机多转发 `/git/` 前缀（`proxy.py`），所以要重建沙箱镜像（第 10 版）并换上凭据主机的代码。
+- **试用。** 只列一个仓库的 Key：`clone` 它成功，`clone` 另一个被拒；只读时 `push` 被拒，打开「能改东西」后推一个测试分支成功。
+
 ## 7. 谁能用，什么时候问
 
 谁能用：
@@ -348,7 +361,7 @@ interface CredentialSource {
 - **6a 自建密码库 + 网站登录。** 第 3、4 节的表和加密，凭据主机、沙箱主机上的转发和 Run 通行证，登录浏览器容器，`credentials.list`、`session`、`fill_credential`、`sign_in`、`new_credential`、`ask_human`，人来一下的画面（第 5.5 节），用之前和填之前的检查（第 5.3 节），抹除和秘密格式抹除，`blockedPaths`，审批卡片和允许记录，使用记录，成员被移出时的收尾，设置里的标签。只有私下的 Run 和个人凭据。
 - **6b 群里用和 API Key。** 频道凭据、个人凭据的 `rooms`、群里的 Run 规则，凭据中继（含 `git`）。2026-12-17 定下分五个 PR，先做 API Key（现在只有群主能在群里派活，群里用凭据多半只对群主有用，而私聊里已经能用）：
   1. 私下的 Run 用 API Key（第 6.1 节）。
-  2. `git` 走同一个中继，只给选定的仓库；点名放行的响应类型也在这一步。
+  2. `git` 走同一个中继，只给选定的仓库；点名放行的响应类型也在这一步（第 6.2 节）。
   3. 个人凭据在点名的群里用（`rooms`）。
   4. 频道凭据和群设置里的页面。允许先只由群主给，不给编辑：只有群主的 Bot 在群里干活。登录后的截图和页面文字只有群主看得到，不只是隐藏用户名。
   5. 群里注册账号，等群里收下。

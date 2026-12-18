@@ -27,6 +27,8 @@ close on their own.
 
 `GET|POST|... /key/<cred_id>/<path>` is one request with an API key (section 6): the same three checks, then the API
 decides about this method and path and hands over the value, and key_relay.py makes the request.
+`/git/<cred_id>/<owner>/<repo>.git/...` is the same for git (section 6.2): only the repos the owner chose, git's own
+answer types passed on as they are.
 
 Settings (environment; `NAME_FILE` reads NAME from a file):
   AEEIS_RUN_PASS_PUBLIC_KEY      base64 of the API's 32-byte Ed25519 public key (scripts/run-pass-key.mjs)
@@ -606,7 +608,7 @@ class Host:
 
     # -- API keys (section 6) -------------------------------------------------------------------------------------
 
-    def key_request(self, token, address, credential_id, method, path, headers, read_body, write):
+    def key_request(self, token, address, credential_id, method, path, headers, read_body, write, git=False):
         """One request with an API key. Nothing is written before the answer may be passed on (or its first piece)."""
         if not self.key_calls.acquire(blocking=False):
             raise Refusal(429, 'API Key 的请求太多了，稍后再试')
@@ -618,11 +620,11 @@ class Host:
                     self.deny(token, credential_id, str(refusal))
                 raise
             body = read_body()
-            use = self.api.call('key', token, {'credentialId': credential_id, 'method': method, 'path': path if path.startswith('/') else '/' + path})
+            use = self.api.call('key', token, {'credentialId': credential_id, 'method': method, 'path': path if path.startswith('/') else '/' + path, **({'git': True} if git else {})})
             if not use.get('ok'):
                 hint = f'。在 shell 或 python 调用里加上 "keys": ["{credential_id}"]，主人会收到卡片' if use.get('needsApproval') else ''
                 raise Refusal(403, str(use.get('reason') or '不能用这条 Key') + hint)
-            redactor = key_relay.relay(write, use, credential_id, method, headers, body)
+            redactor = key_relay.relay(write, use, credential_id, method, headers, body, '/git/' if git else '/key/')
         finally:
             self.key_calls.release()
         if redactor.value_hits or redactor.format_hits:
@@ -653,8 +655,10 @@ def handler_for(host):
             self.wfile.write(data)
 
         def key(self):
-            """`/key/<cred_id>/<path>` (section 6). True when this was such a request."""
+            """`/key/<cred_id>/<path>` (section 6), or `/git/<cred_id>/<repo>.git/...` (6.2). True when this was such a request."""
             match = key_relay.KEY_PATH.match(self.path)
+            git = match is None and key_relay.GIT_PATH.match(self.path)
+            match = match or git
             if not match:
                 return False
             started = []
@@ -676,7 +680,7 @@ def handler_for(host):
             # A container that stops reading its answer must not keep one of the KEY_CALLS places.
             self.connection.settimeout(key_relay.CLIENT_SECONDS)
             try:
-                host.key_request(self.headers.get(PASS_HEADER, ''), self.client_address[0], match.group(1), self.command, match.group(2) or '/', list(self.headers.items()), read_body, write)
+                host.key_request(self.headers.get(PASS_HEADER, ''), self.client_address[0], match.group(1), self.command, match.group(2) or '/', list(self.headers.items()), read_body, write, git=bool(git))
             except (Refusal, key_relay.RelayRefusal) as refusal:
                 # Once part of the answer is out, it just ends without its last chunk: the client sees it was cut.
                 if not started:

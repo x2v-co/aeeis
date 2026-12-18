@@ -54,7 +54,7 @@ import { isSourceReadTool, isSourceTool, isStructuredSourceTool, isPdfTool } fro
 import { boundedExecutorInput, boundedObservations, receiptsWithEarlierResults } from './prompt-context.js';
 /** Source reads in the reviewer's input keep their earlier budget; the larger observation budget is for web evidence. */
 const REVIEW_SOURCE_OBSERVATION_CHARS = 10_000;
-import { approvalReason, browserSession, credentialOfRef, credentialRef, credentialsGuidance, CREDENTIALS_LIST_TOOL, isSignUpRef, KEY_BASE_URL, KEY_TOOLS, keyRelayReviewGuidance, keyRelays, keysGuidance, keysOf, missingToolGuidance, runUseContext, SIGN_UP_CAUTION, signUpOf, signUpReason, signUpRef, type RunCredentialPort } from './run-credentials.js';
+import { approvalReason, browserSession, credentialOfRef, credentialRef, credentialsGuidance, CREDENTIALS_LIST_TOOL, isSignUpRef, gitUrl, KEY_BASE_URL, KEY_TOOLS, keyRelayReviewGuidance, keyRelays, keysGuidance, keysOf, missingToolGuidance, runUseContext, SIGN_UP_CAUTION, signUpOf, signUpReason, signUpRef, type RunCredentialPort } from './run-credentials.js';
 import type { RunUseContext } from '../credential-vault.js';
 import { acceptWorkingSummary, captureWorkingOriginals, compactionInput, compactionSystem, isContextTool, lookupWorkingMemory, memoryRecallGuidance, WorkingMemoryLookupRejected, manifestCurrent, newWorkingMemory, prepareWorkingManifest, workingMemoryGuidance, workingMemoryInput, workingObservations, workingDependencies, workingOriginalIds, WORKING_MEMORY_LIMITS, type WorkingManifest } from './working-memory.js';
 import { executionLimitReason, executionLimitsSchema, nodeModelCalls, runSourceReadUsage, sourceReadUsage, type ExecutionLimits } from './execution-limits.js';
@@ -3242,7 +3242,9 @@ export class AgentEngine {
         listed = listed.filter(item => item.kind === 'api_key' ? keys : logins);
         const apiKeys = listed.filter(item => item.kind === 'api_key');
         const result = { credentials: listed.filter(item => item.kind !== 'api_key').map(item => ({ id: item.id, name: item.label, sites: item.origins, ...(item.usernameHint ? { username: item.usernameHint } : {}), hasTotp: item.hasTotp })),
-          ...(apiKeys.length ? { keys: apiKeys.map(item => ({ id: item.id, name: item.label, host: item.origins[0] ? new URL(item.origins[0]).host : '', url: `${KEY_BASE_URL}${item.id}`, changes: Boolean(item.changes) })) } : {}),
+          ...(apiKeys.length ? { keys: apiKeys.map(item => ({ id: item.id, name: item.label, host: item.origins[0] ? new URL(item.origins[0]).host : '', url: `${KEY_BASE_URL}${item.id}`, changes: Boolean(item.changes),
+            ...(item.git ? { git: { host: new URL(item.git.host).host, repos: item.git.repos.map(repo => ({ repo, url: gitUrl(item.id, repo) })) } } : {}),
+            ...(item.passTypes?.length ? { passTypes: item.passTypes } : {}) })) } : {}),
           note: `Use a login's id as "session" in a browser call${apiKeys.length ? ', and a key\'s id in "keys" of a shell or python call' : ''}. Values are never shown.`, ...(listed.length ? {} : { found: 'no saved logins this Run may use' }) };
         live.observations.push({ tool: decision.tool, argument: '', result, requestHash: digest(decision), sourcePageCost: 0 });
         event(current, 'credentials.listed', { taskId: node.id, count: listed.length });

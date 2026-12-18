@@ -298,6 +298,8 @@ CREDENTIAL_PORT = int(os.environ.get('AEEIS_CREDENTIAL_PORT', '3130'))
 CREDENTIAL_PATHS = ('/browse', '/close')
 # Requests with an API key (section 6): `/key/<cred_id>/<path>`, any method, passed on and answered as a stream.
 KEY_PREFIX = '/key/'
+# Section 6.2: the same keys used by git, `/git/<cred_id>/<owner>/<repo>.git/...`. Checked on the credential host.
+GIT_PREFIX = '/git/'
 KEY_MAX_REQUEST = 5 * 1024 * 1024
 KEY_CALLS = 8
 KEY_IDLE_SECONDS = 150
@@ -395,7 +397,7 @@ async def credential_forward(reader, writer):
         name, _, value = line.partition(':')
         if name:
             headers[name.strip().lower()] = value.strip()
-    if target.startswith(KEY_PREFIX):
+    if target.startswith((KEY_PREFIX, GIT_PREFIX)):
         return await key_forward(reader, writer, method, target, lines, headers)
     path = target.split('?')[0]
     if method != 'POST' or path not in CREDENTIAL_PATHS:
