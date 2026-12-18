@@ -27,7 +27,10 @@ export const credentialsGuidance = '\nSaved logins: this Run may sign in to webs
  */
 export const KEY_TOOLS: readonly string[] = ['shell', 'python'];
 export const KEY_BASE_URL = 'http://aeeis-proxy:3130/key/';
-export const keysGuidance = `\nAPI keys: this Run may call services with API keys the owner saved, without ever seeing a key. Use {"type":"tool","tool":"credentials.list"} to see which (id, name, host, url). In a shell or python call, add "keys": ["<id>"] and send the request to the key's url followed by the path, over plain http, with no key or Authorization header: for example curl -sS "${KEY_BASE_URL}<id>/user" reaches https://<host>/user. The key is added on another machine. Links in answers name the real host: replace it with the key's url before following them. Unless changes is true only GET and HEAD go through. Answers are text only, with the key and anything that looks like a secret hidden. If the owner has not allowed this Bot yet, the Run waits for them.`;
+/** §6.2: where git reaches a repo with a key: `${GIT_BASE_URL}<id>/<owner>/<repo>.git`. */
+export const GIT_BASE_URL = 'http://aeeis-proxy:3130/git/';
+export const gitUrl = (id: string, repo: string): string => `${GIT_BASE_URL}${id}/${repo}.git`;
+export const keysGuidance = `\nAPI keys: this Run may call services with API keys the owner saved, without ever seeing a key. Use {"type":"tool","tool":"credentials.list"} to see which (id, name, host, url). In a shell or python call, add "keys": ["<id>"] and send the request to the key's url followed by the path, over plain http, with no key or Authorization header: for example curl -sS "${KEY_BASE_URL}<id>/user" reaches https://<host>/user. The key is added on another machine. Links in answers name the real host: replace it with the key's url before following them. Unless changes is true only GET and HEAD go through. Answers are text only, with the key and anything that looks like a secret hidden, except the types a key lists in passTypes, which come as they are. A key with git can also be used by git for the repos it lists, at their git url (no key in it, and no credential helper): in the same shell call with "keys", run git clone <git url> or git -C <dir> fetch; push works only when changes is true, and only as git -c http.postBuffer=5m push, at most 5 MB. Only those repos go through. If the owner has not allowed this Bot yet, the Run waits for them.`;
 
 /** For a Run in the owner's chat that has saved credentials but not the tool they need: the tools are the owner's choice, so they are told. */
 export function missingToolGuidance(keys: ReadonlyArray<Pick<RunCredentialView, 'label'>>, logins: ReadonlyArray<Pick<RunCredentialView, 'label'>>): string {
@@ -51,17 +54,19 @@ export function keysOf(toolId: string, input: unknown): string[] {
  * For the automatic action review: what each key a call lists stands for. Without it the reviewer sees requests to
  * `aeeis-proxy:3130/key/<id>` and takes them for a detour around the plan's host, so every key call went to the owner.
  */
-export function keyRelays(ids: readonly string[], views: ReadonlyArray<Pick<RunCredentialView, 'id' | 'label' | 'kind' | 'origins' | 'changes'>>): Array<{ id: string; name: string; host: string; relayUrl: string; changes: boolean }> {
+export function keyRelays(ids: readonly string[], views: ReadonlyArray<Pick<RunCredentialView, 'id' | 'label' | 'kind' | 'origins' | 'changes' | 'git'>>): Array<{ id: string; name: string; host: string; relayUrl: string; changes: boolean; git?: { host: string; repos: Array<{ repo: string; url: string }> } }> {
   return ids.flatMap(id => {
     const view = views.find(item => item.id === id && item.kind === 'api_key');
     const origin = view?.origins[0];
     if (!view || !origin) return [];
     let host: string;
     try { host = new URL(origin).host; } catch { return []; }
-    return [{ id, name: view.label, host, relayUrl: `${KEY_BASE_URL}${id}`, changes: Boolean(view.changes) }];
+    let git: { host: string; repos: Array<{ repo: string; url: string }> } | undefined;
+    try { if (view.git) git = { host: new URL(view.git.host).host, repos: view.git.repos.map(repo => ({ repo, url: gitUrl(id, repo) })) }; } catch { git = undefined; }
+    return [{ id, name: view.label, host, relayUrl: `${KEY_BASE_URL}${id}`, changes: Boolean(view.changes), ...(git ? { git } : {}) }];
   });
 }
-export const keyRelayReviewGuidance = ' When action.keyRelays is present, the call uses API keys the owner saved: a request to a relayUrl followed by a path is that key\'s own host (https://<host>/<path>) reached through the platform\'s key relay, which adds the key on another machine. That is the sanctioned way to use the key, not another host or a workaround; judge the request as one to that host. Any other host is still another host.';
+export const keyRelayReviewGuidance = ' When action.keyRelays is present, the call uses API keys the owner saved: a request to a relayUrl followed by a path is that key\'s own host (https://<host>/<path>) reached through the platform\'s key relay, which adds the key on another machine. That is the sanctioned way to use the key, not another host or a workaround; judge the request as one to that host. Likewise a git url listed under a key\'s git is that repo on git.host, through the same relay: cloning or fetching it is reading that repo, pushing to it changes it. Any other host is still another host.';
 
 /** The vault as the engine needs it. */
 export interface RunCredentialPort {
@@ -136,10 +141,15 @@ export function credentialOfRef(ref: string): string | undefined {
 }
 
 /** The card's words are fixed, never the model's (§5.5, §7): the credential's name and site come from the vault. */
-export function approvalReason(view: Pick<RunCredentialView, 'label' | 'origins' | 'kind' | 'changes'> | undefined): string {
+export function approvalReason(view: Pick<RunCredentialView, 'label' | 'origins' | 'kind' | 'changes' | 'git' | 'passTypes'> | undefined): string {
   if (!view) return '这个 Bot 想用你存的一个登录';
   const site = view.origins[0] ? new URL(view.origins[0]).host : '';
   // The page shows the second line as the card's note (apiKeyNote in src/ui/app.ts).
-  if (view.kind === 'api_key') return `这个 Bot 想用「${view.label}」调用 ${site}\nAPI Key：它看不到这个值，请求只发给 ${site}。${view.changes ? '这条 Key 能改东西，不只是读取。' : '只能读取（GET）。'}允许：以后这个 Bot 用它不再问（设成每个 Run 都问的除外）；只允许这一次：只给这个 Run。`;
+  if (view.kind === 'api_key') {
+    const git = view.git ? { host: new URL(view.git.host).host, repos: view.git.repos.slice(0, 5).join('、') + (view.git.repos.length > 5 ? ` 等 ${view.git.repos.length} 个` : '') } : undefined;
+    const gitLine = git ? `${git.host} 上只给仓库 ${git.repos}，${view.changes ? '能 clone、fetch 和推送' : '只能 clone 和 fetch'}；仓库内容不做抹除。` : '';
+    const typesLine = view.passTypes?.length ? `${view.passTypes.join('、')} 类型的响应原样给它，不做抹除。` : '';
+    return `这个 Bot 想用「${view.label}」调用 ${site}${git ? `，也用 git 访问 ${git.host}` : ''}\nAPI Key：它看不到这个值，请求只发给 ${git ? `${site} 和 ${git.host}` : site}。${view.changes ? '这条 Key 能改东西，不只是读取。' : '只能读取（GET）。'}${gitLine}${typesLine}允许：以后这个 Bot 用它不再问（设成每个 Run 都问的除外）；只允许这一次：只给这个 Run。`;
+  }
   return `这个 Bot 想用「${view.label}」${site ? `登录 ${site}` : ''}\n允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run。`;
 }

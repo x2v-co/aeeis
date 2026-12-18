@@ -36,7 +36,7 @@ describe('an API key in the vault (§3, §6)', () => {
     expect(JSON.stringify([made, await vault.list(alice)]) + store.dump()).not.toContain(KEY);
     await vault.grant(alice, made.id, run(), 'lasting');
     expect(await vault.useKeyForHost(run(), made.id, { method: 'GET', path: '/user?per_page=5' })).toEqual({
-      ok: true, label: 'GitHub 只读', origin: 'https://api.github.com', target: '/user?per_page=5', header: { name: 'Authorization', value: `Bearer ${KEY}` }, redact: [KEY],
+      ok: true, label: 'GitHub 只读', origin: 'https://api.github.com', target: '/user?per_page=5', header: { name: 'Authorization', value: `Bearer ${KEY}` }, redact: [KEY], pass: [],
     });
     expect(await vault.useKeyForHost(run(), made.id, { method: 'POST', path: '/user/repos' })).toMatchObject({ ok: false, needsApproval: false, reason: expect.stringContaining('只开了读取') });
     await vault.update(alice, made.id, { changes: true });
@@ -142,7 +142,7 @@ function send(port: number, method: string, path: string, headers: Record<string
   });
 }
 
-async function wholeWay(serve: (request: IncomingMessage & { text: string }, response: ServerResponse) => void, extra: Record<string, unknown> = {}, patch = '') {
+async function wholeWay(serve: (request: IncomingMessage & { text: string; raw: Buffer }, response: ServerResponse) => void, extra: Record<string, unknown> = {}, patch = '') {
   const { vault } = setup();
   const credential = await vault.create(alice, key({ policy: { approval: 'auto' }, ...extra }));
   const signer = new RunPassSigner(randomBytes(32));
@@ -153,7 +153,7 @@ async function wholeWay(serve: (request: IncomingMessage & { text: string }, res
   const seen: Array<{ method: string; url: string; headers: IncomingMessage['headers']; text: string }> = [];
   const service = createServer((request, response) => {
     const parts: Buffer[] = []; request.on('data', chunk => parts.push(chunk));
-    request.on('end', () => { const text = Buffer.concat(parts).toString(); seen.push({ method: request.method!, url: request.url!, headers: request.headers, text }); serve(Object.assign(request, { text }), response); });
+    request.on('end', () => { const raw = Buffer.concat(parts), text = raw.toString(); seen.push({ method: request.method!, url: request.url!, headers: request.headers, text }); serve(Object.assign(request, { text, raw }), response); });
   });
   const servicePort = await listen(service);
   const dir = mkdtempSync(join(tmpdir(), 'aeeis-relay-'));
@@ -170,6 +170,39 @@ async function wholeWay(serve: (request: IncomingMessage & { text: string }, res
   const give = (pass: string) => new Promise<void>((resolve, reject) => { const socket = netConnect(join(dir, 'relay.sock'), () => socket.end(JSON.stringify({ action: 'pass', pass }))); socket.on('data', () => undefined); socket.on('end', () => resolve()); socket.on('error', reject); });
   const pass = signer.sign({ ...run(), host: 'sandbox-a' });
   return { vault, id: credential.id, seen, port, hostPort, give, pass, state, ask: (method: string, path: string, headers?: Record<string, string>, body?: string) => send(port, method, `/key/${credential.id}${path}`, headers, body) };
+}
+
+/** A real repository served the way git hosts do (smart HTTP), by git's own CGI program. Only a right Basic sign-in gets in. */
+function gitBackend(root: string, basic: string) {
+  return (request: IncomingMessage & { raw: Buffer }, response: ServerResponse) => {
+    if (request.headers.authorization !== `Basic ${basic}`) { response.writeHead(401, { 'content-type': 'text/plain', 'www-authenticate': 'Basic realm="git"' }); response.end('sign in'); return; }
+    const url = new URL(request.url!, 'http://service');
+    const cgi = spawnSync('git', ['http-backend'], { input: request.raw, env: { PATH: process.env.PATH!, GIT_PROJECT_ROOT: root, GIT_HTTP_EXPORT_ALL: '1', PATH_INFO: url.pathname, QUERY_STRING: url.search.slice(1), REQUEST_METHOD: request.method!,
+      CONTENT_TYPE: request.headers['content-type'] ?? '', CONTENT_LENGTH: String(request.raw.length), HTTP_CONTENT_ENCODING: String(request.headers['content-encoding'] ?? ''), GIT_PROTOCOL: String(request.headers['git-protocol'] ?? ''), REMOTE_USER: 'bot', REMOTE_ADDR: '127.0.0.1' } });
+    const out = cgi.stdout, end = out.indexOf('\r\n\r\n');
+    const head = out.subarray(0, end).toString().split('\r\n'), body = out.subarray(end + 4);
+    const headers: Record<string, string> = {}; let status = 200;
+    for (const line of head) { const [name, ...rest] = line.split(':'); const value = rest.join(':').trim(); if (name!.toLowerCase() === 'status') status = Number.parseInt(value, 10); else headers[name!.toLowerCase()] = value; }
+    response.writeHead(status, { ...headers, 'content-length': String(body.length) }); response.end(body);
+  };
+}
+function git(args: string[], cwd: string): Promise<{ code: number; out: string }> {
+  return new Promise(resolve => {
+    const child = spawn('git', args, { cwd, env: { PATH: process.env.PATH!, HOME: cwd, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_AUTHOR_NAME: 'Bot', GIT_AUTHOR_EMAIL: 'bot@example.com', GIT_COMMITTER_NAME: 'Bot', GIT_COMMITTER_EMAIL: 'bot@example.com' } });
+    let out = ''; child.stdout.on('data', chunk => { out += chunk; }); child.stderr.on('data', chunk => { out += chunk; });
+    child.on('close', code => resolve({ code: code ?? 1, out }));
+  });
+}
+function bareRepos(names: string[]): string {
+  const root = mkdtempSync(join(tmpdir(), 'aeeis-git-'));
+  for (const name of names) {
+    const work = join(root, 'work', name);
+    for (const args of [['init', '-q', '-b', 'main', work], ['-C', work, '-c', 'user.name=o', '-c', 'user.email=o@example.com', 'commit', '-q', '--allow-empty', '-m', `first in ${name}`], ['clone', '-q', '--bare', work, join(root, 'served', `${name}.git`)]]) {
+      const result = spawnSync('git', args, { env: { PATH: process.env.PATH!, HOME: root, GIT_CONFIG_NOSYSTEM: '1' } });
+      if (result.status !== 0) throw new Error(result.stderr.toString());
+    }
+  }
+  return join(root, 'served');
 }
 const json = (response: ServerResponse, body: unknown, headers: Record<string, string> = {}) => { const text = JSON.stringify(body); response.writeHead(200, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(text)), ...headers }); response.end(text); };
 
@@ -287,6 +320,100 @@ describe('a command calls a service through the relay (§6)', () => {
     const way = await wholeWay((_request, response) => { response.writeHead(200, { 'content-type': 'text/plain' }); response.write('start '); setTimeout(() => response.end(`ghp_${'a'.repeat(70 * 1024)}`), 100); });
     await way.give(way.pass);
     expect(await way.ask('GET', '/x')).toMatchObject({ status: 200, body: 'start ', cut: true });
+  }, 30_000);
+});
+
+describe('git with the same key, for the chosen repos only (§6.2)', () => {
+  it('keeps the git settings, fills in the host and user name, and asks again when the key reaches further', async () => {
+    const { vault } = setup();
+    await expect(vault.create(alice, key({ git: { repos: ['x2v-co/aeeis', 'https://x/no'] } }))).rejects.toThrow();
+    const { id, apiKey } = await vault.create(alice, key({ git: { repos: ['x2v-co/aeeis.git', 'X2V-CO/aeeis'] }, passTypes: ['Application/PDF', 'image/png', 'image/png'] }));
+    expect(apiKey).toMatchObject({ git: { host: 'https://github.com', repos: ['X2V-CO/aeeis'], username: 'x-access-token' }, passTypes: ['application/pdf', 'image/png'] });
+    const gitlab = await vault.create(alice, key({ origin: 'https://gitlab.com', git: { repos: ['group/sub/project'] } }));
+    expect(gitlab.apiKey!.git).toEqual({ host: 'https://gitlab.com', repos: ['group/sub/project'], username: 'oauth2' });
+    for (const bad of [{ passTypes: ['*/*'] }, { passTypes: ['application/json'] }, { passTypes: ['text/csv'] }, { passTypes: ['application/x-git-upload-pack-result'] }, { git: { repos: [] } }, { git: { repos: ['../etc'] } }, { git: { repos: ['a/b'], host: 'https://github.com/x' } }, { git: { repos: ['a/b'], username: 'a:b' } }]) {
+      await expect(vault.create(alice, key(bad)), JSON.stringify(bad)).rejects.toThrow();
+    }
+    await vault.grant(alice, id, run(), 'lasting');
+    await vault.update(alice, id, { git: { repos: ['x2v-co/aeeis'] } });
+    expect((await vault.check(run(), id)).ok).toBe(true);
+    await vault.update(alice, id, { git: { repos: ['x2v-co/aeeis', 'x2v-co/other'] } });
+    expect(await vault.check(run(), id)).toMatchObject({ ok: false, needsApproval: true });
+    await vault.update(alice, id, { git: null, passTypes: [] });
+    expect((await vault.list(alice)).find(item => item.id === id)!.apiKey).toEqual({ header: 'Authorization', bearer: true, changes: false });
+  });
+
+  it('lets through only git’s own three requests, for the listed repos, and pushes only when changes are on', async () => {
+    const { vault } = setup();
+    const { id } = await vault.create(alice, key({ git: { repos: ['x2v-co/aeeis'] }, policy: { approval: 'auto', blockedPaths: ['/x2v-co/aeeis/info/refs'] } }));
+    const use = (method: string, path: string) => vault.useKeyForHost(run(), id, { method, path, git: true });
+    const basic = Buffer.from(`x-access-token:${KEY}`).toString('base64');
+    expect(await use('POST', '/x2v-co/aeeis.git/git-upload-pack')).toEqual({ ok: true, label: 'GitHub 只读', origin: 'https://github.com', target: '/x2v-co/aeeis.git/git-upload-pack', header: { name: 'Authorization', value: `Basic ${basic}` }, redact: [KEY, basic], pass: ['git'] });
+    expect(await use('GET', '/X2V-CO/AEEIS/info/refs?service=git-upload-pack')).toMatchObject({ ok: false, reason: expect.stringContaining('挡住') });
+    expect(await use('GET', '/x2v-co/aeeis.git/info/refs?service=git-upload-pack')).toMatchObject({ ok: true });
+    for (const [method, path] of [['GET', '/x2v-co/aeeis.git/info/refs'], ['GET', '/x2v-co/aeeis.git/info/refs?service=git-upload-pack&x=1'], ['POST', '/x2v-co/aeeis.git/info/refs?service=git-upload-pack'], ['GET', '/x2v-co/aeeis.git/git-upload-pack'],
+      ['GET', '/x2v-co/aeeis.git/HEAD'], ['GET', '/x2v-co/aeeis/archive/main.zip'], ['GET', '/user'], ['POST', '/x2v-co/other.git/git-upload-pack'], ['POST', '/x2v-co/aeeis.git/../other.git/git-upload-pack']] as const) {
+      expect([method, path, (await use(method, path)).ok]).toEqual([method, path, false]);
+    }
+    expect(await use('GET', '/x2v-co/aeeis.git/info/refs?service=git-receive-pack')).toMatchObject({ ok: false, reason: expect.stringContaining('不能 push') });
+    expect(await use('POST', '/x2v-co/aeeis.git/git-receive-pack')).toMatchObject({ ok: false, reason: expect.stringContaining('能改东西') });
+    await vault.update(alice, id, { changes: true });
+    expect(await use('POST', '/x2v-co/aeeis.git/git-receive-pack')).toMatchObject({ ok: true });
+    // The API side of the same key is unchanged: its own host, its own header.
+    expect(await vault.useKeyForHost(run(), id, { method: 'GET', path: '/user' })).toMatchObject({ ok: true, origin: 'https://api.github.com', header: { value: `Bearer ${KEY}` }, pass: [] });
+    const plain = await vault.create(alice, key({ policy: { approval: 'auto' } }));
+    expect(await vault.useKeyForHost(run(), plain.id, { method: 'GET', path: '/x/y.git/info/refs?service=git-upload-pack', git: true })).toMatchObject({ ok: false, reason: expect.stringContaining('没开 git') });
+  });
+
+  it('words the card with the repos, and whether it may push', () => {
+    const view = { label: 'GitHub', kind: 'api_key' as const, origins: ['https://api.github.com'], changes: false, git: { host: 'https://github.com', repos: ['x2v-co/aeeis'] }, passTypes: ['application/pdf'] };
+    const reason = approvalReason(view);
+    expect(reason.split('\n')[0]).toBe('这个 Bot 想用「GitHub」调用 api.github.com，也用 git 访问 github.com');
+    expect(reason).toContain('github.com 上只给仓库 x2v-co/aeeis，只能 clone 和 fetch；仓库内容不做抹除。');
+    expect(reason).toContain('application/pdf 类型的响应原样给它');
+    expect(approvalReason({ ...view, changes: true })).toContain('能 clone、fetch 和推送');
+  });
+
+  it('clones, fetches and pushes a real repository through the relay, and nothing else', async () => {
+    const root = bareRepos(['x2v-co/aeeis', 'x2v-co/other']);
+    const basic = Buffer.from(`x-access-token:${KEY}`).toString('base64');
+    const way = await wholeWay(gitBackend(root, basic), { git: { repos: ['x2v-co/aeeis'] } });
+    await way.give(way.pass);
+    const work = mkdtempSync(join(tmpdir(), 'aeeis-clone-'));
+    const url = (repo: string) => `http://127.0.0.1:${way.port}/git/${way.id}/${repo}.git`;
+    const cloned = await git(['clone', url('x2v-co/aeeis'), 'aeeis'], work);
+    expect(cloned.code, cloned.out).toBe(0);
+    expect((await git(['-C', 'aeeis', 'log', '--format=%s'], work)).out.trim()).toBe('first in x2v-co/aeeis');
+    expect(way.seen.every(request => request.headers.host === 'github.com' && request.headers.authorization === `Basic ${basic}`)).toBe(true);
+    expect(cloned.out).not.toContain(KEY);
+    expect((await git(['-C', 'aeeis', 'fetch'], work)).code).toBe(0);
+    const before = way.seen.length;
+    expect((await git(['clone', url('x2v-co/other'), 'other'], work)).code).not.toBe(0);
+    expect(way.seen.length).toBe(before);
+    // Read only: a push is refused before it reaches the host.
+    await git(['-C', 'aeeis', 'commit', '-q', '--allow-empty', '-m', 'from the Bot'], work);
+    expect((await git(['-C', 'aeeis', '-c', 'http.postBuffer=5m', 'push', 'origin', 'HEAD:refs/heads/bot'], work)).code).not.toBe(0);
+    expect(way.seen.length).toBe(before);
+    await way.vault.update(alice, way.id, { changes: true });
+    const pushed = await git(['-C', 'aeeis', '-c', 'http.postBuffer=5m', 'push', 'origin', 'HEAD:refs/heads/bot'], work);
+    expect(pushed.code, pushed.out).toBe(0);
+    expect(spawnSync('git', ['--git-dir', join(root, 'x2v-co/aeeis.git'), 'log', '-1', '--format=%s', 'bot'], { encoding: 'utf8' }).stdout.trim()).toBe('from the Bot');
+    // The API address of the same key does not reach git's host.
+    expect((await way.ask('GET', '/x2v-co/aeeis.git/info/refs?service=git-upload-pack')).status).not.toBe(200);
+  }, 60_000);
+
+  it('passes the types the owner named as they are, and still refuses the rest', async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2, 0, ...Buffer.from(KEY)]);
+    const way = await wholeWay((request, response) => {
+      const type = request.url === '/pdf' ? 'application/pdf' : 'image/png';
+      response.writeHead(200, { 'content-type': type, 'content-length': String(png.length) }); response.end(png);
+    }, { passTypes: ['image/png'] });
+    await way.give(way.pass);
+    const image = await new Promise<Buffer>((resolve, reject) => {
+      httpRequest({ host: '127.0.0.1', port: way.port, path: `/key/${way.id}/png`, method: 'GET' }, response => { const parts: Buffer[] = []; response.on('data', chunk => parts.push(chunk)); response.on('end', () => resolve(Buffer.concat(parts))); }).on('error', reject).end();
+    });
+    expect(image.equals(png)).toBe(true);
+    expect((await way.ask('GET', '/pdf')).status).toBe(502);
   }, 30_000);
 });
 

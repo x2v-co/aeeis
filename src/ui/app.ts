@@ -1850,7 +1850,7 @@ loadMyMemory();
 interface CredentialRow {
   id: string; label: string; kind: string;
   /** Stage 6b: where an API key goes, and whether it may change things. */
-  apiKey?: { header: string; bearer: boolean; changes: boolean }; origins: string[]; auxiliaryHosts: string[];
+  apiKey?: { header: string; bearer: boolean; changes: boolean; git?: { host: string; repos: string[]; username: string }; passTypes?: string[] }; origins: string[]; auxiliaryHosts: string[];
   /** §5.6: a Bot's sign-up. */
   createdBy?: { kind: 'person'; id: string } | { kind: 'bot'; botId: string; runId: string };
   weakPassword?: true; suggestedOrigins?: string[]; unconfirmedAt?: string;
@@ -1940,7 +1940,12 @@ async function withEdgeSpaceCheck<T>(send: (confirmEdgeSpaces: boolean) => Promi
   }
 }
 /** Where an API key goes (stage 6b): the usual two, or a header of the service's own. */
-function apiKeyFields(apiKey?: CredentialRow['apiKey']): { nodes: HTMLElement[]; read: () => { header: string; bearer: boolean; changes: boolean } } {
+type ApiKeyFieldValues = { header: string; bearer: boolean; changes: boolean; git?: { host?: string; repos: string[] } | null; passTypes: string[] };
+/** §6.2: the repos a key's git may reach, as written: one per line, or separated by commas or spaces. */
+function gitRepoList(text: string): string[] {
+  return [...new Set(text.split(/[\s,，、]+/).map(item => item.trim().replace(/^https?:\/\/[^/]+\//i, '').replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '')).filter(Boolean))];
+}
+function apiKeyFields(apiKey?: CredentialRow['apiKey']): { nodes: HTMLElement[]; read: () => ApiKeyFieldValues } {
   const where = element('label', '', 'credential-field');
   const select = document.createElement('select'); select.name = 'header';
   for (const [value, label] of [['bearer', 'Authorization: Bearer（最常见）'], ['x-api-key', 'X-Api-Key'], ['other', '别的请求头']] as const) { const option = document.createElement('option'); option.value = value; option.textContent = label; select.append(option); }
@@ -1953,10 +1958,27 @@ function apiKeyFields(apiKey?: CredentialRow['apiKey']): { nodes: HTMLElement[];
   const check = document.createElement('input'); check.type = 'checkbox'; check.name = 'changes'; check.checked = Boolean(apiKey?.changes);
   changes.append(check, document.createTextNode(' 让 Bot 用它改东西（POST、PUT、PATCH、DELETE）'));
   const note = element('small', '不勾就只能读取（GET）。有的服务用 GET 也能改东西，有的读取要用 POST（比如 GraphQL）。最稳的办法是在那个服务里给 Key 只开该有的权限。', 'muted');
-  return { nodes: [where, own.wrap, changes, note], read: () => ({
+  // §6.2: the same key used by git, for the repos named here only.
+  const gitBox = element('label', '', 'memory-check');
+  const gitCheck = document.createElement('input'); gitCheck.type = 'checkbox'; gitCheck.name = 'git'; gitCheck.checked = Boolean(apiKey?.git);
+  gitBox.append(gitCheck, document.createTextNode(' 也用于 git（clone、fetch，勾了上面的才能推送）'));
+  const gitHost = credentialInput('git 的主机（空着：api.github.com 用 github.com，别的用上面的主机）', 'text', { name: 'gitHost', value: apiKey?.git ? apiKey.git.host.replace(/^https:\/\//, '') : '', placeholder: 'github.com' });
+  const repos = document.createElement('label'); repos.className = 'credential-field';
+  const reposText = document.createElement('textarea'); reposText.name = 'gitRepos'; reposText.rows = 3; reposText.placeholder = 'x2v-co/aeeis'; reposText.value = apiKey?.git?.repos.join('\n') ?? '';
+  repos.append(element('span', '只给这些仓库（owner/name，一行一个）'), reposText);
+  const gitNote = element('small', '仓库内容原样给 Bot，不做抹除：里面要是有密码或 Key，Bot 看得到。别的仓库一律不通。', 'muted');
+  const showGit = () => { for (const node of [gitHost.wrap, repos, gitNote]) node.hidden = !gitCheck.checked; reposText.required = gitCheck.checked; };
+  gitCheck.addEventListener('change', showGit); showGit();
+  const types = credentialInput('原样给 Bot 的响应类型（可不填，逗号分开，比如 application/pdf, image/png）', 'text', { name: 'passTypes', value: apiKey?.passTypes?.join(', ') ?? '' });
+  const typesNote = element('small', '默认只给文本类的响应，并隐藏里面像秘密的内容。写在这里的类型原样给，不做抹除。', 'muted');
+  return { nodes: [where, own.wrap, changes, note, gitBox, gitHost.wrap, repos, gitNote, types.wrap, typesNote], read: () => ({
     // A key kept as 「Bearer」 under a header of its own stays that way unless another choice is made.
     ...(select.value === 'bearer' ? { header: 'Authorization', bearer: true } : select.value === 'x-api-key' ? { header: 'X-Api-Key', bearer: false } : { header: own.input.value.trim(), bearer: Boolean(apiKey?.bearer && apiKey.header.toLowerCase() !== 'authorization') }),
     changes: check.checked,
+    ...(gitCheck.checked
+      ? { git: { repos: gitRepoList(reposText.value), ...(gitHost.input.value.trim() ? { host: credentialOrigins(gitHost.input.value)[0] ?? gitHost.input.value.trim() } : {}) } }
+      : apiKey?.git ? { git: null } : {}),
+    passTypes: [...new Set(types.input.value.split(/[\s,，、]+/).map(item => item.trim().toLowerCase()).filter(Boolean))],
   }) };
 }
 function renderCredentialsPanel(host: HTMLElement): void {
@@ -2072,7 +2094,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
     const save = element('button', '保存') as HTMLButtonElement; save.type = 'submit';
     const cancel = element('button', '取消', 'quiet-button') as HTMLButtonElement; cancel.type = 'button';
     cancel.addEventListener('click', () => { opened = undefined; void load(); });
-    form.append(label.wrap, site.wrap, element('small', '改了主机，之前的「允许」都作废。', 'muted'), value.wrap, ...where.nodes, ...policy.nodes, save, cancel);
+    form.append(label.wrap, site.wrap, element('small', '改了主机、git 的主机，或加了仓库，之前的「允许」都作废。', 'muted'), value.wrap, ...where.nodes, ...policy.nodes, save, cancel);
     form.addEventListener('submit', event => {
       event.preventDefault();
       void run(async () => {
@@ -2200,6 +2222,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
       if (credential.status !== 'active') tags.append(memberTag(CREDENTIAL_STATUS[credential.status] ?? credential.status, 'pending'));
       if (credential.rotateSuggested) tags.append(memberTag(isKey ? '建议换一个' : '建议换密码', 'pending'));
       if (isKey) tags.append(memberTag('API Key'), memberTag(credential.apiKey?.changes ? '能改东西' : '只读'));
+      if (isKey && credential.apiKey?.git) tags.append(memberTag(`git：${credential.apiKey.git.repos.length} 个仓库`));
       if (credential.fillLimited && Date.now() - Date.parse(credential.fillLimited.at) < 60 * 60_000) tags.append(memberTag('这一小时登录太多次', 'pending'));
       if (credential.hasTotp) tags.append(memberTag('有两步验证'));
       if (credential.createdBy?.kind === 'bot') tags.append(memberTag(`${credentialBotName(credential.createdBy.botId)} 注册的`));
@@ -2207,7 +2230,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
       if (credential.policy.approval !== 'first_use') tags.append(memberTag(credential.policy.approval === 'auto' ? '不问' : '每个 Run 都问'));
       if (credential.policy.bots.length) tags.append(memberTag(`只给 ${credential.policy.bots.map(credentialBotName).join('、')}`));
       title.append(tags);
-      const facts = [credentialSites(credential.origins), credential.usernameHint ? `用户名 ${credential.usernameHint}` : '', credential.lastUsedAt ? `上次用：${credentialWhen(credential.lastUsedAt)}` : '还没用过'].filter(Boolean).join(' · ');
+      const facts = [credentialSites(credential.origins), credential.apiKey?.git ? `git ${credential.apiKey.git.host.replace(/^https:\/\//, '')}：${credential.apiKey.git.repos.join('、')}` : '', credential.usernameHint ? `用户名 ${credential.usernameHint}` : '', credential.lastUsedAt ? `上次用：${credentialWhen(credential.lastUsedAt)}` : '还没用过'].filter(Boolean).join(' · ');
       item.append(title, element('small', facts));
       if (credential.status === 'unconfirmed') {
         // §5.6: the sign-up may have worked without our seeing it. The owner decides; nobody can use it meanwhile.

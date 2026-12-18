@@ -25,7 +25,9 @@ Run 容器 ──browse.py──▶ Run 的 proxy 容器（转发，带 Run 通�
 - 响应只放行文本类，抹掉这条 Key 和像秘密的内容。流式响应边到边发，只留住还可能是秘密开头的那一截。
 - 请求体最多 5 MB，不按流式来的响应最多 10 MB，同时最多 16 个请求。
 
-更新这一部分要三样一起上：API、凭据主机镜像、沙箱镜像（里面的 `proxy.py` 转发 `/key/`）。旧的沙箱镜像会回 `403 Only login-browser steps are forwarded`。
+`/git/<cred_id>/<owner>/<repo>.git/...` 是同一条 Key 给 `git` 用（第 6.2 节）：只走 `info/refs`、`git-upload-pack`、`git-receive-pack`，只给主人写的仓库，发到 Key 的 git 主机，请求头是 `Authorization: Basic`。git 的响应（`application/x-git-*`，最多 1 GB）和主人点名放行的类型（最多 50 MB）原样传过去，不做抹除。
+
+更新这一部分要三样一起上：API、凭据主机镜像、沙箱镜像（里面的 `proxy.py` 转发 `/key/` 和 `/git/`）。旧的沙箱镜像会回 `403 Only login-browser steps are forwarded`。
 
 宿主机上 `host.py` 旁边要有 `key_relay.py`，少了它 `host.py` 起不来。先上 API，再上凭据主机。
 

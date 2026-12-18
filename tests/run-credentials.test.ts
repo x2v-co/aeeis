@@ -255,7 +255,7 @@ describe('API keys in the engine (§6)', () => {
     const vault = fakeVault();
     vi.mocked(vault.port.listForRun).mockImplementation(async () => [
       { id: CRED, label: 'GitHub 工作号', kind: 'login', origins: ['https://github.com'], hasTotp: true },
-      { id: KEY_A, label: 'GitHub 只读', kind: 'api_key', origins: ['https://api.github.com'], hasTotp: false, changes: false },
+      { id: KEY_A, label: 'GitHub 只读', kind: 'api_key', origins: ['https://api.github.com'], hasTotp: false, changes: false, git: { host: 'https://github.com', repos: ['x2v-co/aeeis'] } },
       { id: KEY_B, label: 'Linear', kind: 'api_key', origins: ['https://api.linear.app'], hasTotp: false, changes: true },
     ]);
     const repository = new InMemoryRunRepository();
@@ -298,7 +298,9 @@ describe('API keys in the engine (§6)', () => {
     const run = await h.create();
     expect(await h.settle(run.id)).toBe('needs_approval');
     let waiting = await h.repository.get(run.id);
-    expect(listing(waiting)).toMatchObject({ credentials: [], keys: [{ id: KEY_A, host: 'api.github.com', url: `http://aeeis-proxy:3130/key/${KEY_A}`, changes: false }, { id: KEY_B, changes: true }] });
+    expect(listing(waiting)).toMatchObject({ credentials: [], keys: [{ id: KEY_A, host: 'api.github.com', url: `http://aeeis-proxy:3130/key/${KEY_A}`, changes: false, git: { host: 'github.com', repos: [{ repo: 'x2v-co/aeeis', url: `http://aeeis-proxy:3130/git/${KEY_A}/x2v-co/aeeis.git` }] } }, { id: KEY_B, changes: true }] });
+    expect(listing(waiting).keys[1]).not.toHaveProperty('git');
+    expect(h.prompts[0]).toContain('git clone <git url>');
     expect(h.prompts[0]).toContain('API keys: this Run');
     expect(h.prompts[0]).not.toContain('Saved logins: this Run');
     expect(waiting.actionApproval).toMatchObject({ ref: credentialRef(KEY_A), reason: expect.stringContaining('调用 api.github.com') });
@@ -327,7 +329,8 @@ describe('API keys in the engine (§6)', () => {
     const [review] = h.reviews;
     expect(review!.system).toContain('relayUrl');
     expect(review!.system).toContain('not another host');
-    expect((review!.input as any).action.keyRelays).toEqual([{ id: KEY_A, name: 'GitHub 只读', host: 'api.github.com', relayUrl: `http://aeeis-proxy:3130/key/${KEY_A}`, changes: false }]);
+    expect((review!.input as any).action.keyRelays).toEqual([{ id: KEY_A, name: 'GitHub 只读', host: 'api.github.com', relayUrl: `http://aeeis-proxy:3130/key/${KEY_A}`, changes: false, git: { host: 'github.com', repos: [{ repo: 'x2v-co/aeeis', url: `http://aeeis-proxy:3130/git/${KEY_A}/x2v-co/aeeis.git` }] } }]);
+    expect(review!.system).toContain('git url listed under a key');
     expect(JSON.stringify(review!.input)).not.toContain(KEY_B);
     expect(h.invoke).toHaveBeenCalledTimes(1);
   });
