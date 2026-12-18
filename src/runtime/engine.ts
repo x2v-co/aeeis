@@ -54,7 +54,7 @@ import { isSourceReadTool, isSourceTool, isStructuredSourceTool, isPdfTool } fro
 import { boundedExecutorInput, boundedObservations, receiptsWithEarlierResults } from './prompt-context.js';
 /** Source reads in the reviewer's input keep their earlier budget; the larger observation budget is for web evidence. */
 const REVIEW_SOURCE_OBSERVATION_CHARS = 10_000;
-import { approvalReason, browserSession, credentialOfRef, credentialRef, credentialsGuidance, CREDENTIALS_LIST_TOOL, isSignUpRef, KEY_BASE_URL, KEY_TOOLS, keysGuidance, keysOf, missingToolGuidance, runUseContext, SIGN_UP_CAUTION, signUpOf, signUpReason, signUpRef, type RunCredentialPort } from './run-credentials.js';
+import { approvalReason, browserSession, credentialOfRef, credentialRef, credentialsGuidance, CREDENTIALS_LIST_TOOL, isSignUpRef, KEY_BASE_URL, KEY_TOOLS, keyRelayReviewGuidance, keyRelays, keysGuidance, keysOf, missingToolGuidance, runUseContext, SIGN_UP_CAUTION, signUpOf, signUpReason, signUpRef, type RunCredentialPort } from './run-credentials.js';
 import type { RunUseContext } from '../credential-vault.js';
 import { acceptWorkingSummary, captureWorkingOriginals, compactionInput, compactionSystem, isContextTool, lookupWorkingMemory, memoryRecallGuidance, WorkingMemoryLookupRejected, manifestCurrent, newWorkingMemory, prepareWorkingManifest, workingMemoryGuidance, workingMemoryInput, workingObservations, workingDependencies, workingOriginalIds, WORKING_MEMORY_LIMITS, type WorkingManifest } from './working-memory.js';
 import { executionLimitReason, executionLimitsSchema, nodeModelCalls, runSourceReadUsage, sourceReadUsage, type ExecutionLimits } from './execution-limits.js';
@@ -3886,6 +3886,13 @@ export class AgentEngine {
     const listed = await this.credentials.listForRun(context).catch(() => []);
     return missingToolGuidance(commands ? [] : listed.filter(item => item.kind === 'api_key'), browser ? [] : listed.filter(item => item.kind !== 'api_key'));
   }
+  /** The keys a pending shell or python call lists, as the action review needs to read its URLs. Never a value. */
+  private async keyRelaysFor(run: AgentRun, call: { toolId: string; input: unknown } | undefined): Promise<ReturnType<typeof keyRelays>> {
+    const ids = call ? keysOf(call.toolId, call.input) : [];
+    const context = runUseContext(run);
+    if (!ids.length || !this.credentials || !context) return [];
+    return keyRelays(ids, await this.credentials.listForRun(context).catch(() => []));
+  }
   /** Credential vault §5.5: told when a Run starts waiting for a person, so the API can end the wait after a day. */
   onHumanStepWaiting?: (run: Pick<AgentRun, 'id' | 'owner' | 'tenantId' | 'humanStep'>) => void;
   /** A saved login's name for a card, when this Run may still see it. */
@@ -4392,14 +4399,15 @@ export class AgentEngine {
     }
     const node = run.plans.at(-1)?.nodes.find(item => item.id === pending.taskId);
     const capabilities = pending.kind === 'tool' ? run.approvedTools?.find(tool => tool.id === run.pendingTool?.toolId)?.capabilities ?? [] : ['delegate'];
+    const relays = await this.keyRelaysFor(run, pending.kind === 'tool' ? run.pendingTool : undefined);
     const input = {
       goal: run.goal,
       planSummary: run.plans.at(-1)?.summary ?? '',
       step: node ? { id: node.id, title: node.title, instruction: node.instruction ?? '' } : { id: pending.taskId },
-      action: { kind: pending.kind, ref: pending.ref, capabilities, input: redactRunData(pending.kind === 'tool' ? run.pendingTool?.input ?? null : { goal: run.pendingDelegation?.taskBrief.goal, expectedOutput: run.pendingDelegation?.taskBrief.expectedOutput }) },
+      action: { kind: pending.kind, ref: pending.ref, capabilities, input: redactRunData(pending.kind === 'tool' ? run.pendingTool?.input ?? null : { goal: run.pendingDelegation?.taskBrief.goal, expectedOutput: run.pendingDelegation?.taskBrief.expectedOutput }), ...(relays.length ? { keyRelays: relays } : {}) },
     };
     try {
-      await this.call(run, model, 'action_review', { system: this.governedPrompt(actionReviewSystem, run), input, maxTokens: ACTION_REVIEW_MAX_TOKENS }, (current, value) => {
+      await this.call(run, model, 'action_review', { system: this.governedPrompt(actionReviewSystem + (relays.length ? keyRelayReviewGuidance : ''), run), input, maxTokens: ACTION_REVIEW_MAX_TOKENS }, (current, value) => {
         if (!stillWaiting(current)) return;
         const parsed = actionReviewSchema.safeParse(normalizeModelJson(value));
         if (!parsed.success) { holdActionForOwner(current, '审批模型没有给出可用的判断，这个动作改为等你决定'); return; }

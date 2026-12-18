@@ -251,7 +251,7 @@ describe('saved logins in the engine', () => {
 
 describe('API keys in the engine (§6)', () => {
   const KEY_A = `cred_${'b'.repeat(32)}`, KEY_B = `cred_${'c'.repeat(32)}`;
-  function keyHarness(keys: string[], options: { tools?: string[]; problemOnce?: string; problemAlways?: boolean } = {}) {
+  function keyHarness(keys: string[], options: { tools?: string[]; problemOnce?: string; problemAlways?: boolean; autoReview?: boolean } = {}) {
     const vault = fakeVault();
     vi.mocked(vault.port.listForRun).mockImplementation(async () => [
       { id: CRED, label: 'GitHub 工作号', kind: 'login', origins: ['https://github.com'], hasTotp: true },
@@ -265,8 +265,10 @@ describe('API keys in the engine (§6)', () => {
     let problems = options.problemOnce ? 1 : 0;
     const tools: ToolGateway = { inputProblem: () => options.problemAlways || problems-- > 0 ? options.problemOnce : undefined, listTools: async () => (options.tools ?? ['shell']).map(id => ({ id, version: '3', capabilities: ['network', 'write'], inputSchema: {}, outputSchema: {} })), invoke };
     const prompts: string[] = [];
+    const reviews: ModelRequest[] = [];
     const complete = vi.fn(async (request: ModelRequest) => {
       const input = request.input as any;
+      if (request.system.includes('You review one external side effect')) { reviews.push(request); return { value: { allow: true, reason: 'Reading the API is the step' } }; }
       if (request.system.includes('Plan a real deliverable')) return { value: { summary: 'Call it', nodes: [{ id: 'call', title: 'Call', instruction: 'Call the API', dependsOn: [] }] } };
       if (request.system.includes('Independently review')) return { value: { verdict: 'accepted', summary: 'Checked' } };
       prompts.push(request.system);
@@ -286,8 +288,8 @@ describe('API keys in the engine (§6)', () => {
       }
       return (await repository.get(id)).status;
     };
-    const create = () => engine.create({ goal: 'Call GitHub', allowedTools: options.tools ?? ['shell'], materials: [{ title: 'T', source: 'user-input', content: 'Call it' }], actionPolicy: { allow: options.tools ?? ['shell'] }, credentials: { botId: 'bot_1' } } as any);
-    return { vault, repository, engine, invoke, prompts, settle, create };
+    const create = () => engine.create({ goal: 'Call GitHub', allowedTools: options.tools ?? ['shell'], materials: [{ title: 'T', source: 'user-input', content: 'Call it' }], ...(options.autoReview ? { executionReview: 'auto' } : { actionPolicy: { allow: options.tools ?? ['shell'] } }), credentials: { botId: 'bot_1' } } as any);
+    return { vault, repository, engine, invoke, prompts, reviews, settle, create };
   }
   const listing = (run: any) => run.steps.flatMap((step: any) => step.observations).find((item: any) => item.tool === 'credentials.list').result;
 
@@ -310,6 +312,37 @@ describe('API keys in the engine (§6)', () => {
     expect(await h.settle(run.id)).toBe('succeeded');
     expect(h.invoke).toHaveBeenCalledTimes(1);
     expect(h.vault.grants.map(grant => [grant.id, grant.kind])).toEqual([[KEY_A, 'lasting'], [KEY_B, 'run']]);
+  });
+
+  it('tells the automatic review that a key’s relay URL is the key’s own host, so it is not taken for a detour', async () => {
+    const h = keyHarness([KEY_A], { autoReview: true });
+    const run = await h.create();
+    for (let i = 0; i < 5; i++) {
+      if (await h.settle(run.id) !== 'needs_approval') break;
+      const waiting = await h.repository.get(run.id);
+      await h.engine.command(run.id, 'approve-action', { idempotencyKey: waiting.actionApproval!.idempotencyKey, decision: 'once' });
+    }
+    expect((await h.repository.get(run.id)).status).toBe('succeeded');
+    expect(h.reviews).toHaveLength(1);
+    const [review] = h.reviews;
+    expect(review!.system).toContain('relayUrl');
+    expect(review!.system).toContain('not another host');
+    expect((review!.input as any).action.keyRelays).toEqual([{ id: KEY_A, name: 'GitHub 只读', host: 'api.github.com', relayUrl: `http://aeeis-proxy:3130/key/${KEY_A}`, changes: false }]);
+    expect(JSON.stringify(review!.input)).not.toContain(KEY_B);
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves the automatic review as it was for a call that lists no keys', async () => {
+    const h = keyHarness([], { autoReview: true });
+    const run = await h.create();
+    for (let i = 0; i < 5; i++) {
+      if (await h.settle(run.id) !== 'needs_approval') break;
+      const waiting = await h.repository.get(run.id);
+      await h.engine.command(run.id, 'approve-action', { idempotencyKey: waiting.actionApproval!.idempotencyKey, decision: 'once' });
+    }
+    expect(h.reviews).toHaveLength(1);
+    expect(h.reviews[0]!.system).not.toContain('relayUrl');
+    expect((h.reviews[0]!.input as any).action).not.toHaveProperty('keyRelays');
   });
 
   it('sends arguments the tool would refuse back to the model before anyone is asked', async () => {
