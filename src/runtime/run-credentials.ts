@@ -47,6 +47,22 @@ export function keysOf(toolId: string, input: unknown): string[] {
   return Array.isArray(keys) ? [...new Set(keys.filter((key): key is string => typeof key === 'string'))] : [];
 }
 
+/**
+ * For the automatic action review: what each key a call lists stands for. Without it the reviewer sees requests to
+ * `aeeis-proxy:3130/key/<id>` and takes them for a detour around the plan's host, so every key call went to the owner.
+ */
+export function keyRelays(ids: readonly string[], views: ReadonlyArray<Pick<RunCredentialView, 'id' | 'label' | 'kind' | 'origins' | 'changes'>>): Array<{ id: string; name: string; host: string; relayUrl: string; changes: boolean }> {
+  return ids.flatMap(id => {
+    const view = views.find(item => item.id === id && item.kind === 'api_key');
+    const origin = view?.origins[0];
+    if (!view || !origin) return [];
+    let host: string;
+    try { host = new URL(origin).host; } catch { return []; }
+    return [{ id, name: view.label, host, relayUrl: `${KEY_BASE_URL}${id}`, changes: Boolean(view.changes) }];
+  });
+}
+export const keyRelayReviewGuidance = ' When action.keyRelays is present, the call uses API keys the owner saved: a request to a relayUrl followed by a path is that key\'s own host (https://<host>/<path>) reached through the platform\'s key relay, which adds the key on another machine. That is the sanctioned way to use the key, not another host or a workaround; judge the request as one to that host. Any other host is still another host.';
+
 /** The vault as the engine needs it. */
 export interface RunCredentialPort {
   listForRun(run: RunUseContext): Promise<RunCredentialView[]>;
