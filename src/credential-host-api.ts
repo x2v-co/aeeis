@@ -172,8 +172,8 @@ export function registerCredentialHostRoutes(app: FastifyInstance, deps: Credent
     if (!found) return reply;
     const { run, claims } = found;
     const refuse = (reason: string) => ({ ok: false, needsApproval: false, reason });
-    if (run.roomId) return refuse('群里的 Run 还不能注册账号');
-    if (run.requester !== run.botOwner) return refuse('别人借用 Bot 的对话里不能注册账号');
+    const refused = await withTenantScope(run.tenantId, () => deps.vault.signUpRefusal(run));
+    if (refused) return refuse(refused);
     const hosts = await deps.signUpEgress?.(claims);
     if (!hosts?.length) return refuse('这台 Bot 电脑没有出口白名单，不能在上面注册账号');
     return { ok: true, egress: { hosts } };

@@ -1900,7 +1900,12 @@ export function buildApp(options: Options) {
         body: 'Bot 又要填密码，被拒绝了。很多网站会因为反复登录锁账号；看看这个 Run 为什么一直在登录。' });
     }
     // §7.2: a group's own credential tells its owner and editors. Only the owner can open the Run.
-    if (pushVault) for (const { credential, roomId, isOwner } of await pushVault.limitedInRooms({ owner: scope.owner, tenantId: scope.tenantId })) {
+    if (pushVault) for (const { credential, roomId, isOwner, archived } of await pushVault.managedInRooms({ owner: scope.owner, tenantId: scope.tenantId })) {
+      // §7.3: a site a sign-up for the group ended on. Only the group's owner can add it, and not while the group is archived.
+      if (isOwner && !archived) for (const origin of credential.suggestedOrigins ?? []) {
+        messages.push({ kind: 'credential_site', roomId, key: `credential-site:${credential.id}:${origin}`, url: `/#room=${encodeURIComponent(roomId)}`, title: `频道凭据「${clip(credential.label, 40)}」注册时到了另一个网站`,
+          body: clip(`${new URL(origin).host} 不在这个账号的网站里，Bot 现在不能在那里登录。要用的话，在这个群的「频道凭据」里点「加上」。`, 160) });
+      }
       const limited = credential.fillLimited;
       if (!limited || Date.now() - Date.parse(limited.at) > 60 * 60_000) continue;
       messages.push({ kind: 'credential_limit', key: `credential-limit:${credential.id}:${limited.at}`, url: isOwner ? `/runs/${limited.runId}` : `/#room=${encodeURIComponent(roomId)}`, title: `频道凭据「${clip(credential.label, 40)}」这一小时登录太多次`,

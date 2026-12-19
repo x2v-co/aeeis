@@ -12,6 +12,7 @@ const CREDENTIAL_REF_PREFIX = 'credential:';
 /** Mirrors src/runtime/run-credentials.ts: a Bot asking to sign up for an account carries `signup:<host>` (§5.6). */
 const SIGN_UP_REF_PREFIX = 'signup:';
 const SIGN_UP_NOTE = '批准后它会在这个网站上注册：接受网站的条款、交出这个用户名或邮箱。密码由单独的登录浏览器生成并存进你的「密码与登录」，Bot 和模型都看不到。只批准这一次注册。';
+const GROUP_SIGN_UP_NOTE = '批准后它会在这个网站上注册：接受网站的条款、交出这个用户名或邮箱。密码由单独的登录浏览器生成并存进这个群的「频道凭据」，Bot 和模型都看不到。账号归这个群：批准也就是让这个 Bot 以后在这个群里直接用它，群里的编辑能改和删。';
 /** The card's title is the reason's first line (run-credentials approvalReason puts a line break after it). */
 type HumanStepKind = 'captcha' | 'sms' | 'app_confirm' | 'email' | 'other';
 /** Credential vault §5.5: the card's words are fixed per kind; the Bot's own line is shown only as its claim. */
@@ -27,6 +28,8 @@ function waitsForPerson(run: RunView): boolean { return run.status === 'needs_in
 function apiKeyNote(reason: string): string | undefined { const line = reason.split('\n')[1]?.trim(); return line?.startsWith('API Key') ? line : undefined; }
 /** The words of approvalReason (src/runtime/run-credentials.ts) for a group's own credential. */
 function groupCredentialCard(reason: string): boolean { return /用频道凭据「/.test(reason.split('\n')[0] ?? ''); }
+/** The words of signUpReason (src/runtime/run-credentials.ts) for an account that will be a group's (§7.3). */
+function signUpNote(reason: string): string { return /^这个 Bot 想给「[^」]*」群在 /.test(reason) ? GROUP_SIGN_UP_NOTE : SIGN_UP_NOTE; }
 function credentialCardTitle(reason: string): string { return reason.split('\n')[0]!.trim() || '这个 Bot 想用你存的一个登录'; }
 
 window.addEventListener('pagehide', releaseArtifactDownloads);
@@ -2340,7 +2343,7 @@ function renderCredentialsPanel(host: HTMLElement, roomId?: string): void {
       if (credential.status === 'unconfirmed') {
         // §5.6: the sign-up may have worked without our seeing it. The owner decides; nobody can use it meanwhile.
         const left = credential.unconfirmedAt ? Math.max(0, UNCONFIRMED_KEEP_DAYS - Math.floor((Date.now() - Date.parse(credential.unconfirmedAt)) / 86_400_000)) : UNCONFIRMED_KEEP_DAYS;
-        item.append(element('p', `Bot 注册了这个账号，但没认出注册成功。确认它能用就点「留下」（之后注册它的 Bot 可以直接用），不要就删除。${left} 天内不决定会自动删掉。`, 'credential-note'));
+        item.append(element('p', `Bot 注册了这个账号，但没认出注册成功。确认它能用就点「留下」（${group && !group.canApprove ? '之后 Bot 第一次用时还要群主允许' : '之后注册它的 Bot 可以直接用'}），不要就删除。${left} 天内不决定会自动删掉。`, 'credential-note'));
       }
       for (const origin of credential.suggestedOrigins ?? []) {
         // §5.6: a site the sign-up ended on that is not the sign-up page's own domain. Not used until added here.
@@ -2349,7 +2352,11 @@ function renderCredentialsPanel(host: HTMLElement, roomId?: string): void {
         const add = element('button', '加上', 'quiet-button') as HTMLButtonElement; add.type = 'button';
         add.dataset.suggestedOrigin = origin;
         add.addEventListener('click', () => { void run(() => api(`/credentials/${encodeURIComponent(credential.id)}/origins`, { origin }, 'POST'), `把 ${credentialSites([origin])} 加到「${credential.label}」上了。`); });
-        line.append(' ', add);
+        // §7.3: in a group only its owner adds one.
+        if (!group) line.append(' ', add);
+        else if (group.archived) line.append('恢复这个群以后才能加。');
+        else if (group.canApprove) line.append(' ', add);
+        else line.append('只有群主能加上。');
         item.append(line);
       }
       const actions = element('div', '', 'member-actions');
@@ -2371,7 +2378,7 @@ function renderCredentialsPanel(host: HTMLElement, roomId?: string): void {
       const keep = element('button', '留下', 'quiet-button') as HTMLButtonElement; keep.type = 'button';
       keep.dataset.credentialKeep = credential.id;
       keep.addEventListener('click', () => { void run(() => api(`/credentials/${encodeURIComponent(credential.id)}/keep`, {}, 'POST'), `留下了「${credential.label}」，现在可以用了。`); });
-      actions.append(...(credential.status === 'unconfirmed' ? [keep] : []), ...(frozen ? [] : [toggle('edit', '改'), ...(isKey ? [] : [toggle('password', '换密码')])]), toggle('grants', '允许记录'), toggle('uses', '最近使用'), ...(frozen || isKey ? [] : [clear]), remove);
+      actions.append(...(credential.status === 'unconfirmed' && !frozen ? [keep] : []), ...(frozen || (group && credential.status === 'signing_up') ? [] : [toggle('edit', '改'), ...(isKey ? [] : [toggle('password', '换密码')])]), toggle('grants', '允许记录'), toggle('uses', '最近使用'), ...(frozen || isKey ? [] : [clear]), remove);
       item.append(actions);
       if (opened?.id === credential.id) item.append(opened.part === 'edit' ? editForm(credential) : opened.part === 'password' ? passwordForm(credential) : opened.part === 'grants' ? grantsBox(credential) : usesBox(credential));
       list.append(item);
@@ -7011,7 +7018,7 @@ function conversationDecisionCard(task: ConversationTaskView, answerDraft = ''):
     card.dataset.kind = 'sign-up';
     card.setAttribute('aria-label', `「${task.title}」想注册一个账号`);
     card.append(element('strong', credentialCardTitle(action.reason), 'decision-card-title'));
-    card.append(element('p', SIGN_UP_NOTE, 'decision-card-note'));
+    card.append(element('p', signUpNote(action.reason), 'decision-card-note'));
     const caution = signUpCaution(action.reason);
     if (caution) card.append(element('p', caution, 'decision-card-reason'));
     const actions = element('div', '', 'decision-card-actions');
@@ -11195,7 +11202,7 @@ function renderRunDecision(run: RunView): void {
       const item = element('div', '', 'review-fact');
       item.append(element('small', '想注册一个账号'), element('strong', credentialCardTitle(pendingAction.reason)));
       reviewGrid.append(item);
-      reviewTasks.append(element('p', SIGN_UP_NOTE, 'muted'));
+      reviewTasks.append(element('p', signUpNote(pendingAction.reason), 'muted'));
       const caution = signUpCaution(pendingAction.reason);
       if (caution) reviewTasks.append(element('p', caution));
       if (!readOnlyShare && run.canEdit !== false) {

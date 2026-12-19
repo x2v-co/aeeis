@@ -1,3 +1,4 @@
+import { signUpReason as serverSignUpReason } from '../src/runtime/run-credentials.js';
 import { describe, expect, it, vi } from 'vitest';
 import { response, date, runId, ownedBot, fixture, runFixture, harness, start, doc, el, ready } from './support/conversations-ui.js';
 
@@ -101,6 +102,18 @@ describe('the sign-up card (§5.6)', () => {
     card()!.querySelector<HTMLButtonElement>('[data-card-decision="once"]')!.click();
     await vi.waitFor(() => expect(el('conversation-status').textContent).toContain('已批准这一次注册'));
     expect(h.posts.find(post => post.url === `/api/runs/${runId}/approve-action`)?.body).toEqual({ idempotencyKey: 'login-key-1', decision: 'once' });
+  });
+
+  it('for a group: says the account is the group\'s and what the yes covers (§7.3)', async () => {
+    const view = waitingView();
+    (view.tasks[0] as any).pendingAction = { kind: 'tool', ref: 'signup:signup.example.com', reason: serverSignUpReason({ host: 'signup.example.com', username: 'bot-demo@example.org' }, undefined, '市场周报'), idempotencyKey: 'login-key-1', step: '注册账号' };
+    start(harness(view, { owned: true }).fetch, { local: { 'aeeis.bot': ownedBot.id } });
+    await ready();
+    await vi.waitFor(() => expect(card()).not.toBeNull());
+    expect(card()!.querySelector('.decision-card-title')!.textContent).toBe('这个 Bot 想给「市场周报」群在 signup.example.com 注册账号 bot-demo@example.org');
+    expect(card()!.textContent).toContain('存进这个群的「频道凭据」');
+    expect(card()!.textContent).toContain('以后在这个群里直接用它');
+    expect(card()!.textContent).not.toContain('你的「密码与登录」');
   });
 
   it('on the Run page: the same words, 批准 or 不批准', async () => {

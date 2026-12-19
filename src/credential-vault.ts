@@ -370,7 +370,7 @@ export function ineligibility(credential: Credential, run: RunUseContext): strin
   if (credential.status === 'signing_up') {
     if (credential.createdBy.kind !== 'bot' || credential.createdBy.runId !== run.runId) return '这条凭据还在注册中，只有建它的那个 Run 能用';
   } else if (credential.status !== 'active') {
-    return { unconfirmed: '这条凭据没确认注册成功，主人在设置里决定留下以后才能用', awaiting_acceptance: '这条凭据等群主或编辑收下', frozen: '这条凭据已冻结' }[credential.status];
+    return { unconfirmed: credential.ownerKind === 'channel' ? '这条频道凭据没确认注册成功，群主或编辑在「频道凭据」里决定留下以后才能用' : '这条凭据没确认注册成功，主人在设置里决定留下以后才能用', awaiting_acceptance: '这条凭据等群主或编辑收下', frozen: '这条凭据已冻结' }[credential.status];
   }
   if (credential.ownerKind === 'user') {
     if (credential.ownerId !== run.botOwner) return '只能用这个 Bot 主人自己的凭据';
@@ -1149,6 +1149,9 @@ export type HostSignUp = { ok: true; credential: HostCredential; redact: Array<{
 const originOf = (url: string): string | undefined => { try { const parsed = new URL(url); return parsed.origin === 'null' ? undefined : parsed.origin; } catch { return undefined; } };
 /** The Run's Bot's owner, or its group, owns this credential: the only ones a Run may report about. */
 const reportable = (credential: Credential, run: RunUseContext) => credential.tenantId === run.tenantId && (credential.ownerKind === 'user' ? credential.ownerId === run.botOwner : credential.ownerId === run.roomId);
+/** Whose a sign-up by this Run is (§5.6, §7.3): the group's in a group Run, otherwise the Bot's owner's. */
+const signUpOwner = (run: Pick<RunUseContext, 'botOwner' | 'roomId'>): Pick<Credential, 'ownerKind' | 'ownerId'> =>
+  run.roomId ? { ownerKind: 'channel', ownerId: run.roomId } : { ownerKind: 'user', ownerId: run.botOwner };
 
 /** The stored policy with a patch applied, duplicates dropped. */
 export type PolicyPatch = { [K in keyof CredentialPolicy]?: CredentialPolicy[K] | undefined };
@@ -1341,16 +1344,21 @@ export class CredentialVault {
   }
 
   /** §5.6: the Run ended. What it was still signing up for waits for the owner, and nobody may use it meanwhile. */
-  async endSignUps(run: Pick<RunUseContext, 'tenantId' | 'runId' | 'botOwner'>): Promise<number> {
-    const open = (await this.store.list(run.tenantId, 'user', run.botOwner))
+  async endSignUps(run: Pick<RunUseContext, 'tenantId' | 'runId' | 'botOwner' | 'roomId'>): Promise<number> {
+    const owner = signUpOwner(run);
+    const open = (await this.store.list(run.tenantId, owner.ownerKind, owner.ownerId))
       .filter(credential => credential.status === 'signing_up' && credential.createdBy.kind === 'bot' && credential.createdBy.runId === run.runId);
     for (const credential of open) await this.unconfirm(credential);
     return open.length;
   }
 
-  /** 「留下」 on a sign-up nobody confirmed: it becomes usable, and the Bot that made it may use it without asking (§5.3). */
+  /**
+   * 「留下」 on a sign-up nobody confirmed: it becomes usable, and the Bot that made it may use it without asking (§5.3).
+   * A group's (§7.3): its owner and editors decide, but only the owner's yes lets the Bot use it, and only a Bot that is
+   * still the owner's and in the group. Otherwise the first use asks the owner.
+   */
   async keep(scope: VaultScope, id: string): Promise<CredentialView> {
-    const credential = await this.mine(scope, id);
+    const { credential, room } = await this.managed(scope, id, true);
     if (credential.status !== 'unconfirmed') throw new CredentialProblem(409, '只有没确认注册成功的凭据要决定留不留');
     const at = this.now();
     const next = await this.store.update(scope.tenantId, id, current => {
@@ -1358,9 +1366,9 @@ export class CredentialVault {
       const { unconfirmedAt: _unconfirmedAt, ...rest } = current;
       return { credential: { ...rest, status: 'active', updatedAt: at } };
     }, () => ({ tenantId: scope.tenantId, credentialId: id, action: 'keep', actor: scope.owner, outcome: 'ok', at }));
-    if (next.createdBy.kind === 'bot') {
-      const botId = next.createdBy.botId;
-      await this.store.addGrant({ id: newGrantId(), tenantId: scope.tenantId, credentialId: id, botId, roomId: null, scope: 'lasting', grantedBy: scope.owner, grantedAt: at },
+    const botId = next.createdBy.kind === 'bot' ? next.createdBy.botId : undefined;
+    if (botId && (!room || (room.owner === scope.owner && room.bots.some(bot => bot.id === botId)))) {
+      await this.store.addGrant({ id: newGrantId(), tenantId: scope.tenantId, credentialId: id, botId, roomId: room ? next.ownerId : null, scope: 'lasting', grantedBy: scope.owner, grantedAt: at },
         { tenantId: scope.tenantId, credentialId: id, action: 'grant', actor: scope.owner, botId, outcome: 'ok', at });
     }
     return CredentialVault.view(next);
@@ -1368,11 +1376,13 @@ export class CredentialVault {
 
   /**
    * 「加上」 for a site a sign-up ended on (§5.6). Not a change of sites in the sense of §7: the owner says yes to the
-   * site and to the account as it is, so the Bot's permission stays.
+   * site and to the account as it is, so the Bot's permission stays. For a group's account only the group's owner may:
+   * the password goes to one more site without being typed again (§7.2 asks an editor for it).
    */
   async addSuggestedOrigin(scope: VaultScope, id: string, input: unknown): Promise<CredentialView> {
     const { origin } = z.object({ origin: z.string().max(300) }).strict().parse(input);
-    await this.mine(scope, id);
+    const { room } = await this.managed(scope, id, true);
+    if (room && room.owner !== scope.owner) throw new CredentialProblem(403, '注册时到过的网站只有群主能加上');
     const at = this.now();
     const next = await this.store.update(scope.tenantId, id, current => {
       if (!current.suggestedOrigins?.includes(origin)) throw new CredentialProblem(404, '这个网站不在待加的名单里');
@@ -1390,7 +1400,7 @@ export class CredentialVault {
     const room = await this.group(scope.tenantId, roomId);
     const role = CredentialVault.role(room, scope.owner);
     if (!room || !role) throw new CredentialProblem(404, '没有这个群');
-    const credentials = (await this.store.list(scope.tenantId, 'channel', roomId)).map(CredentialVault.view);
+    const credentials = (await this.settledInRoom(scope.tenantId, roomId)).map(CredentialVault.view);
     const canManage = role !== 'viewer';
     return {
       canManage, canApprove: role === 'owner', archived: !room.active, bots: canManage ? room.bots : [],
@@ -1404,13 +1414,24 @@ export class CredentialVault {
     return this.createFor(scope, input, { id: roomId, room });
   }
 
-  /** §7.2: groups this person manages with a credential the hourly limit refused: they are told as a credential's owner is (§5.2). */
-  async limitedInRooms(scope: VaultScope): Promise<Array<{ credential: CredentialView; roomId: string; isOwner: boolean }>> {
-    const found: Array<{ credential: CredentialView; roomId: string; isOwner: boolean }> = [];
+  /** A group's credentials, with the sign-ups of ended Runs settled as a person's own are (§5.6). */
+  private async settledInRoom(tenantId: string, roomId: string): Promise<Credential[]> {
+    const settled: Credential[] = [];
+    for (const credential of await this.store.list(tenantId, 'channel', roomId)) {
+      const current = await this.settleSignUp(credential);
+      if (current) settled.push(current);
+    }
+    return settled;
+  }
+
+  /** §7.2: every credential of the groups this person manages: what needs attention is told to them as to a credential's owner (§5.2, §5.6). */
+  async managedInRooms(scope: VaultScope): Promise<Array<{ credential: CredentialView; roomId: string; isOwner: boolean; archived: boolean }>> {
+    const found: Array<{ credential: CredentialView; roomId: string; isOwner: boolean; archived: boolean }> = [];
     for (const roomId of await this.store.roomsWithCredentials(scope.tenantId)) {
-      const role = CredentialVault.role(await this.group(scope.tenantId, roomId), scope.owner);
-      if (role !== 'owner' && role !== 'editor') continue;
-      for (const credential of await this.store.list(scope.tenantId, 'channel', roomId)) if (credential.fillLimited) found.push({ credential: CredentialVault.view(credential), roomId, isOwner: role === 'owner' });
+      const room = await this.group(scope.tenantId, roomId);
+      const role = CredentialVault.role(room, scope.owner);
+      if (!room || (role !== 'owner' && role !== 'editor')) continue;
+      for (const credential of await this.settledInRoom(scope.tenantId, roomId)) found.push({ credential: CredentialVault.view(credential), roomId, isOwner: role === 'owner', archived: !room.active });
     }
     return found;
   }
@@ -1525,6 +1546,8 @@ export class CredentialVault {
     const next = await this.store.update(scope.tenantId, id, credential => {
       CredentialVault.same(credential, mine);
       if (credential.status === 'frozen') throw new CredentialProblem(409, '这条凭据已冻结，不能改');
+      // §7.3: the owner allowed the account the Bot is making. Changed meanwhile, that permission would cover something else.
+      if (room && credential.status === 'signing_up') throw new CredentialProblem(409, 'Bot 正在注册这个账号，注册完再改');
       if (valueChanges && (!current || current.credential.version !== credential.version)) throw new CredentialProblem(409, '这条凭据刚被改过，刷新后再试');
       const policy = mergePolicy(credential.policy, policyPatch);
       const origins = body.origins ? [...new Set(body.origins)] : credential.origins;
@@ -1672,17 +1695,19 @@ export class CredentialVault {
    */
   private async roomRefusal(credential: Credential, run: RunUseContext): Promise<string | undefined> {
     if (!run.roomId) return undefined;
-    if (credential.ownerKind === 'channel') {
-      let room: CredentialRoom | undefined;
-      try { room = await this.group(run.tenantId, run.roomId); } catch { return '现在查不到这个群，先不用频道凭据'; }
-      if (!room) return '这个群已经没有了';
-      if (!room.active) return '这个群归档了，频道凭据先不能用';
-      if (room.owner !== run.botOwner) return '频道凭据现在只给群主的 Bot 用';
-      return room.bots.some(bot => bot.id === run.botId) ? undefined : '这个 Bot 已经不在这个群里';
-    }
+    if (credential.ownerKind === 'channel') return this.groupRefusal(run, run.roomId);
     const rooms = await this.deps.activeRooms?.(run.tenantId, credential.ownerId).catch(() => undefined);
     if (!rooms) return '现在查不到你在哪些群里，群里先不用这条凭据';
     return rooms.some(room => room.id === run.roomId) ? undefined : '凭据的主人已经不在这个群里，或者这个群归档了';
+  }
+
+  private async groupRefusal(run: RunUseContext, roomId: string): Promise<string | undefined> {
+    let room: CredentialRoom | undefined;
+    try { room = await this.group(run.tenantId, roomId); } catch { return '现在查不到这个群，先不用频道凭据'; }
+    if (!room) return '这个群已经没有了';
+    if (!room.active) return '这个群归档了，频道凭据先不能用';
+    if (room.owner !== run.botOwner) return '频道凭据现在只给群主的 Bot 用';
+    return room.bots.some(bot => bot.id === run.botId) ? undefined : '这个 Bot 已经不在这个群里';
   }
 
   private use(run: RunUseContext, id: string, action: CredentialUse['action'], outcome: CredentialUse['outcome'], extra: Partial<Pick<CredentialUse, 'origin' | 'field' | 'reason'>> = {}): CredentialUse {
@@ -1788,7 +1813,7 @@ export class CredentialVault {
     if (!pageOrigin || !credential.origins.includes(pageOrigin)) {
       // §5.6: a site a sign-up ended on, waiting for the owner's 「加上」, says so instead of a bare refusal.
       const reason = pageOrigin && credential.suggestedOrigins?.includes(pageOrigin)
-        ? `${new URL(pageOrigin).host} 还没加到这个账号上，等主人在设置里加`
+        ? `${new URL(pageOrigin).host} 还没加到这个账号上，等${credential.ownerKind === 'channel' ? '群主在「频道凭据」里' : '主人在设置里'}加`
         : `${(pageOrigin ?? origin).slice(0, 200)} 不是这条凭据的网站`;
       await this.store.recordUse(this.use(run, id, 'fill_denied', 'denied', { origin: origin.slice(0, 300), field, reason }));
       return { ok: false, needsApproval: false, reason };
@@ -1860,6 +1885,16 @@ export class CredentialVault {
   }
 
   /**
+   * §5.6, §7.3: whether this Run may sign up at all; asked before its login browser opens and again when the account is
+   * made. In a group the account is the group's, so the same holds as for using one: a live group, its present owner's
+   * Bot, still in it. The owner's yes to the sign-up itself is the engine's card.
+   */
+  async signUpRefusal(run: RunUseContext): Promise<string | undefined> {
+    if (run.requester !== run.botOwner) return '别人借用 Bot 的对话里不能注册账号';
+    return run.roomId ? this.groupRefusal(run, run.roomId) : undefined;
+  }
+
+  /**
    * §5.6: a Bot signs up on a site. The password is made here and sealed at once; it reaches the page only through
    * `fillForHost`, as every saved password does, and the model never sees it. Until the sign-up is recognised only the
    * Run that made it may use it.
@@ -1867,9 +1902,8 @@ export class CredentialVault {
   async signUpForHost(run: RunUseContext, input: unknown): Promise<HostSignUp> {
     const body = signUpSchema.parse(input);
     const refuse = (reason: string): UseRefusal => ({ ok: false, needsApproval: false, reason });
-    // 6a: private Runs only. An account made in a group would be the group's (a channel credential, 6b).
-    if (run.roomId) return refuse('群里的 Run 还不能注册账号');
-    if (run.requester !== run.botOwner) return refuse('别人借用 Bot 的对话里不能注册账号');
+    const refused = await this.signUpRefusal(run);
+    if (refused) return refuse(refused);
     const origin = originOf(body.origin);
     if (!origin?.startsWith('https://')) return refuse('只能在 https 的网站上注册');
     // The card named the site of the page the call opened; a click since then may not take the account elsewhere.
@@ -1877,12 +1911,13 @@ export class CredentialVault {
     let username: string;
     try { username = normalizeUsername(body.username); }
     catch (error) { return refuse(error instanceof Error ? error.message : '用户名不对'); }
-    const made = (await this.store.list(run.tenantId, 'user', run.botOwner)).filter(credential => credential.createdBy.kind === 'bot' && credential.createdBy.runId === run.runId);
+    const owner = signUpOwner(run);
+    const made = (await this.store.list(run.tenantId, owner.ownerKind, owner.ownerId)).filter(credential => credential.createdBy.kind === 'bot' && credential.createdBy.runId === run.runId);
     if (made.length >= SIGN_UPS_PER_RUN) return refuse(`一个 Run 最多注册 ${SIGN_UPS_PER_RUN} 个账号`);
     const { password, weak } = generatePassword(body.rules);
     const at = this.now();
     const credential: Credential = {
-      schemaVersion: 1, id: newCredentialId(), tenantId: run.tenantId, ownerKind: 'user', ownerId: run.botOwner,
+      schemaVersion: 1, id: newCredentialId(), tenantId: run.tenantId, ...owner,
       label: body.label, kind: 'login', origins: [origin], source: 'builtin',
       policy: mergePolicy(credentialPolicySchema.parse({}), { bots: [run.botId] }),
       status: 'signing_up', version: 1, usernameHint: maskUsername(username), hasTotp: false,
@@ -1904,8 +1939,11 @@ export class CredentialVault {
     const body = signedUpSchema.parse(input);
     const landing = originOf(body.origin);
     const found = credentialIdSchema.safeParse(id).success ? await this.store.get(run.tenantId, id) : undefined;
-    const madeHere = (credential: Credential) => credential.createdBy.kind === 'bot' && credential.createdBy.runId === run.runId && credential.ownerId === run.botOwner;
+    const madeHere = (credential: Credential) => credential.createdBy.kind === 'bot' && credential.createdBy.runId === run.runId && reportable(credential, run);
     const ours = (credential: Credential) => credential.status === 'signing_up' && madeHere(credential);
+    // §7.3: the permission below needs the Bot still in the group, as any other one does.
+    const refused = found && madeHere(found) ? await this.signUpRefusal(run) : undefined;
+    if (refused) return { ok: false, needsApproval: false, reason: refused };
     if (found?.status === 'active' && madeHere(found)) {
       await this.grantSignUp(run, id, this.now());
       const waiting = landing && found.suggestedOrigins?.includes(landing) ? landing : undefined;
@@ -1942,7 +1980,7 @@ export class CredentialVault {
   /** The lasting permission a sign-up gives the Bot that made it: once. One the owner withdrew since is not given back. */
   private async grantSignUp(run: RunUseContext, id: string, at: string): Promise<void> {
     if ((await this.store.grants(run.tenantId, id)).some(grant => grant.botId === run.botId)) return;
-    await this.store.addGrant({ id: newGrantId(), tenantId: run.tenantId, credentialId: id, botId: run.botId, roomId: null, scope: 'lasting', grantedBy: run.botOwner, grantedAt: at },
+    await this.store.addGrant({ id: newGrantId(), tenantId: run.tenantId, credentialId: id, botId: run.botId, roomId: run.roomId ?? null, scope: 'lasting', grantedBy: run.botOwner, grantedAt: at },
       { ...this.use(run, id, 'grant', 'ok'), actor: run.botOwner, reason: '注册成功，给注册它的 Bot' });
   }
 

@@ -134,6 +134,24 @@ describe('「频道凭据」 in a group', () => {
     expect(el('channel-noise-window').hidden).toBe(true);
   });
 
+  it('shows a Bot’s sign-up: 「留下」 for both, 「加上」 for the owner only, no changes while it is being made', async () => {
+    const bot = { kind: 'bot', botId: BOT, runId: 'run-1' }, labels = () => [...row().querySelectorAll('button')].map(item => item.textContent);
+    const calls = await open(page({ credentials: [shared({ status: 'unconfirmed', unconfirmedAt: new Date().toISOString(), createdBy: bot })] }));
+    expect(row().textContent).toContain('之后注册它的 Bot 可以直接用');
+    press('留下');
+    await vi.waitFor(() => expect(writes(calls)).toMatchObject([{ method: 'POST', url: `/api/credentials/${ID}/keep` }]));
+    await open(page({ canApprove: false, credentials: [shared({ status: 'unconfirmed', unconfirmedAt: new Date().toISOString(), suggestedOrigins: ['https://auth.example-id.com'], createdBy: bot })] }));
+    expect(row().textContent).toContain('之后 Bot 第一次用时还要群主允许');
+    expect(row().textContent).toContain('只有群主能加上');
+    expect(labels()).toContain('留下');
+    expect(labels()).not.toContain('加上');
+    await open(page({ credentials: [shared({ suggestedOrigins: ['https://auth.example-id.com'], createdBy: bot })] }));
+    expect(labels()).toContain('加上');
+    await open(page({ credentials: [shared({ status: 'signing_up', createdBy: bot })] }));
+    expect(labels()).not.toContain('改');
+    expect(labels()).toContain('删除');
+  });
+
   it('says so when the vault is off', async () => {
     await open({ enabled: false, reason: '没配主密钥', credentials: [] });
     expect(body().textContent).toContain('密码库没开：没配主密钥');
