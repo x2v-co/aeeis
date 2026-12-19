@@ -4,7 +4,7 @@ import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.
 import { InMemoryStore } from '../src/adapters/in-memory-store.js';
 import { AeeisService } from '../src/application/aeeis-service.js';
 import { credentialRooms } from '../src/credential-rooms.js';
-import { CredentialVault, InMemoryCredentialStore, vaultCipher, type RunUseContext } from '../src/credential-vault.js';
+import { CredentialVault, InMemoryCredentialStore, SIGN_UPS_PER_RUN, UNCONFIRMED_KEEP_DAYS, vaultCipher, type RunUseContext } from '../src/credential-vault.js';
 import { InMemoryOwnedBotStore } from '../src/owned-bots.js';
 import { InMemoryRoomMembershipRepository } from '../src/room-membership.js';
 import { AgentEngine } from '../src/runtime/engine.js';
@@ -19,7 +19,7 @@ const PASSWORD = 'Sup3r-Secret-Pa55', KEY = 'ghp-not-a-real-key-0123456789';
 const login = (extra: Record<string, unknown> = {}) => ({ label: 'GitHub 群号', origins: ['https://github.com'], username: 'team@example.com', password: PASSWORD, ...extra });
 const apiKey = (extra: Record<string, unknown> = {}) => ({ kind: 'api_key', label: 'GitHub 只读', origin: 'https://api.github.com', value: KEY, ...extra });
 
-async function setup() {
+async function setup(runEnded?: (tenantId: string, runId: string) => Promise<boolean>) {
   const domainStore = new InMemoryStore(), memberships = new InMemoryRoomMembershipRepository(), bots = new InMemoryOwnedBotStore();
   const domain = new AeeisService(domainStore, [], memberships, undefined, bots);
   const makeBot = (name: string, scope: typeof alice) => bots.create({ name, mark: 'letter', color: '#176b45', background: '干活', autonomy: 'quiet' }, scope);
@@ -31,12 +31,13 @@ async function setup() {
   const store = new InMemoryCredentialStore(vaultCipher(randomBytes(32)));
   const read = credentialRooms({ rooms: domainStore, memberships, bots });
   const groupRoom = vi.fn(read);
+  const clock = { at: Date.parse('2026-12-19T10:00:00Z') };
   const vault = new CredentialVault(store, {
-    ownedBotIds: async scope => (await bots.list(scope)).map(bot => bot.id), groupRoom,
+    ownedBotIds: async scope => (await bots.list(scope)).map(bot => bot.id), groupRoom, now: () => new Date(clock.at), ...(runEnded ? { runEnded } : {}),
     activeRooms: async (tenantId, person) => (await domain.listRoomsForPrincipal(person, tenantId)).filter(item => item.status === 'active').map(item => ({ id: item.id, title: item.title })),
   });
   const run = (extra: Partial<RunUseContext> = {}): RunUseContext => ({ tenantId: T, runId: 'run-1', botId: writer.id, botOwner: 'alice', requester: 'alice', roomId: room.id, ...extra });
-  return { domain, domainStore, memberships, bots, writer, reader, outside, bobs, room, store, vault, groupRoom, run };
+  return { domain, domainStore, memberships, bots, writer, reader, outside, bobs, room, store, vault, groupRoom, run, clock };
 }
 
 describe('who manages a group’s credentials (§7.2)', () => {
@@ -190,6 +191,100 @@ describe('where it works (§7.2)', () => {
     const view = { label: 'GitHub 群号', origins: ['https://github.com'], group: true as const };
     expect(approvalReason(view, '市场周报').split('\n')[0]).toBe('这个 Bot 想在「市场周报」群里用频道凭据「GitHub 群号」登录 github.com');
     expect(approvalReason({ ...view, kind: 'api_key', origins: ['https://api.github.com'] }, '市场周报').split('\n')[0]).toBe('这个 Bot 想在「市场周报」群里用频道凭据「GitHub 群号」调用 api.github.com');
+  });
+});
+
+describe('a Bot signing up for the group (§7.3)', () => {
+  const signUp = (extra: Record<string, unknown> = {}) => ({ label: 'Example 群号', username: 'bot-demo@example.org', origin: 'https://signup.example.com/join', ...extra });
+  async function made(f: Awaited<ReturnType<typeof setup>>, run = f.run()) {
+    const answer = await f.vault.signUpForHost(run, signUp());
+    if (!answer.ok) throw new Error(answer.reason);
+    return answer.credential.id;
+  }
+
+  it('belongs to the group, and the owner’s one yes lets that Bot go on using it there', async () => {
+    const f = await setup();
+    const id = await made(f);
+    expect(await f.vault.list(alice)).toEqual([]);
+    expect((await f.vault.listRoom(bob, f.room.id)).credentials).toMatchObject([{ id, status: 'signing_up', createdBy: { kind: 'bot', botId: f.writer.id } }]);
+    expect(await f.vault.check(f.run(), id)).toEqual({ ok: true, via: 'signing_up' });
+    expect(await f.vault.check(f.run({ runId: 'run-2' }), id)).toMatchObject({ ok: false, needsApproval: false });
+    // Nobody changes what the owner allowed while it is being made.
+    await expect(f.vault.update(bob, id, { username: 'x@evil.test', password: PASSWORD, origins: ['https://evil.test'] })).rejects.toMatchObject({ status: 409 });
+    for (let twice = 0; twice < 2; twice++) expect(await f.vault.signedUpForHost(f.run(), id, { origin: 'https://app.example.com/home' })).toMatchObject({ ok: true });
+    expect(await f.vault.grants(alice, id)).toMatchObject([{ botId: f.writer.id, roomId: f.room.id, scope: 'lasting', grantedBy: 'alice' }]);
+    expect(await f.vault.check(f.run({ runId: 'run-9' }), id)).toEqual({ ok: true, via: 'lasting' });
+    expect(await f.vault.listForRun(f.run({ runId: 'run-9' }))).toMatchObject([{ id, group: true }]);
+    // Another Bot is not in its list, and the same Bot in private or in another group is not this group.
+    expect(await f.vault.check(f.run({ botId: f.reader.id }), id)).toMatchObject({ ok: false, needsApproval: false });
+    const { roomId: _room, ...inPrivate } = f.run({ runId: 'run-9' });
+    expect(await f.vault.check(inPrivate, id)).toMatchObject({ ok: false, needsApproval: false });
+    expect(await f.vault.check(f.run({ roomId: 'room-other' }), id)).toMatchObject({ ok: false, needsApproval: false });
+  });
+
+  it('is refused for a Bot outside the group, another owner’s Bot, an archived group and a fourth account', async () => {
+    const f = await setup();
+    const refused = async (run: RunUseContext) => { const answer = await f.vault.signUpForHost(run, signUp()); expect(await f.vault.signUpRefusal(run)).toBe(answer.ok ? undefined : answer.reason); return answer.ok ? undefined : answer.reason; };
+    expect(await refused(f.run({ botId: f.outside.id }))).toBe('这个 Bot 已经不在这个群里');
+    expect(await refused(f.run({ botId: f.bobs.id, botOwner: 'bob', requester: 'bob' }))).toBe('频道凭据现在只给群主的 Bot 用');
+    expect(await refused(f.run({ requester: 'bob' }))).toBe('别人借用 Bot 的对话里不能注册账号');
+    for (let n = 0; n < SIGN_UPS_PER_RUN; n++) await made(f);
+    expect(await f.vault.signUpForHost(f.run(), signUp())).toMatchObject({ ok: false, reason: `一个 Run 最多注册 ${SIGN_UPS_PER_RUN} 个账号` });
+    await f.domain.updateRoom(f.room.id, { status: 'archived' }, undefined, 'alice', T);
+    expect(await refused(f.run({ runId: 'run-2' }))).toBe('这个群归档了，频道凭据先不能用');
+  });
+
+  it('gives no permission when the Bot left the group before the account worked', async () => {
+    const f = await setup();
+    const id = await made(f);
+    await f.domain.revokeRoomMember(f.room.id, f.writer.id, 'alice', T);
+    expect(await f.vault.signedUpForHost(f.run(), id, { origin: 'https://signup.example.com/home' })).toMatchObject({ ok: false, reason: '这个 Bot 已经不在这个群里' });
+    expect(await f.vault.grants(alice, id)).toEqual([]);
+  });
+
+  it('settles one nobody confirmed: an editor keeps the account, only the owner’s 「留下」 lets the Bot use it', async () => {
+    const ended = new Set<string>();
+    const f = await setup(async (_tenant, runId) => ended.has(runId));
+    const [byEditor, byOwner, left] = [await made(f), await made(f, f.run({ runId: 'run-2' })), await made(f, f.run({ runId: 'run-3' }))];
+    for (const id of ['run-1', 'run-2']) ended.add(id);
+    expect((await f.vault.listRoom(bob, f.room.id)).credentials.map(item => item.status).sort()).toEqual(['signing_up', 'unconfirmed', 'unconfirmed']);
+    expect(await f.vault.endSignUps(f.run({ runId: 'run-3' }))).toBe(1);
+    expect(await f.vault.check(f.run(), byEditor)).toMatchObject({ ok: false, needsApproval: false });
+    await expect(f.vault.keep(carol, byEditor)).rejects.toMatchObject({ status: 403 });
+    await expect(f.vault.keep(dave, byEditor)).rejects.toMatchObject({ status: 404 });
+    expect((await f.vault.keep(bob, byEditor)).status).toBe('active');
+    expect(await f.vault.check(f.run({ runId: 'run-9' }), byEditor)).toMatchObject({ ok: false, needsApproval: true });
+    await f.vault.keep(alice, byOwner);
+    expect(await f.vault.check(f.run({ runId: 'run-9' }), byOwner)).toEqual({ ok: true, via: 'lasting' });
+    f.clock.at += (UNCONFIRMED_KEEP_DAYS + 1) * 24 * 60 * 60_000;
+    expect((await f.vault.managedInRooms(alice)).map(item => item.credential.id).sort()).toEqual([byEditor, byOwner].sort());
+    expect(await f.store.get(T, left)).toBeUndefined();
+  });
+
+  it('gives a kept account’s permission only to a Bot that is still in the group', async () => {
+    const f = await setup(async () => true);
+    const id = await made(f);
+    await f.vault.listRoom(alice, f.room.id);
+    await f.domain.revokeRoomMember(f.room.id, f.writer.id, 'alice', T);
+    await f.vault.keep(alice, id);
+    expect(await f.vault.grants(alice, id)).toEqual([]);
+  });
+
+  it('adds a site the sign-up ended on only when the group’s owner says so, and tells only them', async () => {
+    const f = await setup();
+    const app = buildApp({ repository: new InMemoryRunRepository(), domain: f.domain, ownedBots: f.bots, principalTokens: {}, credentials: { vault: f.vault } });
+    try {
+      const id = await made(f), origin = 'https://auth.example-id.com';
+      expect(await f.vault.signedUpForHost(f.run(), id, { origin: `${origin}/done` })).toMatchObject({ ok: true, suggested: origin });
+      expect(await f.vault.fillForHost(f.run(), id, 'password', origin)).toMatchObject({ ok: false, reason: 'auth.example-id.com 还没加到这个账号上，等群主在「频道凭据」里加' });
+      const told = async (scope: typeof alice) => (await app.aeeisPushMessages!(scope)).filter(item => item.kind === 'credential_site').map(item => item.url);
+      expect(await told(alice)).toEqual([`/#room=${f.room.id}`]);
+      for (const scope of [bob, carol, dave]) expect(await told(scope)).toEqual([]);
+      await expect(f.vault.addSuggestedOrigin(bob, id, { origin })).rejects.toMatchObject({ status: 403 });
+      expect((await f.vault.addSuggestedOrigin(alice, id, { origin })).origins).toContain(origin);
+      expect(await f.vault.check(f.run({ runId: 'run-9' }), id)).toEqual({ ok: true, via: 'lasting' });
+      expect(await told(alice)).toEqual([]);
+    } finally { await app.close(); }
   });
 });
 

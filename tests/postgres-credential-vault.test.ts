@@ -145,6 +145,13 @@ describe('PostgreSQL credential vault (credential vault design §3, §4)', () =>
     const run = { tenantId: 'team-a', runId: 'run-1', botId: 'bot-a', botOwner: 'alice', requester: 'alice', roomId: 'alice' };
     await vault.grant(alice, shared.id, run, 'lasting');
     expect(await vault.check(run, shared.id)).toEqual({ ok: true, via: 'lasting' });
+    // §7.3: what a Bot signs up for in the group is the group's too, and goes with it.
+    const joined = await vault.signUpForHost(run, { label: '群号', username: 'bot@example.org', origin: 'https://signup.example.com/join' });
+    if (!joined.ok) throw new Error(joined.reason);
+    expect(await vault.signedUpForHost(run, joined.credential.id, { origin: 'https://signup.example.com/home' })).toMatchObject({ ok: true });
+    expect(await vault.check({ ...run, runId: 'run-2' }, joined.credential.id)).toEqual({ ok: true, via: 'lasting' });
+    expect((await vault.list(alice)).map(item => item.id)).toEqual([own.id]);
+    expect((await vault.listRoom(alice, 'alice')).credentials).toHaveLength(2);
     expect(await vault.purgeRooms('team-b', ['alice', 'room-2'], 10)).toBe(0);
     expect(await vault.purgeRooms('team-a', [], 10)).toBe(0);
     let steps = 0;

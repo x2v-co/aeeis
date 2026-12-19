@@ -139,9 +139,13 @@ export const SIGN_UP_CAUTION = {
   external: '这个 Run 不是你直接发起的。先核对网站和用户名，再批准。',
   untrusted: '这个 Run 读过外面来的文字，它可能影响了 Bot 的做法。先核对网站和用户名，再批准。',
 } as const;
-/** The card's words. The username is the model's, shown as given, so the owner sees what will go to the site. */
-export function signUpReason(signUp: { host: string; username: string }, caution?: string): string {
-  return `这个 Bot 想在 ${signUp.host} 注册账号${signUp.username ? ` ${signUp.username}` : ''}\n密码由登录浏览器生成，存进你的「密码与登录」，Bot 和模型都看不到。批准只给这一次注册。${caution ? `\n${caution}` : ''}`;
+const groupName = (title: string): string => title.replace(/[\u0000-\u001f\u007f」]/g, ' ').trim().slice(0, 60) || '一个群';
+/**
+ * The card's words. The username is the model's, shown as given, so the owner sees what will go to the site. `room`: the
+ * group the account will belong to (§7.3); the page reads these words too (signUpNote in src/ui/app.ts).
+ */
+export function signUpReason(signUp: { host: string; username: string }, caution?: string, room?: string): string {
+  return `这个 Bot 想${room === undefined ? '' : `给「${groupName(room)}」群`}在 ${signUp.host} 注册账号${signUp.username ? ` ${signUp.username}` : ''}\n密码由登录浏览器生成，存进${room === undefined ? '你的「密码与登录」' : '这个群的「频道凭据」'}，Bot 和模型都看不到。批准只给这一次注册。${caution ? `\n${caution}` : ''}`;
 }
 
 export function credentialRef(id: string): string { return `${CREDENTIAL_REF_PREFIX}${id}`; }
@@ -153,7 +157,7 @@ export function credentialOfRef(ref: string): string | undefined {
 /** The card's words are fixed, never the model's (§5.5, §7): the credential's name and site come from the vault. */
 export function approvalReason(view: Pick<RunCredentialView, 'label' | 'origins' | 'kind' | 'changes' | 'git' | 'passTypes' | 'group'> | undefined, room?: string): string {
   // §7 (6b): in a group Run the card says which group, and 「允许」 covers only that group.
-  const where = room !== undefined ? `在「${room.replace(/[\u0000-\u001f\u007f」]/g, ' ').trim().slice(0, 60) || '一个群'}」群里` : '';
+  const where = room !== undefined ? `在「${groupName(room)}」群里` : '';
   const later = room !== undefined ? '以后这个 Bot 在这个群里用它不再问' : '以后这个 Bot 用它不再问';
   if (!view) return `这个 Bot 想${where}用你存的一个登录`;
   const site = view.origins[0] ? new URL(view.origins[0]).host : '';

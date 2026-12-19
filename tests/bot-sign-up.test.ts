@@ -83,9 +83,9 @@ describe('a Bot signing up in the vault (§5.6)', () => {
     expect(await vault.fillForHost(run(), made.credential.id, 'password', 'https://elsewhere.test/')).toMatchObject({ ok: false });
   });
 
-  it('refuses group Runs, borrowed Bots, plain http and a fourth account in one Run', async () => {
+  it('refuses a group it cannot read, borrowed Bots, plain http and a fourth account in one Run', async () => {
     const { vault } = setup();
-    expect(await vault.signUpForHost(run({ roomId: 'room-1' }), signUp())).toMatchObject({ ok: false, reason: '群里的 Run 还不能注册账号' });
+    expect(await vault.signUpForHost(run({ roomId: 'room-1' }), signUp())).toMatchObject({ ok: false, reason: '现在查不到这个群，先不用频道凭据' });
     expect(await vault.signUpForHost(run({ requester: 'bob' }), signUp())).toMatchObject({ ok: false, reason: '别人借用 Bot 的对话里不能注册账号' });
     expect(await vault.signUpForHost(run(), signUp({ origin: 'http://signup.example.com/' }))).toMatchObject({ ok: false, reason: '只能在 https 的网站上注册' });
     expect(await vault.signUpForHost(run(), signUp({ username: '  ' }))).toMatchObject({ ok: false });
@@ -220,7 +220,7 @@ describe('the credential host\'s sign-up routes (§5.6)', () => {
     const { server, signer, call } = app(['signup.example.com', '*.example.com']);
     try {
       expect((await call('signup/open', {})).json()).toEqual({ ok: true, egress: { hosts: ['signup.example.com', '*.example.com'] } });
-      expect((await call('signup/open', {}, signer.sign(subject({ roomId: 'room-1' })))).json()).toMatchObject({ ok: false, reason: '群里的 Run 还不能注册账号' });
+      expect((await call('signup/open', {}, signer.sign(subject({ roomId: 'room-1' })))).json()).toMatchObject({ ok: false, reason: '现在查不到这个群，先不用频道凭据' });
       const made = (await call('signup/create', { ...signUp(), rules: { maxLength: 12 } })).json();
       expect(made).toMatchObject({ ok: true, weakPassword: true, credential: { origins: ['https://signup.example.com'] } });
       expect(made.redact[0].value).toHaveLength(12);
@@ -263,7 +263,7 @@ describe('the engine before a sign-up goes out (§5.6)', () => {
     { action: 'new_credential', label: 'Example', username: 'bot-demo@example.org', selector: '#password' },
     { action: 'click', selector: '[type=submit]' },
   ] };
-  function harness(executionReview?: 'required' | 'auto' | 'yolo', lookFirst = false, allow = ['browser'], provider = 'local') {
+  function harness(executionReview?: 'required' | 'auto' | 'yolo', lookFirst = false, allow = ['browser'], provider = 'local', roomId?: string) {
     const repository = new InMemoryRunRepository();
     const vault: RunCredentialPort = { listForRun: vi.fn(async () => []), check: vi.fn(async () => ({ ok: true as const, via: 'signing_up' as const })), grant: vi.fn() as any };
     const invoke = vi.fn<ToolGateway['invoke']>(async request => ({
@@ -274,8 +274,10 @@ describe('the engine before a sign-up goes out (§5.6)', () => {
     }));
     const tools: ToolGateway = { listTools: async () => [{ id: 'browser', version: '3', capabilities: ['network', 'write'], inputSchema: {}, outputSchema: {} }], invoke };
     const seen: unknown[][] = [];
+    const judged = vi.fn();
     const complete = vi.fn(async (request: ModelRequest) => {
       const input = request.input as any;
+      if (input.action) { judged(); return { value: { allow: true, reason: 'fine' } }; }
       if (request.system.includes('Plan a real deliverable')) return { value: { summary: 'Sign up', nodes: [{ id: 'join', title: 'Sign up', instruction: 'Make an account on example.com', dependsOn: [] }] } };
       if (request.system.includes('Independently review')) return { value: { verdict: 'accepted', summary: 'Checked' } };
       const observations = input.observations as unknown[];
@@ -286,9 +288,9 @@ describe('the engine before a sign-up goes out (§5.6)', () => {
       return { value: { type: 'finish', title: 'Account', content: `Done. ${refs.length ? `[${refs[0]}]` : ''}`, evidenceRefs: refs, limitations: refs.length ? [] : ['No account'] } };
     });
     const model = { pin: { model: 'fixture', endpoint: 'http://localhost', promptVersion: 'test' }, complete };
-    const engine = new AgentEngine(repository, { model, tools, executionLimits: { maxNodeIterations: 8 }, credentials: vault });
+    const engine = new AgentEngine(repository, { model, tools, executionLimits: { maxNodeIterations: 8 }, credentials: vault, ...(roomId ? { domain: { getRoomForPrincipal: async () => ({ title: '市场「周报」' }) } as any } : {}) });
     const create = () => engine.create({ goal: 'Make an account', allowedTools: ['browser'], materials: [{ title: 'Task', source: 'user-input', content: 'Sign up on example.com as bot-demo@example.org.' }],
-      actionPolicy: { allow }, credentials: { botId: 'bot_1' }, ...(executionReview ? { executionReview } : {}) } as any);
+      actionPolicy: { allow }, credentials: { botId: 'bot_1', ...(roomId ? { roomId } : {}) }, ...(executionReview ? { executionReview } : {}) } as any);
     const settle = async (id: string, answer: (ref: string) => 'once' | 'always' | 'deny' | undefined) => {
       const cards: string[] = [];
       for (let i = 0; i < 40; i++) {
@@ -311,7 +313,7 @@ describe('the engine before a sign-up goes out (§5.6)', () => {
       }
       return { status: (await repository.get(id)).status, cards };
     };
-    return { repository, engine, invoke, create, settle, seen };
+    return { repository, engine, invoke, create, settle, seen, judged };
   }
 
   it('asks the owner first in fixed words; a yes is for this call only and joins no standing list', async () => {
@@ -380,5 +382,27 @@ describe('the engine before a sign-up goes out (§5.6)', () => {
     const result = await settle(run.id, () => 'once');
     expect(result.cards.filter(ref => ref.startsWith('signup:'))).toEqual([]);
     expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([undefined, 'required', 'auto', 'yolo'] as const)('always asks once for a group\'s account, naming the group, whatever the Bot may do on its own (§7.3, %s)', async review => {
+    for (const allow of [['browser'], []]) {
+      const { repository, invoke, create, settle, judged } = harness(review, false, allow, 'local', 'room-1');
+      const run = await create();
+      expect(await settle(run.id, () => undefined)).toEqual({ status: 'needs_approval', cards: ['signup:signup.example.com'] });
+      const reason = (await repository.get(run.id)).actionApproval!.reason;
+      expect(reason.split('\n')[0]).toBe('这个 Bot 想给「市场「周报」群在 signup.example.com 注册账号 bot-demo@example.org');
+      expect(reason).toContain('存进这个群的「频道凭据」');
+      expect(invoke).not.toHaveBeenCalled();
+      expect(await settle(run.id, () => 'once')).toEqual({ status: 'succeeded', cards: ['signup:signup.example.com'] });
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(judged).not.toHaveBeenCalled();
+    }
+  });
+
+  it('sends nothing for a group when the owner says no (§7.3)', async () => {
+    const { invoke, create, settle } = harness('yolo', false, ['browser'], 'local', 'room-1');
+    const run = await create();
+    expect((await settle(run.id, () => 'deny')).status).toBe('succeeded');
+    expect(invoke).not.toHaveBeenCalled();
   });
 });

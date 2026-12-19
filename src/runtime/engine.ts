@@ -151,6 +151,11 @@ function gateExternalAction(current: AgentRun, live: Step, candidate: ActionCand
     event(current, 'action.allowed', { taskId: pending.taskId, ref, rule: 'ask_human' });
     return { decision: 'allow', rule: 'read', reason: `${ref} only asks the owner for help` };
   }
+  // §7.3: an account for a group is always asked about, on a card that names the group: signUpGate writes it right before
+  // the call goes out. Asking or having it judged here too would be a second question about the same call.
+  if ((verdict.decision === 'ask' || verdict.decision === 'judge') && current.credentials?.roomId && candidate.kind === 'tool' && signUpOf(candidate.id, pending.input)) {
+    return { decision: 'allow', rule: verdict.rule, reason: `${ref} is asked about on the sign-up card` };
+  }
   if (verdict.decision === 'allow') {
     if (verdict.rule === 'allow') event(current, 'action.allowed', { taskId: pending.taskId, ref });
     if (verdict.rule === 'grant') event(current, 'action.allowed', { taskId: pending.taskId, ref, rule: 'grant', grantId: grant!.grantId, ...(candidate.scope ? { scope: candidate.scope } : {}) });
@@ -3974,11 +3979,13 @@ export class AgentEngine {
   }
   /**
    * §5.6: a call that signs up (session "new" with new_credential). Signing up acts outside the Run (terms accepted, an
-   * email handed over): unless this Bot may act on its own (auto, yolo), the owner says yes to this one call first.
+   * email handed over): unless this Bot may act on its own (auto, yolo), the owner says yes to this one call first. In a
+   * group (§7.3) the owner is always asked: the account becomes the group's and its yes is the Bot's permission to use it.
    */
   private async signUpGate(run: AgentRun, pending: NonNullable<AgentRun['pendingTool']>): Promise<boolean> {
     const still = (current: AgentRun) => current.pendingTool?.idempotencyKey === pending.idempotencyKey && !current.pendingTool.executionToken && runnable.has(current.status);
-    if (!this.credentials || !await this.savedLogins(run)) {
+    const context = await this.savedLogins(run);
+    if (!this.credentials || !context) {
       await this.repository.mutate(run.id, current => {
         if (!still(current)) return;
         delete current.pendingTool;
@@ -3990,13 +3997,14 @@ export class AgentEngine {
     }
     const signUp = signUpOf(pending.toolId, pending.input);
     // Browsing in a new login browser before new_credential does nothing the Run's own browser could not.
-    if (!signUp || run.executionReview === 'auto' || run.executionReview === 'yolo') return true;
+    if (!signUp || (!context.roomId && (run.executionReview === 'auto' || run.executionReview === 'yolo'))) return true;
     const ref = signUpRef(signUp.host);
     const answered = run.actionApproval;
     if (answered?.status === 'approved' && answered.ref === ref && answered.idempotencyKey === pending.idempotencyKey) return true;
+    const room = await this.roomTitle(run, context);
     await this.repository.mutate(run.id, current => {
       if (!still(current)) return;
-      const reason = signUpReason(signUp, signUpCaution(current));
+      const reason = signUpReason(signUp, signUpCaution(current), room);
       current.actionApproval = { status: 'pending', kind: 'tool', ref, taskId: pending.taskId, idempotencyKey: pending.idempotencyKey, inputHash: digest(pending.input ?? null), reason, requestedAt: now() };
       current.status = 'needs_approval';
       event(current, 'action.approval_requested', { taskId: pending.taskId, ref, idempotencyKey: pending.idempotencyKey, rule: 'sign_up', reason });
