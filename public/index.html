@@ -349,6 +349,7 @@
 <span class="group-head-actions">
 <button id="channel-board-open" type="button" class="quiet-button">任务板</button>
 <button id="channel-memory-open" type="button" class="quiet-button">频道记忆</button>
+<button id="channel-credentials-open" type="button" class="quiet-button">频道凭据</button>
 <button id="channel-studio-open" type="button" class="quiet-button">工作室</button>
 <button id="channel-digest-open" type="button" class="quiet-button">复盘</button>
 <button id="channel-teach-open" type="button" class="quiet-button">带教</button>
@@ -389,6 +390,14 @@
 <button id="channel-board-more" type="button" class="quiet-button" hidden>继续读</button>
 <div id="channel-board-failures" class="muted"></div>
 <div id="channel-board-columns"></div>
+</section>
+<section id="channel-credentials" hidden>
+<div class="group-head">
+<h3>频道凭据</h3>
+<button id="channel-credentials-close" type="button" class="quiet-button">收起</button>
+</div>
+<p class="muted">这些登录和 API Key 属于这个频道，只在群里交出去的任务里用，现在只有群主的 Bot 用得上。群主和编辑可以加、改、删；第一次用由群主允许。群里的人看得到名字和网站，看不到用户名和值。</p>
+<div id="channel-credentials-body"></div>
 </section>
 <section id="channel-memory" hidden>
 <div class="group-head">

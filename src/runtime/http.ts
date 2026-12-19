@@ -684,7 +684,7 @@ export function buildApp(options: Options) {
       // A tenant owner never acquires installation operator privileges.
       const operatorRoute = route === '/metrics' || /^\/api\/(?:skills|agents|knowledge)(?:\/|$)/.test(route) || route === '/api/brain/semantic-reindex' || route === '/api/admin/reconcile' || route.startsWith('/api/admin/change-audit/');
       if ((route === '/api/bot-dialogues' || route.includes('/dialogue') || route.endsWith('/deliver')) && !principal.roles.includes('owner')) return reply.code(403).send({ error: 'Resource owner role required' });
-      if ((route.startsWith('/api/memories') || route.startsWith('/api/credentials') || route === '/api/bots' || route === '/api/bots/:id' || route.startsWith('/api/bots/:id/open') || route === '/api/open-bots' || route.startsWith('/api/chats') || route.startsWith('/api/members') || route.startsWith('/api/people/')) && !principal.roles.includes('owner')) return reply.code(403).send({ error: 'Resource owner role required' });
+      if ((route.startsWith('/api/memories') || route.startsWith('/api/credentials') || route === '/api/rooms/:id/credentials' || route === '/api/bots' || route === '/api/bots/:id' || route.startsWith('/api/bots/:id/open') || route === '/api/open-bots' || route.startsWith('/api/chats') || route.startsWith('/api/members') || route.startsWith('/api/people/')) && !principal.roles.includes('owner')) return reply.code(403).send({ error: 'Resource owner role required' });
       if (operatorRoute && !principal.roles.includes('operator')) return reply.code(403).send({ error: 'Installation operator role required' });
       // Installation-wide operator views read as the system; every other principal reads as its tenant.
       if (!operatorRoute) request.aeeisDbTenant = principal.tenantId;
@@ -1446,6 +1446,18 @@ export function buildApp(options: Options) {
     try { return { rooms: await vault().rooms(conversationScope(request)) }; }
     catch (error) { return credentialFailure(reply, error); }
   });
+  // §7.2: 「频道凭据」. Everyone in the group sees names and sites; its owner and editors manage. Changing one goes through
+  // the same /api/credentials/:id routes as a person's own: the vault decides by who owns it.
+  app.get<{ Params: { id: string } }>('/api/rooms/:id/credentials', async (request, reply) => {
+    const setup = options.credentials;
+    if (!setup || !('vault' in setup)) return { enabled: false, reason: setup ? setup.disabledReason : '密码库没开', credentials: [] };
+    try { return { enabled: true, ...await setup.vault.listRoom(conversationScope(request), request.params.id) }; }
+    catch (error) { return credentialFailure(reply, error); }
+  });
+  app.post<{ Params: { id: string } }>('/api/rooms/:id/credentials', { bodyLimit: 64 * 1024 }, async (request, reply) => {
+    try { return reply.code(201).send(await vault().createInRoom(conversationScope(request), request.params.id, request.body)); }
+    catch (error) { return credentialFailure(reply, error); }
+  });
   app.post('/api/credentials', { bodyLimit: 64 * 1024 }, async (request, reply) => {
     try { return reply.code(201).send(await vault().create(conversationScope(request), request.body)); }
     catch (error) { return credentialFailure(reply, error); }
@@ -1474,7 +1486,12 @@ export function buildApp(options: Options) {
   app.get<{ Params: { id: string } }>('/api/credentials/:id/uses', async (request, reply) => {
     try {
       const query = z.object({ limit: z.coerce.number().int().min(1).max(200).optional() }).strict().parse(request.query ?? {});
-      return { uses: await vault().uses(conversationScope(request), request.params.id, query.limit) };
+      const scope = conversationScope(request);
+      const uses = await vault().uses(scope, request.params.id, query.limit);
+      // A group's credential is changed by several people: name the others.
+      const others = [...new Set(uses.map(use => use.actor))].filter(actor => !actor.startsWith('bot:') && actor !== 'aeeis' && actor !== scope.owner);
+      const people = Object.fromEntries((await Promise.all(others.map(async id => [id, await personName(id, scope.tenantId).catch(() => undefined)] as const))).filter(([, name]) => name));
+      return { uses, ...(others.length ? { people } : {}) };
     } catch (error) { return credentialFailure(reply, error); }
   });
   app.get<{ Params: { id: string } }>('/api/credentials/:id/grants', async (request, reply) => {
@@ -1695,7 +1712,15 @@ export function buildApp(options: Options) {
   });
   app.delete<{ Params: { id: string; principalId: string } }>('/api/rooms/:id/members/:principalId', async request => {
     if (!options.domain) throw new Error('Goal service is not configured');
-    const principal = principalOf(request); return options.domain.revokeRoomMember(request.params.id, request.params.principalId, principal.id, principal.tenantId);
+    const principal = principalOf(request);
+    const removed = await options.domain.revokeRoomMember(request.params.id, request.params.principalId, principal.id, principal.tenantId);
+    // Credential vault §7: what the Bot was allowed in this group ends with it. The vault also refuses a Bot that is not
+    // in the group, so a failure here only matters if the Bot is put back: say so in the log, the removal stands.
+    if (options.credentials && 'vault' in options.credentials && removed.principalId.startsWith('bot_')) {
+      await options.credentials.vault.botLeft(principal.tenantId, request.params.id, removed.principalId, principal.id)
+        .catch(error => console.error('AEEIS credential permissions of a removed Bot were not revoked', request.params.id, removed.principalId, error instanceof Error ? error.message : error));
+    }
+    return removed;
   });
   app.post<{ Params: { id: string } }>('/api/rooms/:id/context-manifests', async request => {
     if (!options.domain) throw new Conflict('Goal service is not configured');
@@ -1873,6 +1898,13 @@ export function buildApp(options: Options) {
       if (!limited || Date.now() - Date.parse(limited.at) > 60 * 60_000) continue;
       messages.push({ kind: 'credential_limit', key: `credential-limit:${credential.id}:${limited.at}`, url: `/runs/${limited.runId}`, title: `「${clip(credential.label, 40)}」这一小时登录太多次`,
         body: 'Bot 又要填密码，被拒绝了。很多网站会因为反复登录锁账号；看看这个 Run 为什么一直在登录。' });
+    }
+    // §7.2: a group's own credential tells its owner and editors. Only the owner can open the Run.
+    if (pushVault) for (const { credential, roomId, isOwner } of await pushVault.limitedInRooms({ owner: scope.owner, tenantId: scope.tenantId })) {
+      const limited = credential.fillLimited;
+      if (!limited || Date.now() - Date.parse(limited.at) > 60 * 60_000) continue;
+      messages.push({ kind: 'credential_limit', key: `credential-limit:${credential.id}:${limited.at}`, url: isOwner ? `/runs/${limited.runId}` : `/#room=${encodeURIComponent(roomId)}`, title: `频道凭据「${clip(credential.label, 40)}」这一小时登录太多次`,
+        body: 'Bot 又要填密码，被拒绝了。很多网站会因为反复登录锁账号；群主可以看看是哪个 Run 一直在登录。' });
     }
     if (channelBoard) for (const hold of await channelBoard.holdings(scope.owner, scope.tenantId)) {
       if (!hold.blocked) continue;

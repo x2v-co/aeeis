@@ -198,8 +198,8 @@ export interface RemovalTargets {
   memoryProposals?: Partial<PersonPurge>;
   /** Stage 5c: when memories were used (ids and times). */
   memoryUsage?: Partial<PersonPurge>;
-  /** Credential vault stage 6a: the person's own credentials, their saved logins, grants and uses. */
-  credentials?: Partial<PersonPurge>;
+  /** Credential vault: the person's own credentials, their saved logins, grants and uses; and those of the rooms deleted with them. */
+  credentials?: Partial<PersonPurge> & { purgeRooms?(tenantId: string, roomIds: readonly string[], limit: number): Promise<number> };
   /** Brain is one row for the whole installation: claims leave through the state's own compare-and-swap save. */
   brain?: { forget(scope: PersonScope): Promise<number> };
   brainEmbeddings?: Partial<PersonPurge>;
@@ -307,7 +307,15 @@ export function removalSteps(targets: RemovalTargets): RemovalStep[] {
     purge('personalMemories', 'aeeis_personal_memories', 'tenant_id + owner (their Bots\' memories carry the same owner)', targets.personalMemories),
     purge('memoryProposals', 'aeeis_memory_proposals', 'tenant_id + owner', targets.memoryProposals),
     purge('memoryUsage', 'aeeis_memory_usage', 'tenant_id + owner', targets.memoryUsage),
-    purge('credentials', 'aeeis_credentials, aeeis_credential_sessions, aeeis_credential_grants, aeeis_credential_uses', "tenant_id + owner_id where owner_kind = 'user'; each credential's saved logins, grants and uses by credential_id; then uses by owner_id (credentials deleted earlier)", targets.credentials),
+    // One step for both: a new step would shift the numbers a job already under way is counting by.
+    { key: 'credentials', tables: 'aeeis_credentials, aeeis_credential_sessions, aeeis_credential_grants, aeeis_credential_uses',
+      by: "tenant_id + owner_id where owner_kind = 'user'; each credential's saved logins, grants and uses by credential_id; then uses by owner_id (credentials deleted earlier); then the same for owner_kind = 'channel' and their own rooms being deleted",
+      run: async (job, limit) => {
+        const target = targets.credentials;
+        if (!target) return 0;
+        if (!target.purgePerson || !target.purgeRooms) throw new Error('credentials: this store cannot delete a person');
+        return await target.purgePerson(scopeOf(job), limit) || target.purgeRooms(job.tenantId, job.ownRoomIds ?? [], limit);
+      } },
     { key: 'brain', tables: 'aeeis_brain_state (row id=1, edited, not deleted)', by: 'claims: tenantId + owner; grants: tenantId + owner or subject; access log: tenantId + owner or actor',
       run: async job => targets.brain ? targets.brain.forget(scopeOf(job)) : 0 },
     purge('brainEmbeddings', 'aeeis_brain_embeddings', 'tenant_id + owner', targets.brainEmbeddings),

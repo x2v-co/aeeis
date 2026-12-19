@@ -3242,8 +3242,8 @@ export class AgentEngine {
         // Only what this Run has the tools for: logins need the browser, API keys a shell or Python.
         listed = listed.filter(item => item.kind === 'api_key' ? keys : logins);
         const apiKeys = listed.filter(item => item.kind === 'api_key');
-        const result = { credentials: listed.filter(item => item.kind !== 'api_key').map(item => ({ id: item.id, name: item.label, sites: item.origins, ...(item.usernameHint ? { username: item.usernameHint } : {}), hasTotp: item.hasTotp })),
-          ...(apiKeys.length ? { keys: apiKeys.map(item => ({ id: item.id, name: item.label, host: item.origins[0] ? new URL(item.origins[0]).host : '', url: `${KEY_BASE_URL}${item.id}`, changes: Boolean(item.changes),
+        const result = { credentials: listed.filter(item => item.kind !== 'api_key').map(item => ({ id: item.id, name: item.label, ...(item.group ? { group: true } : {}), sites: item.origins, ...(item.usernameHint ? { username: item.usernameHint } : {}), hasTotp: item.hasTotp })),
+          ...(apiKeys.length ? { keys: apiKeys.map(item => ({ id: item.id, name: item.label, ...(item.group ? { group: true } : {}), host: item.origins[0] ? new URL(item.origins[0]).host : '', url: `${KEY_BASE_URL}${item.id}`, changes: Boolean(item.changes),
             ...(item.git ? { git: { host: new URL(item.git.host).host, repos: item.git.repos.map(repo => ({ repo, url: gitUrl(item.id, repo) })) } } : {}),
             ...(item.passTypes?.length ? { passTypes: item.passTypes } : {}) })) } : {}),
           note: `Use a login's id as "session" in a browser call${apiKeys.length ? ', and a key\'s id in "keys" of a shell or python call' : ''}. Values are never shown.`, ...(listed.length ? {} : { found: 'no saved logins this Run may use' }) };

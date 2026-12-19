@@ -351,6 +351,27 @@ describe('removing a member (§5): the deletion', () => {
     await expect(w.removals.undo(carol, 'alice')).rejects.toThrow(/不能撤回/);
   });
 
+  it('deletes the credentials of rooms deleted with the person, and leaves those of a group handed on (credential vault §7.2)', async () => {
+    const credentialStore = new InMemoryCredentialStore(vaultCipher(randomBytes(32)));
+    let owner = 'alice';
+    const vault = new CredentialVault(credentialStore, { ownedBotIds: async () => [], groupRoom: async () => ({ title: '群', owner, active: true, people: [], bots: [] }) });
+    const w = await world({ credentials: vault });
+    const value = { label: 'GitHub', origins: ['https://github.com'], username: 'team@example.com', password: 'Sup3r-Secret-Pa55' };
+    const step = w.removals.steps.find(item => item.key === 'credentials')!;
+    expect(step.by).toContain("owner_kind = 'channel'");
+    const alone = await vault.createInRoom({ tenantId: T, owner }, 'room_alone', value);
+    const handed = await vault.createInRoom({ tenantId: T, owner }, 'room_handed', value);
+    await vault.create({ tenantId: T, owner }, value);
+    const { removalSteps } = await import('../src/member-removal.js');
+    const purge = removalSteps({ credentials: vault }).find(item => item.key === 'credentials')!;
+    const job = { tenantId: T, principalId: 'alice', ownRoomIds: ['room_alone'] } as Parameters<typeof purge.run>[0];
+    for (let n = 0; await purge.run(job, 10); n += 1) expect(n).toBeLessThan(6);
+    expect(await credentialStore.get(T, alone.id)).toBeUndefined();
+    expect(await credentialStore.list(T, 'user', 'alice')).toEqual([]);
+    owner = 'carol';
+    expect((await vault.listRoom({ tenantId: T, owner }, 'room_handed')).credentials.map(item => item.id)).toEqual([handed.id]);
+  });
+
   it('freezes the person\'s saved logins at 「移出」, says how many, and 「撤回移出」 thaws them (credential vault §7)', async () => {
     const credentialStore = new InMemoryCredentialStore(vaultCipher(randomBytes(32)));
     const vault = new CredentialVault(credentialStore, { ownedBotIds: async scope => scope.owner === 'alice' ? ['bot-a'] : ['bot-b'] });

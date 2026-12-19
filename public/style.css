@@ -1442,9 +1442,9 @@ button.bot-group-label { color: var(--muted); font-size: 12px; cursor: pointer; 
 .group-run-card strong, .group-run-card small { display: block; }
 .group-run-card small { font-size: 12px; white-space: pre-wrap; }
 .group-run-card button { justify-self: start; margin-top: 4px; }
-#channel-board, #channel-task, #channel-memory, #channel-bot, #channel-studio, #channel-digest, #channel-teach { display: grid; gap: 8px; }
-#channel-memory, #channel-bot, #channel-studio, #channel-digest, #channel-teach { padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); }
-#channel-memory h3, #channel-bot h3, #channel-studio h3, #channel-digest h3, #channel-teach h3 { margin: 0; font-size: 14px; }
+#channel-board, #channel-task, #channel-memory, #channel-credentials, #channel-bot, #channel-studio, #channel-digest, #channel-teach { display: grid; gap: 8px; }
+#channel-memory, #channel-credentials, #channel-bot, #channel-studio, #channel-digest, #channel-teach { padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); }
+#channel-memory h3, #channel-credentials h3, #channel-bot h3, #channel-studio h3, #channel-digest h3, #channel-teach h3 { margin: 0; font-size: 14px; }
 .studio-toolbar, .studio-replay { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .studio-floor { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .studio-seat { display: grid; align-content: start; gap: 8px; }
@@ -1524,7 +1524,7 @@ body.board-dragging, body.board-dragging * { cursor: grabbing !important; user-s
   body.gb.group-open #group-composer { position: sticky; bottom: 0; z-index: 2; padding-top: 8px; background: var(--surface, #fff); }
   .group-run-card { max-width: none; }
   #channel-studio-stage { display: none; }
-  .group-run-card button, #channel-task-body button, #channel-memory button, #channel-bot-body button, #channel-studio button, #channel-digest button, #channel-teach button, .attention-item, .attention-quick-action, [data-earlier-messages] {
+  .group-run-card button, #channel-task-body button, #channel-memory button, #channel-credentials button, #channel-bot-body button, #channel-studio button, #channel-digest button, #channel-teach button, .attention-item, .attention-quick-action, [data-earlier-messages] {
     min-height: 44px;
   }
   .attention-item { width: 100%; }
