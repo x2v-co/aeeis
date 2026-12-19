@@ -280,9 +280,11 @@ describe('API keys in the engine (§6)', () => {
     const tools: ToolGateway = { inputProblem: () => options.problemAlways || problems-- > 0 ? options.problemOnce : undefined, listTools: async () => (options.tools ?? ['shell']).map(id => ({ id, version: '3', capabilities: ['network', 'write'], inputSchema: {}, outputSchema: {} })), invoke };
     const prompts: string[] = [];
     const reviews: ModelRequest[] = [];
+    const plans: string[] = [];
     const complete = vi.fn(async (request: ModelRequest) => {
       const input = request.input as any;
       if (request.system.includes('You review one external side effect')) { reviews.push(request); return { value: { allow: true, reason: 'Reading the API is the step' } }; }
+      if (request.system.includes('Plan a real deliverable')) plans.push(request.system);
       if (request.system.includes('Plan a real deliverable')) return { value: { summary: 'Call it', nodes: [{ id: 'call', title: 'Call', instruction: 'Call the API', dependsOn: [] }] } };
       if (request.system.includes('Independently review')) return { value: { verdict: 'accepted', summary: 'Checked' } };
       prompts.push(request.system);
@@ -305,7 +307,7 @@ describe('API keys in the engine (§6)', () => {
       return (await repository.get(id)).status;
     };
     const create = () => engine.create({ goal: 'Call GitHub', allowedTools: options.tools ?? ['shell'], materials: [{ title: 'T', source: 'user-input', content: 'Call it' }], ...(options.autoReview ? { executionReview: 'auto' } : { actionPolicy: { allow: options.tools ?? ['shell'] } }), credentials: { botId: 'bot_1', ...(options.room ? { roomId: options.room } : {}) } } as any);
-    return { vault, repository, engine, invoke, prompts, reviews, settle, create };
+    return { vault, repository, engine, invoke, prompts, plans, reviews, settle, create };
   }
   const listing = (run: any) => run.steps.flatMap((step: any) => step.observations).find((item: any) => item.tool === 'credentials.list').result;
 
@@ -393,6 +395,18 @@ describe('API keys in the engine (§6)', () => {
     const ended = await h.repository.get(run.id);
     expect(ended.events.filter(item => item.type === 'action.approval_requested')).toHaveLength(0);
     expect(h.invoke).not.toHaveBeenCalled();
+  });
+
+  it('tells the planner which credentials its steps can use, and only those', async () => {
+    const h = keyHarness([KEY_A]);
+    await h.settle((await h.create()).id);
+    expect(h.plans[0]).toContain('"name":"GitHub 只读"');
+    expect(h.plans[0]).toContain('credentials.list');
+    // No browser in this Run: the website login is not something a step can use.
+    expect(h.plans[0]).not.toContain('GitHub 工作号');
+    const none = keyHarness([], { tools: ['web-search'] });
+    await none.settle((await none.create()).id);
+    expect(none.plans[0]).not.toContain('Saved credentials:');
   });
 
   it('tells a Run without the tool which saved credentials it cannot use, and what the owner can do', async () => {
