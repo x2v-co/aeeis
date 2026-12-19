@@ -307,10 +307,12 @@ describe('a command calls a service through the relay (§6)', () => {
       if (request.url === '/small') return json(response, { ok: true });
       response.writeHead(200, { 'content-type': 'text/plain' });
       const line = `${'word '.repeat(13000)}\n`; const more = () => { while (!response.destroyed && response.write(line)); }; response.on('drain', more); more();
-    }, {}, 'key_relay.CLIENT_SECONDS = 1\nhost.KEY_CALLS = 1');
+    }, {}, 'key_relay.CLIENT_SECONDS = 3\nhost.KEY_CALLS = 1');
     // Straight to the credential host, as a proxy that no longer reads.
     const stuck = netConnect(way.hostPort, '127.0.0.1'); stuck.on('error', () => undefined); cleanup.push(() => stuck.destroy()); stuck.pause();
     stuck.write(`GET /key/${way.id}/endless HTTP/1.1\r\nHost: x\r\nX-Aeeis-Run-Pass: ${way.pass}\r\n\r\n`);
+    // It holds the only place from here on; asked for earlier, a small one could take it and the stuck one be refused.
+    await vi.waitFor(() => expect(way.seen.some(item => item.url === '/endless')).toBe(true), { timeout: 10_000 });
     const small = () => send(way.hostPort, 'GET', `/key/${way.id}/small`, { 'x-aeeis-run-pass': way.pass });
     await vi.waitFor(async () => expect((await small()).status).toBe(429), { timeout: 5000 });
     await vi.waitFor(async () => expect((await small()).status).toBe(200), { timeout: 15_000, interval: 200 });
