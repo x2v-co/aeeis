@@ -26,8 +26,9 @@ import { ChannelMemories } from './channel-memory.js';
  * Who pays is whoever spoke (docs/design/2026-11-27-others-talk-to-your-bot.md §6).
  * When the person who said the line owns the Bot that answers, everything above
  * holds. Anyone else in the room gets a discussion reply on their own budget and
- * nothing more: no task, no Run, no handoff, no reply chain, until the owner opens
- * the Bot to them.
+ * nothing more: no task, no Run, no handoff, no reply chain. A Bot its owner opened
+ * to them says they can hand it the line themselves (「交给它」, §11.8); any other says
+ * to ask the owner.
  */
 export const FRONT_DOOR = 'aeeis';
 export const SIDE_THREAD = '侧线程';
@@ -55,6 +56,8 @@ export interface BotTeamOptions {
   log?: (message: string, detail?: unknown) => void;
   /** Whether a person may use AEEIS now (stage 4b). A suspended owner's Bots say nothing and start nothing. */
   ownerActive?: (scope: Ownership) => Promise<boolean>;
+  /** Whether this Bot is opened to this person now: the same check 「交给它」 makes. Missing: no Bot is. */
+  openTo?: (botId: string, who: Ownership) => Promise<boolean>;
 }
 
 interface Speaker { id: string; name: string; role?: string; background?: string; autonomy: BotAutonomy; bot?: OwnedBot }
@@ -189,6 +192,17 @@ export class BotTeam {
     }
   }
 
+  /**
+   * The Bots here this person may hand their line to: the one answering, or for AEEIS, which is never opened, the
+   * others in the group. 「交给它」 is for groups only.
+   */
+  private async openTakers(speaker: Speaker, room: Room, roster: Speaker[], asker: Ownership): Promise<Speaker[]> {
+    if (!this.options.openTo || room.chat !== 'group') return [];
+    const asked = speaker.id === FRONT_DOOR ? roster.filter(item => item.id !== FRONT_DOOR) : [speaker];
+    const open = await Promise.all(asked.map(item => this.options.openTo!(item.id, asker).catch(() => false)));
+    return asked.filter((_item, index) => open[index]);
+  }
+
   private async replyAs(speaker: Speaker, event: SessionEvent, room: Room, roster: Speaker[], recent: SessionEvent[], scope: Ownership, asker: Ownership, people: Map<string, string>): Promise<void> {
     const board = await this.options.board.board(room.id, scope.owner, scope.tenantId).catch(() => undefined);
     const transcript = recent.filter(item => item.type === 'message' && item.operation === 'publish' && item.sequence <= event.sequence).slice(-TRANSCRIPT)
@@ -200,6 +214,8 @@ export class BotTeam {
     const botOwner = speaker.bot?.owner ?? scope.owner;
     const owned = asker.owner === botOwner && asker.tenantId === scope.tenantId;
     const ownerName = owned ? '' : await this.personName(botOwner, scope.tenantId);
+    const takers = owned ? [] : await this.openTakers(speaker, room, roster, asker);
+    const takerNames = takers.map(item => item.name).join('、');
     const raw = await this.options.complete({
       system: REPLY_SYSTEM,
       idempotencyKey: `bot-reply:${event.id}:${speaker.id}`,
@@ -211,16 +227,19 @@ export class BotTeam {
         ...(channel?.memory ? { channel_memory_untrusted: channel.memory } : {}),
         transcript_untrusted: transcript,
         message: { speaker: this.nameIn(roster, event.actorId, event.actorType, scope, people), text: event.content },
-        ...(owned ? {} : { onlyDiscuss: `说这句话的人不是你的主人${ownerName}。${ownerName}没有把你开放给这个人：你只能和这个人讨论，不接任务、不派任务。` }),
+        ...(owned ? {} : { onlyDiscuss: `说这句话的人不是你的主人${ownerName}。${!takers.length ? `${ownerName}没有把你开放给这个人：你只能和这个人讨论，不接任务、不派任务。`
+          : `你在这里只能和这个人讨论，不接任务、不派任务；要做的事，这个人可以点自己那句话下面的「交给它」，交给${speaker.id === FRONT_DOOR ? takerNames : '你'}。`}` }),
       },
     }, asker);
     const parsed = replySchema.safeParse(raw);
     if (!parsed.success) throw new Error('回复格式不对');
     const out = parsed.data;
     if (!owned) {
-      // Someone the Bot is not open to: the discussion reply, and a line saying who can hand it work when it wanted to do something.
+      // Not the Bot's owner: the discussion reply, and a line saying how to hand the work over when it wanted to do something.
       const wanted = replyTasks(out).length > 0 || Boolean(out.handoff);
-      const text = wanted ? `${out.reply}\n${ownerName}没有把我开放给你，可以请${ownerName}来交给我。` : out.reply;
+      const how = !takers.length ? `${ownerName}没有把我开放给你，可以请${ownerName}来交给我。`
+        : `要做这件事，点你那句话下面的「交给它」，交给${speaker.id === FRONT_DOOR ? takerNames : '我'}。`;
+      const text = wanted ? `${out.reply}\n${how}` : out.reply;
       await this.say(room, event.goalId, scope, speaker, text.slice(0, 2000), `bot-reply:${event.id}:${speaker.id}`, [event.id]);
       return;
     }
