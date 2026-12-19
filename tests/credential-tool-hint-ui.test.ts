@@ -4,8 +4,11 @@ import { dom, response, ownedBot, fixture, harness, start, doc, el, ready } from
 /** Credential vault §6.1: a message naming a saved key or login gets an offer to bring the tool it needs, for that message only. */
 const credential = (over: Record<string, unknown> = {}) => ({ id: `cred_${'a'.repeat(32)}`, label: 'GitHub 测试', kind: 'api_key', apiKey: { header: 'Authorization', bearer: true, changes: false }, origins: ['https://api.github.com'], auxiliaryHosts: [], status: 'active',
   policy: { bots: [], rooms: [], approval: 'first_use', blockedPaths: [] }, usernameHint: '', hasTotp: false, createdAt: '2026-12-17T08:00:00Z', updatedAt: '2026-12-17T08:00:00Z', ...over });
-async function open(credentials: unknown[], tools = ['web-search', 'shell', 'browser']) {
-  const h = harness(fixture('bot'), { owned: true, model: true, handler: (url: string) => url === '/api/credentials' ? response({ enabled: true, credentials })
+async function open(credentials: unknown[], tools = ['web-search', 'shell', 'browser'], group?: Record<string, unknown>) {
+  const view = fixture('bot');
+  if (group) Object.assign(view.tasks[0]!, { roomId: 'room_a' });
+  const h = harness(view, { owned: true, model: true, handler: (url: string) => url === '/api/credentials' ? response({ enabled: true, credentials })
+    : url === '/api/rooms/room_a/credentials' ? response({ enabled: true, canManage: true, canApprove: true, archived: false, bots: [{ id: ownedBot.id, name: 'x' }], credentials: [], ...group })
     : url === '/api/tools' ? response({ tools: tools.map(id => ({ id })), defaultAllowedTools: ['web-search@1'] }) : undefined });
   start(h.fetch, { local: { 'aeeis.bot': ownedBot.id } });
   await ready();
@@ -72,5 +75,50 @@ describe('a message that needs a tool the chat does not give', () => {
     const tools = el<HTMLInputElement>('allowed-tools'); tools.value = 'web-search@1, shell@3'; tools.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
     expect(hint().hidden).toBe(true);
     expect(doc().querySelectorAll('#conversation-tool-hint button')).toHaveLength(0);
+  });
+
+  const target = (id: string) => { const select = el<HTMLSelectElement>('conversation-target'); select.value = id; select.dispatchEvent(new dom.window.Event('change', { bubbles: true })); };
+  const asked = (h: Awaited<ReturnType<typeof open>>, url: string) => h.fetch.mock.calls.filter((call: any[]) => String(call[0]).endsWith(url)).length;
+  const shared = (over: Record<string, unknown> = {}) => credential({ id: `cred_${'b'.repeat(32)}`, label: '群 GitHub', ...over });
+
+  it('offers the tool for a key of the group the task came from, by that key’s name (§7.2)', async () => {
+    // One's own key has the same host, and is not opened to the group: the Run could not use it.
+    const h = await open([credential()], undefined, { credentials: [shared()] });
+    // The words first, then the task.
+    target('__new');
+    type('GET https://api.github.com/user');
+    await vi.waitFor(() => expect(hint().textContent).toContain('用「GitHub 测试」要 shell'));
+    expect(asked(h, '/rooms/room_a/credentials')).toBe(0);
+    target('task_a');
+    await vi.waitFor(() => expect(hint().textContent).toContain('用「群 GitHub」要 shell'));
+    expect(hint().textContent).not.toContain('GitHub 测试');
+    type('GET https://api.github.com/user 。');
+    expect(asked(h, '/rooms/room_a/credentials')).toBe(1);
+    hint().querySelector('button')!.click();
+    send();
+    await vi.waitFor(() => expect(h.posts.some(post => post.url.endsWith('/messages'))).toBe(true));
+    expect(h.posts.find(post => post.url.endsWith('/messages'))!.body).toMatchObject({ taskIds: ['task_a'], runOptions: { allowedTools: ['web-search@1', 'shell'] } });
+  });
+
+  it('offers the browser for a login of the group, and a key of one’s own opened to it', async () => {
+    await open([credential({ policy: { bots: [], rooms: ['room_a'], approval: 'first_use', blockedPaths: [] } })], undefined, { credentials: [shared({ kind: 'login', apiKey: undefined, label: '群账号', origins: ['https://cn.toolkit.fun'] })] });
+    target('task_a');
+    type('登录 cn.toolkit.fun，再用 GitHub 测试');
+    await vi.waitFor(() => expect(hint().textContent).toContain('用「群账号」要 browser'));
+    await vi.waitFor(() => expect(hint().textContent).toContain('用「GitHub 测试」要 shell'));
+  });
+
+  it.each([
+    ['one’s own key is not opened to the group', [credential()], {}],
+    ['the group is archived', [], { archived: true, credentials: [shared()] }],
+    ['the Bot is not among the group owner’s Bots in it', [], { bots: [{ id: 'bot_other', name: 'x' }], credentials: [shared()] }],
+  ] as const)('says nothing for a group’s task when %s', async (_name, own, group) => {
+    const h = await open([...own], undefined, group);
+    target('task_a');
+    type('GET https://api.github.com/user');
+    await vi.waitFor(() => { expect(asked(h, '/rooms/room_a/credentials')).toBe(1); expect(asked(h, '/api/credentials')).toBeGreaterThan(0); });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    type('GET https://api.github.com/user 。');
+    expect(hint().hidden).toBe(true);
   });
 });

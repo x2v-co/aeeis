@@ -118,7 +118,7 @@ type ProjectPulseArtifact = {
   nextActions: ProjectPulseItem[];
   unknowns: ProjectPulseItem[];
 };
-interface ConversationTaskView { column?: string; autoColumn?: string; id: string; threadId: string; title: string; createdAt?: string; latestRunId?: string; runId?: string; pendingMessageId?: string; priority?: number; status: string; memory?: { originals: number; activeSummaries: number }; pendingApproval?: { planVersion: number; planHash: string; summary: string }; pendingQuestion?: { text: string }; takenOver?: { at: string }; pendingAction?: { kind: 'tool' | 'agent'; ref: string; reason: string; idempotencyKey: string; step?: string }; pendingHumanStep?: HumanStepView; putDown?: true; handoff?: TaskHandoffView; machine?: { state: 'absent' | 'present' | 'released' | 'unknown'; ready: boolean }; execution?: { steps: Array<{ title: string; state: 'done' | 'current' | 'waiting' }>; evidence?: string[] }; failure?: string }
+interface ConversationTaskView { /** The group it was handed over or proposed in: its Runs use that group's credentials (§7.2). */ roomId?: string; column?: string; autoColumn?: string; id: string; threadId: string; title: string; createdAt?: string; latestRunId?: string; runId?: string; pendingMessageId?: string; priority?: number; status: string; memory?: { originals: number; activeSummaries: number }; pendingApproval?: { planVersion: number; planHash: string; summary: string }; pendingQuestion?: { text: string }; takenOver?: { at: string }; pendingAction?: { kind: 'tool' | 'agent'; ref: string; reason: string; idempotencyKey: string; step?: string }; pendingHumanStep?: HumanStepView; putDown?: true; handoff?: TaskHandoffView; machine?: { state: 'absent' | 'present' | 'released' | 'unknown'; ready: boolean }; execution?: { steps: Array<{ title: string; state: 'done' | 'current' | 'waiting' }>; evidence?: string[] }; failure?: string }
 interface ConversationReply { text: string; artifactId: string; truncated?: true; partial?: true; pullRequest?: { number: number; url: string } }
 interface TaskHandoffView { offerId: string; from: string; to: string; toName: string; note?: string; state: 'suggested' | 'negotiating' | 'accepted' | 'declined' | 'blocked'; at: string; reason?: string; receiver?: { conversationId: string; taskId: string } }
 /** One line for a task's handoff to another Bot, in the owner's words. */
@@ -2774,7 +2774,7 @@ function button(label: string, action: () => Promise<void>): HTMLButtonElement {
   return b;
 }
 function resetConversation(clearStorage = true): void {
-  onceTools = undefined; savedCredentials = { at: 0, list: [] };
+  onceTools = undefined; savedCredentials = { at: 0, list: [] }; groupCredentials = undefined;
   conversationEpoch++; conversation = undefined; conversationList = []; conversationAttempt = undefined;
   conversationReplyId = undefined; conversationCorrectionId = undefined; conversationBusy = false; conversationRefreshing = false; conversationNeedsRefresh = false; conversationRenderSignature = '';
   $('conversation-messages').replaceChildren(); $('conversation-tasks').replaceChildren();
@@ -10531,6 +10531,8 @@ function currentPlanningDecision(goal = conversationExecutionGoal(), extraTools 
  * stay the owner's choice, so a message that names one gets an offer to bring the tool along, for that message only.
  */
 let savedCredentials: { at: number; list: CredentialRow[] } = { at: 0, list: [] };
+/** §7.2: the credentials of the group the message's task came from, those this Bot can use there. */
+let groupCredentials: { roomId: string; agent: string; at: number; list: CredentialRow[] } | undefined;
 let onceTools: { conversationId: string; tools: string[] } | undefined;
 function onceToolsHere(): string[] {
   return conversation && onceTools?.conversationId === conversation.id && rosterView() === 'bot' && !selectedWorkGrant() ? onceTools.tools : [];
@@ -10546,6 +10548,25 @@ function readSavedCredentials(): void {
     syncToolHint();
   }).catch(() => { savedCredentials.list = []; });
 }
+/** The same for the group of the task the message goes to. Only its owner's Bots in it can use them, and none once it is archived. */
+function readGroupCredentials(): void {
+  const roomId = conversationTargetTask()?.roomId, agent = lifeAgent(conversation);
+  if (!roomId || rosterView() !== 'bot' || !conversation || conversation.botOwner) return;
+  const last = groupCredentials?.roomId === roomId && groupCredentials.agent === agent ? groupCredentials : undefined;
+  if (last && Date.now() - last.at < 60_000) return;
+  const reading = groupCredentials = { roomId, agent, at: Date.now(), list: last?.list ?? [] };
+  void api<{ enabled?: boolean; archived?: boolean; bots?: Array<{ id: string }>; credentials?: CredentialRow[] }>(`/rooms/${encodeURIComponent(roomId)}/credentials`).then(page => {
+    if (groupCredentials !== reading) return;
+    reading.list = page?.enabled && !page.archived && page.bots?.some(bot => bot.id === agent) && Array.isArray(page.credentials) ? page.credentials : [];
+    syncToolHint();
+  }).catch(() => { reading.list = []; });
+}
+/** What a Run of this message could use: in a group's task that group's, and one's own opened to it (§7.1); otherwise one's own. */
+function usableCredentials(): CredentialRow[] {
+  const roomId = conversationTargetTask()?.roomId;
+  if (!roomId) return savedCredentials.list;
+  return [...(groupCredentials?.roomId === roomId && groupCredentials.agent === lifeAgent(conversation) ? groupCredentials.list : []), ...savedCredentials.list.filter(credential => credential.policy.rooms.includes(roomId))];
+}
 /** The saved credentials this message names whose tool the chat would not give. */
 function missingCredentialTools(text: string): { tool: string; label: string }[] {
   const agent = lifeAgent(conversation);
@@ -10554,7 +10575,7 @@ function missingCredentialTools(text: string): { tool: string; label: string }[]
   const given = new Set(listedIds('allowed-tools').map(tool => tool.split('@')[0]));
   const said = text.toLowerCase();
   const found = new Map<string, string>();
-  for (const credential of savedCredentials.list) {
+  for (const credential of usableCredentials()) {
     if (credential.status !== 'active' || (credential.policy.bots.length && !credential.policy.bots.includes(agent))) continue;
     const isKey = credential.kind === 'api_key';
     const tools = isKey ? ['shell', 'python'] : ['browser'];
@@ -10570,7 +10591,10 @@ function syncToolHint(): void {
   if (!hint) return;
   const chosen = onceToolsHere();
   const usable = rosterView() === 'bot' && conversation && !conversation.botOwner && !selectedWorkGrant() && conversationSendIntent() === 'execute';
-  const missing = usable ? missingCredentialTools($<HTMLTextAreaElement>('conversation-text').value).filter(item => !chosen.includes(item.tool)) : [];
+  const text = $<HTMLTextAreaElement>('conversation-text').value;
+  // Here and not only while typing: the task can be picked after the words.
+  if (usable && text.trim()) readGroupCredentials();
+  const missing = usable ? missingCredentialTools(text).filter(item => !chosen.includes(item.tool)) : [];
   const signature = JSON.stringify([usable ? chosen : [], missing]);
   // Typing calls this for every letter: the buttons stay the same ones, so a click is never lost.
   if (hint.dataset.signature === signature) return;
