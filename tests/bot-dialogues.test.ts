@@ -278,6 +278,8 @@ describe('Bot dialogue canonical dataflow', () => {
       expect(original.route.taskIds).toEqual([]);
       expect(original.effectiveTaskIds).toEqual(correction.route.taskIds);
       expect(tasksOf(handed.json(), loose.id).map((task: any) => task.title)).toEqual(['下周的发布清单谁来对一下？']);
+      // The task keeps its group, so the Run it starts gets the group's memory and credentials (credential vault §7.2).
+      expect(view.tasks.find((task: any) => task.title === '下周的发布清单谁来对一下？').roomId).toBe(group.id);
       // Pressing it again returns the same task and writes nothing.
       const again = await deliver(loose.id, f.bot.id, 'handoff');
       expect(again.json().message.id).toBe(correction.id);

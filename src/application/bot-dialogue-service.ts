@@ -261,7 +261,10 @@ export class BotDialogueService {
       : { text: event.content.slice(0, 7000), expectedRevision: operation.state.revision,
         ...(kind === 'intake' ? { unassigned: true } : { newTask: { title } }),
         intent: 'discuss', focus: 'keep', ...(event.actorId !== scope.owner ? { speaker: { role: event.actorType === 'agent' ? 'agent' : 'person', id: event.actorId } } : {}) };
-    const result = await this.conversations.post(binding.conversationId, body, scope, followupHash(operation.operationKey), false, actor, { kind: 'channel', channel: 'room', externalEventId: event.id, receivedAt: event.createdAt });
+    // A line the room owner hands over is work of this group (credential vault §7.2): its Runs carry the group, so they get
+    // its channel memory and credentials. Someone else's borrowed Bot works in their own chat and brings nothing of it.
+    const groupRoomId = kind === 'handoff' && room.chat === 'group' && roomOwner === scope.owner ? roomId : undefined;
+    const result = await this.conversations.post(binding.conversationId, body, scope, followupHash(operation.operationKey), false, actor, { kind: 'channel', channel: 'room', externalEventId: event.id, receivedAt: event.createdAt }, groupRoomId);
     await this.store.withOwner(scope, () => this.store.operation({ ...operation, status: 'completed', targetId: result.message.id }));
     return result;
   }

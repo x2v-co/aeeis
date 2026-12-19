@@ -485,6 +485,10 @@ export interface CredentialStore {
   uses(tenantId: string, credentialId: string, limit: number): Promise<CredentialUse[]>;
   /** Member removal (§7): up to `limit` of the person's own credentials, with their saved logins, grants and uses; then the uses of credentials they deleted earlier. 0 when done. */
   purgePerson(scope: PersonScope, limit: number): Promise<number>;
+  /** The same for the credentials of groups that are being deleted (§7). */
+  purgeRooms(tenantId: string, roomIds: readonly string[], limit: number): Promise<number>;
+  /** The groups of the tenant that have any credential of their own. */
+  roomsWithCredentials(tenantId: string): Promise<string[]>;
   /** The newest saved login that has not expired at `now`, opened; undefined when there is none. */
   loadSession(tenantId: string, id: string, now: string): Promise<SavedLogin | undefined>;
   /**
@@ -606,19 +610,24 @@ export class InMemoryCredentialStore implements CredentialStore {
   async uses(tenantId: string, credentialId: string, limit: number): Promise<CredentialUse[]> {
     return this.useRows.map(row => row.use).filter(use => use.tenantId === tenantId && use.credentialId === credentialId).reverse().slice(0, limit).map(use => ({ ...use }));
   }
-  purgePerson(scope: PersonScope, limit: number): Promise<number> {
+  purgePerson(scope: PersonScope, limit: number): Promise<number> { return this.purge(scope.tenantId, 'user', [scope.owner], limit); }
+  purgeRooms(tenantId: string, roomIds: readonly string[], limit: number): Promise<number> { return this.purge(tenantId, 'channel', roomIds, limit); }
+  async roomsWithCredentials(tenantId: string): Promise<string[]> {
+    return [...new Set([...this.rows.values()].filter(row => row.tenantId === tenantId && row.ownerKind === 'channel').map(row => row.ownerId))];
+  }
+  private purge(tenantId: string, ownerKind: Credential['ownerKind'], owners: readonly string[], limit: number): Promise<number> {
     return this.serial(async () => {
-      const ids = [...this.rows.entries()].filter(([, row]) => row.tenantId === scope.tenantId && row.ownerKind === 'user' && row.ownerId === scope.owner)
+      const ids = [...this.rows.entries()].filter(([, row]) => row.tenantId === tenantId && row.ownerKind === ownerKind && owners.includes(row.ownerId))
         .slice(0, batchLimit(limit)).map(([key]) => key.split('\u0000')[1]!);
       if (ids.length) {
-        for (const id of ids) { this.rows.delete(this.key(scope.tenantId, id)); this.sessionRows.delete(this.key(scope.tenantId, id)); }
-        const gone = (item: { tenantId: string; credentialId: string }) => item.tenantId === scope.tenantId && ids.includes(item.credentialId);
+        for (const id of ids) { this.rows.delete(this.key(tenantId, id)); this.sessionRows.delete(this.key(tenantId, id)); }
+        const gone = (item: { tenantId: string; credentialId: string }) => item.tenantId === tenantId && ids.includes(item.credentialId);
         this.grantRows = this.grantRows.filter(grant => !gone(grant));
         this.useRows = this.useRows.filter(row => !gone(row.use));
         return ids.length;
       }
-      // No credential left: the uses of ones the person deleted earlier.
-      const orphaned = this.useRows.filter(row => row.use.tenantId === scope.tenantId && row.ownerKind === 'user' && row.ownerId === scope.owner).slice(0, batchLimit(limit));
+      // No credential left: the uses of ones the owner deleted earlier.
+      const orphaned = this.useRows.filter(row => row.use.tenantId === tenantId && row.ownerKind === ownerKind && owners.includes(row.ownerId)).slice(0, batchLimit(limit));
       this.useRows = this.useRows.filter(row => !orphaned.includes(row));
       return orphaned.length;
     });
@@ -828,27 +837,41 @@ export class PostgresCredentialStore implements CredentialStore {
   }
   async purgePerson(scope: PersonScope, limit: number): Promise<number> {
     if (!scope.tenantId || !scope.owner) throw new Error('A person purge needs both a tenant and a person');
+    return this.purgeOwner(scope.tenantId, { ownerKind: 'user', ownerId: scope.owner }, limit);
+  }
+  async purgeRooms(tenantId: string, roomIds: readonly string[], limit: number): Promise<number> {
+    if (!tenantId) throw new Error('A group purge needs a tenant');
+    if (!roomIds.length) return 0;
+    // Most groups have none: find the next one that does, uses of credentials deleted earlier included.
+    const next = await this.pool.query<{ owner_id: string }>(`SELECT owner_id FROM aeeis_credentials WHERE tenant_id=$1 AND owner_kind='channel' AND owner_id = ANY($2::text[])
+      UNION SELECT owner_id FROM aeeis_credential_uses WHERE tenant_id=$1 AND owner_kind='channel' AND owner_id = ANY($2::text[]) LIMIT 1`, [tenantId, roomIds]);
+    return next.rows[0] ? this.purgeOwner(tenantId, { ownerKind: 'channel', ownerId: next.rows[0].owner_id }, limit) : 0;
+  }
+  async roomsWithCredentials(tenantId: string): Promise<string[]> {
+    return (await this.pool.query<{ owner_id: string }>("SELECT DISTINCT owner_id FROM aeeis_credentials WHERE tenant_id=$1 AND owner_kind='channel'", [tenantId])).rows.map(row => row.owner_id);
+  }
+  private async purgeOwner(tenantId: string, owner: CredentialOwner, limit: number): Promise<number> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       // The owner lock first, as `insert` takes it: a credential being saved now is either seen here or waits for this batch.
-      await postgresAdvisoryXactLock(client, 'aeeis:credential', `${scope.tenantId}\u0000${ownerLockKey({ ownerKind: 'user', ownerId: scope.owner })}`);
-      const found = await client.query<{ id: string }>("SELECT id FROM aeeis_credentials WHERE tenant_id=$1 AND owner_kind='user' AND owner_id=$2 ORDER BY id LIMIT $3", [scope.tenantId, scope.owner, batchLimit(limit)]);
+      await postgresAdvisoryXactLock(client, 'aeeis:credential', `${tenantId}\u0000${ownerLockKey(owner)}`);
+      const found = await client.query<{ id: string }>('SELECT id FROM aeeis_credentials WHERE tenant_id=$1 AND owner_kind=$2 AND owner_id=$3 ORDER BY id LIMIT $4', [tenantId, owner.ownerKind, owner.ownerId, batchLimit(limit)]);
       // The same lock every other write to a credential takes, in id order: a grant or use being written now lands
       // before the delete (and goes with it) or finds the credential gone.
-      for (const row of found.rows) await postgresAdvisoryXactLock(client, 'aeeis:credential', `${scope.tenantId}\u0000${row.id}`);
+      for (const row of found.rows) await postgresAdvisoryXactLock(client, 'aeeis:credential', `${tenantId}\u0000${row.id}`);
       const ids = found.rows.map(row => row.id);
       if (ids.length) {
         for (const table of ['aeeis_credential_sessions', 'aeeis_credential_grants', 'aeeis_credential_uses']) {
-          await client.query(`DELETE FROM ${table} WHERE tenant_id=$1 AND credential_id = ANY($2::text[])`, [scope.tenantId, ids]);
+          await client.query(`DELETE FROM ${table} WHERE tenant_id=$1 AND credential_id = ANY($2::text[])`, [tenantId, ids]);
         }
-        await client.query('DELETE FROM aeeis_credentials WHERE tenant_id=$1 AND id = ANY($2::text[])', [scope.tenantId, ids]);
+        await client.query('DELETE FROM aeeis_credentials WHERE tenant_id=$1 AND id = ANY($2::text[])', [tenantId, ids]);
         await client.query('COMMIT');
         return ids.length;
       }
-      // No credential left: the uses of ones the person deleted earlier, which no credential id leads to any more.
+      // No credential left: the uses of ones the owner deleted earlier, which no credential id leads to any more.
       const orphaned = await client.query(`DELETE FROM aeeis_credential_uses WHERE tenant_id=$1 AND id IN (
-        SELECT id FROM aeeis_credential_uses WHERE tenant_id=$1 AND owner_kind='user' AND owner_id=$2 LIMIT $3)`, [scope.tenantId, scope.owner, batchLimit(limit)]);
+        SELECT id FROM aeeis_credential_uses WHERE tenant_id=$1 AND owner_kind=$2 AND owner_id=$3 LIMIT $4)`, [tenantId, owner.ownerKind, owner.ownerId, batchLimit(limit)]);
       await client.query('COMMIT');
       return orphaned.rowCount ?? 0;
     } catch (error) {
@@ -902,7 +925,7 @@ export class PostgresCredentialStore implements CredentialStore {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The service: personal credentials of the signed-in person (6a). Group credentials come in 6b.
+// The service: the signed-in person's own credentials (6a), and those of the groups they manage (§7.2, 6b).
 
 export interface VaultScope { owner: string; tenantId: string }
 /** What the settings page shows. Never the username or the value. */
@@ -914,7 +937,7 @@ export interface CredentialView {
   weakPassword?: true; suggestedOrigins?: string[]; unconfirmedAt?: string;
 }
 /** What `credentials.list` gives the model (§5.2). The masked username only in the owner's own private Runs. */
-export interface RunCredentialView { id: string; label: string; kind?: Credential['kind']; origins: string[]; usernameHint?: string; hasTotp: boolean; /** API keys: whether more than GET and HEAD goes through. */ changes?: boolean; /** §6.2 */ git?: { host: string; repos: string[] }; passTypes?: string[] }
+export interface RunCredentialView { id: string; label: string; kind?: Credential['kind']; origins: string[]; /** §7.2: the group's own, not the Bot owner's. */ group?: true; usernameHint?: string; hasTotp: boolean; /** API keys: whether more than GET and HEAD goes through. */ changes?: boolean; /** §6.2 */ git?: { host: string; repos: string[] }; passTypes?: string[] }
 
 /** A plain host name for `auxiliaryHosts`: lower-case letters, digits, dots and hyphens; no port, no address. */
 export const auxiliaryHostSchema = z.string().trim().toLowerCase().max(253)
@@ -994,6 +1017,18 @@ export interface CredentialVaultDeps {
    * group Run only while its owner is still in that group, checked at every use. Missing: no group can be named or used.
    */
   activeRooms?(tenantId: string, principalId: string): Promise<Array<{ id: string; title: string }>>;
+  /**
+   * §7.2 (6b): a group as it is now, read for its own credentials at every use and every change. Undefined when there is
+   * no such group (a private chat is not one). Missing or failing: the group's credentials cannot be used or managed.
+   */
+  groupRoom?(tenantId: string, roomId: string): Promise<CredentialRoom | undefined>;
+}
+/** `people` leaves the owner out; `bots` are the owner's own live Bots that are in the group: the only ones that work there. */
+export interface CredentialRoom { title: string; owner: string; active: boolean; people: Array<{ id: string; role: 'editor' | 'viewer' }>; bots: Array<{ id: string; name: string }> }
+/** The 「频道凭据」 page (§7.2). Someone who may not manage gets names and sites only. */
+export interface RoomCredentials {
+  canManage: boolean; canApprove: boolean; archived: boolean; bots: Array<{ id: string; name: string }>;
+  credentials: Array<CredentialView | Pick<CredentialView, 'id' | 'label' | 'kind' | 'origins' | 'status'>>;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1001,6 +1036,7 @@ export interface CredentialVaultDeps {
 
 /** Password fills per credential per hour, across all Runs (§5.2). Restoring a saved login does not count. */
 export const FILLS_PER_HOUR = 5;
+const ONLY_OWNER_AUTO = '只有群主能设成「不问，直接用」';
 const NOT_A_LOGIN = '这是 API Key，不是网站登录：在 shell 或 python 里用 keys';
 export const FILL_LIMIT_REASON = '这个账号这一小时登录太多次';
 /** What the login browser needs to know about a credential. Never the username or a value. */
@@ -1140,6 +1176,17 @@ export function revocation(before: Credential, after: Credential, originsChanged
   return reasons.length ? { match, reason: reasons.join('；') } : undefined;
 }
 
+/** §7.2: whether a group credential can now do or reach something it could not when it was allowed. Bots and asking are looked at apart. */
+export function reachesMore(before: Credential, after: Credential): boolean {
+  const added = (old: readonly string[] = [], next: readonly string[] = []) => next.some(item => !old.includes(item));
+  const lower = (items: readonly string[] = []) => items.map(item => item.toLowerCase());
+  const [was, is] = [before.apiKey, after.apiKey];
+  return added(before.origins, after.origins) || added(before.auxiliaryHosts, after.auxiliaryHosts) || added(after.policy.blockedPaths, before.policy.blockedPaths)
+    || Boolean(is && ((is.changes && !was?.changes) || added(was?.passTypes, is.passTypes)
+      || (is.git && (is.git.host !== was?.git?.host || added(lower(was?.git?.repos), lower(is.git.repos))))));
+}
+const moreBots = (before: CredentialPolicy, after: CredentialPolicy) => before.bots.length > 0 && (!after.bots.length || after.bots.some(bot => !before.bots.includes(bot)));
+
 export const newCredentialId = () => `cred_${randomBytes(16).toString('hex')}`;
 export const newGrantId = () => `cgr_${randomBytes(16).toString('hex')}`;
 
@@ -1179,7 +1226,57 @@ export class CredentialVault {
     return credential;
   }
 
-  private async checkedPolicy(scope: VaultScope, base: CredentialPolicy, patch: PolicyPatch | undefined): Promise<CredentialPolicy> {
+  /** A group as it is now; undefined when there is none. A group that cannot be read right now is an error, never a yes. */
+  private async group(tenantId: string, roomId: string): Promise<CredentialRoom | undefined> {
+    const read = this.deps.groupRoom;
+    if (!read) throw new CredentialProblem(503, '现在查不到这个群，稍后再试');
+    return read(tenantId, roomId).catch(() => { throw new CredentialProblem(503, '现在查不到这个群，稍后再试'); });
+  }
+  private static role(room: CredentialRoom | undefined, person: string): 'owner' | 'editor' | 'viewer' | undefined {
+    return room?.owner === person ? 'owner' : room?.people.find(item => item.id === person)?.role;
+  }
+  /** §7.2: the group, for someone who may manage its credentials. Not in it: it reads as missing. `change`: not while it is archived. */
+  private async managedRoom(scope: VaultScope, roomId: string, missing: string, change: boolean): Promise<CredentialRoom> {
+    const room = await this.group(scope.tenantId, roomId);
+    const role = CredentialVault.role(room, scope.owner);
+    if (!room || !role) throw new CredentialProblem(404, missing);
+    if (role === 'viewer') throw new CredentialProblem(403, '只有群主和编辑能管频道凭据');
+    if (change && !room.active) throw new CredentialProblem(409, '这个群归档了，先恢复才能加或改频道凭据');
+    return room;
+  }
+  /** A credential this person may manage: their own, or one of a group they own or edit (then with the group). */
+  private async managed(scope: VaultScope, id: string, change = false): Promise<{ credential: Credential; room?: CredentialRoom }> {
+    const credential = credentialIdSchema.safeParse(id).success ? await this.store.get(scope.tenantId, id) : undefined;
+    if (credential?.ownerKind !== 'channel') return { credential: await this.mine(scope, id) };
+    return { credential, room: await this.managedRoom(scope, credential.ownerId, '没有这条凭据', change) };
+  }
+  /** The same record as was checked: an id never moves to another owner, so this only says so once more under the lock. */
+  private static same(credential: Credential, checked: Credential): void {
+    if (credential.ownerKind !== checked.ownerKind || credential.ownerId !== checked.ownerId) throw new CredentialProblem(404, '没有这条凭据');
+  }
+
+  /**
+   * §7.2: what a change to a group's credential does beyond the change. Editors manage these, but only the owner lets
+   * Bots use them, so a change that reaches more takes every permission away, and an editor can neither set 「不问」
+   * nor widen a credential that has it: it goes back to asking.
+   */
+  private static roomChange(before: Credential, after: Credential, isOwner: boolean): { credential: Credential; revoke?: NonNullable<CredentialChange['revoke']> } {
+    const more = reachesMore(before, after);
+    let credential = after;
+    if (!isOwner && after.policy.approval === 'auto') {
+      if (before.policy.approval !== 'auto') throw new CredentialProblem(403, ONLY_OWNER_AUTO);
+      if (more || moreBots(before.policy, after.policy)) credential = { ...after, policy: { ...after.policy, approval: 'first_use' } };
+    }
+    return { credential, ...(more ? { revoke: { match: () => true, reason: '能做的事变多了' } } : {}) };
+  }
+
+  private async checkedPolicy(scope: VaultScope, base: CredentialPolicy, patch: PolicyPatch | undefined, room?: CredentialRoom): Promise<CredentialPolicy> {
+    if (room) {
+      if (patch?.rooms?.length) throw new CredentialProblem(400, '频道凭据只在它自己的群里用，不能再写别的群');
+      const known = new Set([...base.bots, ...room.bots.map(bot => bot.id)]);
+      if (patch?.bots?.some(bot => !known.has(bot))) throw new CredentialProblem(400, '只能选这个群里群主的 Bot');
+      return mergePolicy(base, patch);
+    }
     if (patch?.bots?.length) {
       const own = new Set(await this.deps.ownedBotIds(scope));
       if (patch.bots.some(bot => !own.has(bot))) throw new CredentialProblem(400, '只能选你自己的 Bot');
@@ -1288,15 +1385,65 @@ export class CredentialVault {
     return CredentialVault.view(next);
   }
 
-  private async createApiKey(scope: VaultScope, input: unknown): Promise<CredentialView> {
+  /** §7.2: the group's credentials, for anyone in it. Values never; usernames, policy and use only for those who manage them. */
+  async listRoom(scope: VaultScope, roomId: string): Promise<RoomCredentials> {
+    const room = await this.group(scope.tenantId, roomId);
+    const role = CredentialVault.role(room, scope.owner);
+    if (!room || !role) throw new CredentialProblem(404, '没有这个群');
+    const credentials = (await this.store.list(scope.tenantId, 'channel', roomId)).map(CredentialVault.view);
+    const canManage = role !== 'viewer';
+    return {
+      canManage, canApprove: role === 'owner', archived: !room.active, bots: canManage ? room.bots : [],
+      credentials: canManage ? credentials : credentials.map(({ id, label, kind, origins, status }) => ({ id, label, kind, origins, status })),
+    };
+  }
+
+  /** §7.2: adds a credential that belongs to the group. Only its owner may start it as 「不问」. */
+  async createInRoom(scope: VaultScope, roomId: string, input: unknown): Promise<CredentialView> {
+    const room = await this.managedRoom(scope, roomId, '没有这个群', true);
+    return this.createFor(scope, input, { id: roomId, room });
+  }
+
+  /** §7.2: groups this person manages with a credential the hourly limit refused: they are told as a credential's owner is (§5.2). */
+  async limitedInRooms(scope: VaultScope): Promise<Array<{ credential: CredentialView; roomId: string; isOwner: boolean }>> {
+    const found: Array<{ credential: CredentialView; roomId: string; isOwner: boolean }> = [];
+    for (const roomId of await this.store.roomsWithCredentials(scope.tenantId)) {
+      const role = CredentialVault.role(await this.group(scope.tenantId, roomId), scope.owner);
+      if (role !== 'owner' && role !== 'editor') continue;
+      for (const credential of await this.store.list(scope.tenantId, 'channel', roomId)) if (credential.fillLimited) found.push({ credential: CredentialVault.view(credential), roomId, isOwner: role === 'owner' });
+    }
+    return found;
+  }
+
+  /**
+   * §7: a Bot was taken out of a group, so what it was allowed there ends: the group's credentials and its owner's own
+   * ones used there. Putting it back asks again. Returns how many permissions went.
+   */
+  async botLeft(tenantId: string, roomId: string, botId: string, actor: string): Promise<number> {
+    const owner = (await this.group(tenantId, roomId))?.owner;
+    const credentials = [...await this.store.list(tenantId, 'channel', roomId), ...(owner ? await this.store.list(tenantId, 'user', owner) : [])];
+    let revoked = 0;
+    for (const credential of credentials) for (const grant of await this.store.grants(tenantId, credential.id)) {
+      if (grant.revokedAt || grant.botId !== botId || grant.roomId !== roomId) continue;
+      const at = this.now();
+      if (await this.store.revokeGrant(tenantId, credential.id, grant.id, at, 'Bot 被移出了这个群', { tenantId, credentialId: credential.id, action: 'revoke', actor, outcome: 'ok', reason: 'Bot 被移出了这个群', at, botId })) revoked++;
+    }
+    return revoked;
+  }
+
+  private static ownerFields(scope: VaultScope, target: { id: string } | undefined): Pick<Credential, 'ownerKind' | 'ownerId'> {
+    return target ? { ownerKind: 'channel', ownerId: target.id } : { ownerKind: 'user', ownerId: scope.owner };
+  }
+
+  private async createApiKey(scope: VaultScope, input: unknown, target: { id: string; room: CredentialRoom } | undefined): Promise<CredentialView> {
     const body = createApiKeySchema.parse(input);
     const value = normalizeApiKey(body.value, body.bearer);
     const at = this.now();
     const git = gitSettings(body.origin, body.git);
     const credential: Credential = {
-      schemaVersion: 1, id: newCredentialId(), tenantId: scope.tenantId, ownerKind: 'user', ownerId: scope.owner,
+      schemaVersion: 1, id: newCredentialId(), tenantId: scope.tenantId, ...CredentialVault.ownerFields(scope, target),
       label: body.label, kind: 'api_key', apiKey: { header: body.header, bearer: body.bearer, changes: body.changes, ...(git ? { git } : {}), ...(body.passTypes?.length ? { passTypes: body.passTypes } : {}) }, origins: [body.origin], source: 'builtin',
-      policy: await this.checkedPolicy(scope, credentialPolicySchema.parse({ blockedPaths: [...DEFAULT_API_BLOCKED_PATHS] }), body.policy),
+      policy: await this.checkedPolicy(scope, credentialPolicySchema.parse({ blockedPaths: [...DEFAULT_API_BLOCKED_PATHS] }), body.policy, target?.room),
       status: 'active', version: 1, usernameHint: '', hasTotp: false,
       createdBy: { kind: 'person', id: scope.owner }, createdAt: at, updatedAt: at,
     };
@@ -1304,12 +1451,14 @@ export class CredentialVault {
     return CredentialVault.view(credential);
   }
 
-  private async updateApiKey(scope: VaultScope, id: string, input: unknown): Promise<CredentialView> {
+  private async updateApiKey(scope: VaultScope, checked: Credential, room: CredentialRoom | undefined, input: unknown): Promise<CredentialView> {
+    const id = checked.id;
     const body = updateApiKeySchema.parse(input);
-    await this.checkedPolicy(scope, (await this.mine(scope, id)).policy, { bots: body.policy?.bots, rooms: body.policy?.rooms });
+    await this.checkedPolicy(scope, checked.policy, { bots: body.policy?.bots, rooms: body.policy?.rooms }, room);
     const at = this.now();
     const next = await this.store.update(scope.tenantId, id, credential => {
-      if (credential.ownerKind !== 'user' || credential.ownerId !== scope.owner || !credential.apiKey) throw new CredentialProblem(404, '没有这条凭据');
+      CredentialVault.same(credential, checked);
+      if (!credential.apiKey) throw new CredentialProblem(404, '没有这条凭据');
       if (credential.status === 'frozen') throw new CredentialProblem(409, '这条凭据已冻结，不能改');
       const origin = body.origin ?? credential.origins[0]!;
       const git = gitSettings(origin, body.git, credential.apiKey.git);
@@ -1321,24 +1470,36 @@ export class CredentialVault {
       // Reaching more than before (another git host, a repo added) is asked again, like another site.
       const before = credential.apiKey.git;
       const wider = Boolean(git && (!before || before.host !== git.host || git.repos.some(repo => !before.repos.some(item => item.toLowerCase() === repo.toLowerCase()))));
-      const revoke = revocation(credential, updated, origin !== credential.origins[0] || wider);
-      return { credential: updated, ...(secret ? { secret } : {}), ...(revoke ? { revoke } : {}) };
+      if (!room) {
+        const revoke = revocation(credential, updated, origin !== credential.origins[0] || wider);
+        return { credential: updated, ...(secret ? { secret } : {}), ...(revoke ? { revoke } : {}) };
+      }
+      // §7.2: nobody sends the group's key to a host it was not kept for without having the key. A service's own git host is the same service.
+      const newHost = origin !== credential.origins[0] || Boolean(git && git.host !== before?.host && git.host !== defaultGitHost(origin));
+      if (newHost && !secret) throw new CredentialProblem(400, '换了主机，要把 API Key 重新填一次', 'secret_needed');
+      const change = CredentialVault.roomChange(credential, updated, room.owner === scope.owner);
+      const revoke = change.revoke ?? revocation(credential, change.credential, origin !== credential.origins[0]);
+      return { credential: change.credential, ...(secret ? { secret } : {}), ...(revoke ? { revoke } : {}) };
     }, credential => ({ tenantId: scope.tenantId, credentialId: credential.id, action: 'update', actor: scope.owner, outcome: 'ok', at }));
     return CredentialVault.view(next);
   }
 
-  async create(scope: VaultScope, input: unknown): Promise<CredentialView> {
-    if ((input as { kind?: unknown } | null)?.kind === 'api_key') return this.createApiKey(scope, input);
+  create(scope: VaultScope, input: unknown): Promise<CredentialView> { return this.createFor(scope, input, undefined); }
+
+  private async createFor(scope: VaultScope, input: unknown, target: { id: string; room: CredentialRoom } | undefined): Promise<CredentialView> {
+    const approval = (input as { policy?: { approval?: unknown } } | null)?.policy?.approval;
+    if (target && approval === 'auto' && target.room.owner !== scope.owner) throw new CredentialProblem(403, ONLY_OWNER_AUTO);
+    if ((input as { kind?: unknown } | null)?.kind === 'api_key') return this.createApiKey(scope, input, target);
     const body = createCredentialSchema.parse(input);
     const username = normalizeUsername(body.username);
     const password = CredentialVault.password(body.password, body.confirmEdgeSpaces);
     const totp = body.totp?.trim() ? normalizeTotp(body.totp) : undefined;
     const at = this.now();
     const credential: Credential = {
-      schemaVersion: 1, id: newCredentialId(), tenantId: scope.tenantId, ownerKind: 'user', ownerId: scope.owner,
+      schemaVersion: 1, id: newCredentialId(), tenantId: scope.tenantId, ...CredentialVault.ownerFields(scope, target),
       label: body.label, kind: 'login', origins: [...new Set(body.origins)], source: 'builtin',
       ...(body.auxiliaryHosts?.length ? { auxiliaryHosts: [...new Set(body.auxiliaryHosts)] } : {}),
-      policy: await this.checkedPolicy(scope, credentialPolicySchema.parse({}), body.policy),
+      policy: await this.checkedPolicy(scope, credentialPolicySchema.parse({}), body.policy, target?.room),
       status: 'active', version: 1, usernameHint: maskUsername(username), hasTotp: Boolean(totp),
       createdBy: { kind: 'person', id: scope.owner }, createdAt: at, updatedAt: at,
     };
@@ -1348,26 +1509,31 @@ export class CredentialVault {
   }
 
   async update(scope: VaultScope, id: string, input: unknown): Promise<CredentialView> {
-    const mine = await this.mine(scope, id);
-    if (mine.kind === 'api_key') return this.updateApiKey(scope, id, input);
+    const { credential: mine, room } = await this.managed(scope, id, true);
+    if (mine.kind === 'api_key') return this.updateApiKey(scope, mine, room, input);
     const body = updateCredentialSchema.parse(input);
     const valueChanges = body.username !== undefined || body.password !== undefined || body.totp !== undefined;
     // Bot checks and value checks happen before the lock; the change itself is decided on the current record.
     const policyPatch = body.policy;
     // Only the Bots are checked here; the merge happens on the record as it is under the lock.
-    await this.checkedPolicy(scope, mine.policy, { bots: policyPatch?.bots, rooms: policyPatch?.rooms });
+    await this.checkedPolicy(scope, mine.policy, { bots: policyPatch?.bots, rooms: policyPatch?.rooms }, room);
     const password = body.password !== undefined ? CredentialVault.password(body.password, body.confirmEdgeSpaces) : undefined;
     const username = body.username !== undefined ? normalizeUsername(body.username) : undefined;
     const totp = body.totp === undefined ? undefined : body.totp === null || !body.totp.trim() ? null : normalizeTotp(body.totp);
     const current = valueChanges ? await this.store.secret(scope.tenantId, id) : undefined;
     const at = this.now();
     const next = await this.store.update(scope.tenantId, id, credential => {
-      if (credential.ownerKind !== 'user' || credential.ownerId !== scope.owner) throw new CredentialProblem(404, '没有这条凭据');
+      CredentialVault.same(credential, mine);
       if (credential.status === 'frozen') throw new CredentialProblem(409, '这条凭据已冻结，不能改');
       if (valueChanges && (!current || current.credential.version !== credential.version)) throw new CredentialProblem(409, '这条凭据刚被改过，刷新后再试');
       const policy = mergePolicy(credential.policy, policyPatch);
       const origins = body.origins ? [...new Set(body.origins)] : credential.origins;
       const originsChanged = origins.length !== credential.origins.length || origins.some(origin => !credential.origins.includes(origin));
+      // §7.2: nobody points the group's login at another site without having it: all of it is typed again, the two-step key too.
+      if (room && origins.some(origin => !credential.origins.includes(origin))
+        && (username === undefined || password === undefined || (credential.hasTotp && totp === undefined))) {
+        throw new CredentialProblem(400, credential.hasTotp ? '加了网站，要把用户名、密码和两步验证密钥重新填一次（或者去掉两步验证密钥）' : '加了网站，要把用户名和密码重新填一次', 'secret_needed');
+      }
       const stored = current?.secret.kind === 'login' ? current.secret : undefined;
       const secret = valueChanges && stored ? {
         kind: 'login' as const,
@@ -1383,14 +1549,15 @@ export class CredentialVault {
       // A changed value means the person already acted on the warning.
       if (secret && password !== undefined) delete updated.rotateSuggested;
       // §7: a permission was given for the origins as they were. Switching to each_run drops the lasting ones (§3).
-      const revoke = revocation(credential, { ...updated, policy }, originsChanged);
-      return { credential: updated, ...(secret ? { secret } : {}), ...(revoke ? { revoke } : {}), ...(originsChanged || (secret && (username !== undefined || password !== undefined)) ? { dropSessions: true } : {}) };
+      const change = room ? CredentialVault.roomChange(credential, updated, room.owner === scope.owner) : { credential: updated };
+      const revoke = change.revoke ?? revocation(credential, change.credential, originsChanged);
+      return { credential: change.credential, ...(secret ? { secret } : {}), ...(revoke ? { revoke } : {}), ...(originsChanged || (secret && (username !== undefined || password !== undefined)) ? { dropSessions: true } : {}) };
     }, credential => ({ tenantId: scope.tenantId, credentialId: credential.id, action: 'update', actor: scope.owner, outcome: 'ok', at }));
     return CredentialVault.view(next);
   }
 
   async remove(scope: VaultScope, id: string): Promise<void> {
-    await this.mine(scope, id);
+    await this.managed(scope, id);
     const removed = await this.store.delete(scope.tenantId, id, { tenantId: scope.tenantId, credentialId: id, action: 'delete', actor: scope.owner, outcome: 'ok', at: this.now() });
     if (!removed) throw new CredentialProblem(404, '没有这条凭据');
   }
@@ -1441,27 +1608,27 @@ export class CredentialVault {
    * Recorded as an update with its reason, an action every version of the uses list can read.
    */
   async clearSessions(scope: VaultScope, id: string): Promise<void> {
-    await this.mine(scope, id);
+    await this.managed(scope, id);
     await this.store.dropSessions(scope.tenantId, id);
     await this.store.recordUse({ tenantId: scope.tenantId, credentialId: id, action: 'update', actor: scope.owner, outcome: 'ok', reason: '清掉了登录态', at: this.now() });
   }
 
   async grants(scope: VaultScope, id: string): Promise<CredentialGrant[]> {
-    await this.mine(scope, id);
+    await this.managed(scope, id);
     return (await this.store.grants(scope.tenantId, id)).sort((a, b) => b.grantedAt.localeCompare(a.grantedAt));
   }
 
   async revokeGrant(scope: VaultScope, id: string, grantId: string): Promise<void> {
-    await this.mine(scope, id);
+    const { room } = await this.managed(scope, id);
     const at = this.now();
     // The use names the Bot that loses it, as the grant's use did, so the list can say whose permission went.
     const grant = (await this.store.grants(scope.tenantId, id)).find(item => item.id === grantId);
-    const revoked = await this.store.revokeGrant(scope.tenantId, id, grantId, at, '主人撤回', { tenantId: scope.tenantId, credentialId: id, action: 'revoke', actor: scope.owner, outcome: 'ok', at, ...(grant ? { botId: grant.botId } : {}) });
+    const revoked = await this.store.revokeGrant(scope.tenantId, id, grantId, at, room ? '群主或编辑撤回' : '主人撤回', { tenantId: scope.tenantId, credentialId: id, action: 'revoke', actor: scope.owner, outcome: 'ok', at, ...(grant ? { botId: grant.botId } : {}) });
     if (!revoked) throw new CredentialProblem(404, '没有这条允许，或者已经撤回了');
   }
 
   async uses(scope: VaultScope, id: string, limit = 50): Promise<CredentialUse[]> {
-    await this.mine(scope, id);
+    await this.managed(scope, id);
     return this.store.uses(scope.tenantId, id, Math.min(Math.max(1, limit), 200));
   }
 
@@ -1470,8 +1637,9 @@ export class CredentialVault {
    * and, for a group Run, the group; both must still be eligible when the person answers.
    */
   async grant(scope: VaultScope, id: string, run: RunUseContext, kind: 'lasting' | 'run'): Promise<CredentialGrant> {
-    const credential = await this.mine(scope, id);
-    const reason = ineligibility(credential, run) ?? await this.leftRoom(credential, run);
+    const { credential, room } = await this.managed(scope, id);
+    if (room && room.owner !== scope.owner) throw new CredentialProblem(403, '频道凭据只有群主能允许');
+    const reason = ineligibility(credential, run) ?? await this.roomRefusal(credential, run);
     if (reason) throw new CredentialProblem(409, reason);
     // Under each_run only this Run's permission counts, and auto needs none: a lasting one would wake up unseen later.
     if (kind === 'lasting' && credential.policy.approval !== 'first_use') throw new CredentialProblem(409, credential.policy.approval === 'each_run' ? '这条凭据每个 Run 都问，只能允许这一次' : '这条凭据不用问，不需要允许');
@@ -1488,7 +1656,7 @@ export class CredentialVault {
   async check(run: RunUseContext, id: string): Promise<UseDecision> {
     const credential = credentialIdSchema.safeParse(id).success ? await this.store.get(run.tenantId, id) : undefined;
     if (!credential) return { ok: false, needsApproval: false, reason: '没有这条凭据' };
-    const refused = ineligibility(credential, run) ?? await this.leftRoom(credential, run);
+    const refused = ineligibility(credential, run) ?? await this.roomRefusal(credential, run);
     const decision: UseDecision = refused ? { ok: false, needsApproval: false, reason: refused } : permission(credential, await this.store.grants(run.tenantId, id), run);
     // Waiting for the owner is not a refusal; the approval card records its own answer.
     if (!decision.ok && !decision.needsApproval) {
@@ -1499,10 +1667,19 @@ export class CredentialVault {
 
   /**
    * §7: a personal credential in a group Run needs its owner still in that group, and the group not archived. Checked
-   * here and not in `ineligibility`, which reads only the record. Undefined when it may go on.
+   * here and not in `ineligibility`, which reads only the record. Undefined when it may go on. A group's own credential
+   * (§7.2) needs the group not archived, and a Bot of the group's present owner that is still in it.
    */
-  private async leftRoom(credential: Credential, run: RunUseContext): Promise<string | undefined> {
-    if (!run.roomId || credential.ownerKind !== 'user') return undefined;
+  private async roomRefusal(credential: Credential, run: RunUseContext): Promise<string | undefined> {
+    if (!run.roomId) return undefined;
+    if (credential.ownerKind === 'channel') {
+      let room: CredentialRoom | undefined;
+      try { room = await this.group(run.tenantId, run.roomId); } catch { return '现在查不到这个群，先不用频道凭据'; }
+      if (!room) return '这个群已经没有了';
+      if (!room.active) return '这个群归档了，频道凭据先不能用';
+      if (room.owner !== run.botOwner) return '频道凭据现在只给群主的 Bot 用';
+      return room.bots.some(bot => bot.id === run.botId) ? undefined : '这个 Bot 已经不在这个群里';
+    }
     const rooms = await this.deps.activeRooms?.(run.tenantId, credential.ownerId).catch(() => undefined);
     if (!rooms) return '现在查不到你在哪些群里，群里先不用这条凭据';
     return rooms.some(room => room.id === run.roomId) ? undefined : '凭据的主人已经不在这个群里，或者这个群归档了';
@@ -1772,14 +1949,20 @@ export class CredentialVault {
   /** Member removal (§7). Freezing at removal time, with the 30-day wait, comes in stage 6a-3. */
   purgePerson(scope: PersonScope, limit: number): Promise<number> { return this.store.purgePerson(scope, limit); }
 
+  /** The groups being deleted with their owner (§7): their credentials, saved logins, permissions and uses. */
+  purgeRooms(tenantId: string, roomIds: readonly string[], limit: number): Promise<number> { return this.store.purgeRooms(tenantId, roomIds, limit); }
+
   /** `credentials.list` for one Run (§5.2): what it is eligible for, whether or not a permission is still needed. */
   async listForRun(run: RunUseContext): Promise<RunCredentialView[]> {
     const personal = await this.store.list(run.tenantId, 'user', run.botOwner);
-    const channel = run.roomId ? await this.store.list(run.tenantId, 'channel', run.roomId) : [];
+    const ofGroup = run.roomId ? await this.store.list(run.tenantId, 'channel', run.roomId) : [];
+    // One answer for all of them: the group and the Bot are the same.
+    const channel = ofGroup[0] && !await this.roomRefusal(ofGroup[0], run) ? ofGroup : [];
     const rooms = run.roomId && personal.length ? await this.deps.activeRooms?.(run.tenantId, run.botOwner).catch(() => undefined) : undefined;
     const inRoom = !run.roomId || Boolean(rooms?.some(room => room.id === run.roomId));
     return [...personal, ...channel].filter(credential => !ineligibility(credential, run) && (credential.ownerKind !== 'user' || inRoom)).map(credential => ({
       id: credential.id, label: credential.label, kind: credential.kind, origins: [...credential.origins], hasTotp: credential.hasTotp, ...(credential.apiKey ? { changes: credential.apiKey.changes } : {}),
+      ...(credential.ownerKind === 'channel' ? { group: true as const } : {}),
       ...(credential.apiKey?.git ? { git: { host: credential.apiKey.git.host, repos: [...credential.apiKey.git.repos] } } : {}),
       ...(credential.apiKey?.passTypes?.length ? { passTypes: [...credential.apiKey.passTypes] } : {}),
       // §7: in a group Run, nobody sees the owner's username, not even masked.

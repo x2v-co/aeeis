@@ -89,6 +89,7 @@ import { prepareDatabaseSecurity } from './database-security.js';
 import { JsonDeviceSessionRepository, PostgresDeviceSessionRepository, type DeviceSessionRepository } from './device-sessions.js';
 import { JsonUiEventCountStore, PostgresUiEventCountStore, type UiEventCountStore } from './ui-event-counts.js';
 import { takeVaultEnvironment, vaultFromEnv } from './credential-vault.js';
+import { credentialRooms } from './credential-rooms.js';
 import { parseRunPassSeed, RunPassSigner, takeCredentialHostEnvironment, type RunPassClaims } from './run-pass.js';
 import { runPassIssuer, type RunCredentialPort } from './runtime/run-credentials.js';
 import { JsonPersonalMemoryStore, PersonalMemories, PostgresPersonalMemoryStore, type PersonalMemoryStore } from './personal-memories.js';
@@ -385,6 +386,8 @@ const credentialSetup = await vaultFromEnv(vaultEnvironment, {
   // §7 (6b): groups the person is in and that are not archived. Called on requests, after `domain` exists.
   activeRooms: async (tenantId, principalId) => (await withTenantScope(tenantId, () => domain.listRoomsForPrincipal(principalId, tenantId)))
     .filter(room => room.status === 'active').map(room => ({ id: room.id, title: room.title })),
+  // §7.2: a group as its own credentials need it.
+  groupRoom: (tenantId, roomId) => withTenantScope(tenantId, () => credentialRooms({ rooms: domainStore, memberships: roomMemberships, bots: ownedBots })(tenantId, roomId)),
 });
 if (credentialSetup.vault) console.log(JSON.stringify({ protocol: 'aeeis-credential-vault/1', enabled: true }));
 // Stage 6a-2: the credential host's way in. It needs the vault, the pass key and the host's token; the public key is

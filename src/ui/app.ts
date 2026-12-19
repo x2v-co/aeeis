@@ -25,6 +25,8 @@ function signUpCaution(reason: string): string | undefined { return reason.split
 function waitsForPerson(run: RunView): boolean { return run.status === 'needs_input' && run.humanStep?.status === 'waiting' && !run.question; }
 /** A card about an API key (stage 6b): the reason's second line is its note, written by the server (approvalReason). */
 function apiKeyNote(reason: string): string | undefined { const line = reason.split('\n')[1]?.trim(); return line?.startsWith('API Key') ? line : undefined; }
+/** The words of approvalReason (src/runtime/run-credentials.ts) for a group's own credential. */
+function groupCredentialCard(reason: string): boolean { return /用频道凭据「/.test(reason.split('\n')[0] ?? ''); }
 function credentialCardTitle(reason: string): string { return reason.split('\n')[0]!.trim() || '这个 Bot 想用你存的一个登录'; }
 
 window.addEventListener('pagehide', releaseArtifactDownloads);
@@ -1895,7 +1897,9 @@ function credentialRoomName(id: string): string { return credentialRooms ? crede
  * sent only once the person ticks or unticks one: a form drawn before the Bot list arrived, or missing a listed Bot,
  * must never turn a login kept for some Bots into one for all of them.
  */
-function credentialPolicyFields(policy?: CredentialRow['policy']): { nodes: HTMLElement[]; fill: () => void; read: () => { bots?: string[]; rooms?: string[]; approval: CredentialRow['policy']['approval'] } } {
+/** The 「频道凭据」 page (§7.2): whose Bots can use the group's credentials, and what I may do here. */
+interface CredentialGroup { id: string; canManage: boolean; canApprove: boolean; archived: boolean; bots: Array<{ id: string; name: string }> }
+function credentialPolicyFields(policy?: CredentialRow['policy'], group?: CredentialGroup): { nodes: HTMLElement[]; fill: () => void; read: () => { bots?: string[]; rooms?: string[]; approval: CredentialRow['policy']['approval'] } } {
   const checks: HTMLInputElement[] = [];
   let touched = false;
   // §7 (6b): the groups it may also be used in. Sent only once one is ticked or unticked, like the Bots.
@@ -1921,15 +1925,16 @@ function credentialPolicyFields(policy?: CredentialRow['policy']): { nodes: HTML
   };
   rooms.append(roomNote);
   const bots = element('div', '', 'memory-form-row credential-bots');
-  bots.append(element('span', '哪些 Bot 能用（都不选就是我所有的 Bot）：', 'muted'));
+  bots.append(element('span', group ? '哪些 Bot 能用（都不选就是群主在这个群里的所有 Bot）：' : '哪些 Bot 能用（都不选就是我所有的 Bot）：', 'muted'));
+  const offered = () => group ? group.bots : ownedBotRecords;
   const fill = () => {
     // A Bot that was removed meanwhile is no longer offered: ticking it would only get the save refused.
     for (const check of [...checks]) {
-      if (ownedBotRecords.some(bot => bot.id === check.value)) continue;
+      if (offered().some(bot => bot.id === check.value)) continue;
       check.closest('label')?.remove();
       checks.splice(checks.indexOf(check), 1);
     }
-    for (const bot of ownedBotRecords) {
+    for (const bot of offered()) {
       if (checks.some(check => check.value === bot.id)) continue;
       const label = element('label', '', 'memory-check');
       const check = document.createElement('input'); check.type = 'checkbox'; check.value = bot.id; check.checked = Boolean(policy?.bots.includes(bot.id));
@@ -1939,19 +1944,24 @@ function credentialPolicyFields(policy?: CredentialRow['policy']): { nodes: HTML
       bots.append(label);
     }
     bots.hidden = !checks.length;
-    fillRooms();
+    if (group) rooms.hidden = true; else fillRooms();
   };
   fill();
+  if (group && policy?.bots.some(id => !group.bots.some(bot => bot.id === id))) bots.append(element('small', '原来只给的 Bot 里有已经不在群里的；要换就重新勾。', 'muted'));
   const ask = element('label', '', 'credential-field');
   const select = document.createElement('select');
   select.name = 'approval';
-  for (const [value, label] of Object.entries(CREDENTIAL_APPROVAL)) { const option = document.createElement('option'); option.value = value; option.textContent = label; select.append(option); }
+  for (const [value, label] of Object.entries(CREDENTIAL_APPROVAL)) { const option = document.createElement('option'); option.value = value; option.textContent = group && value !== 'auto' ? label.replace('问我', '问群主') : label; select.append(option); }
+  // §7.2: only the group's owner lets Bots use it without asking. Already set so: an editor may leave it.
+  if (group && !group.canApprove && policy?.approval !== 'auto') select.querySelector('option[value="auto"]')?.remove();
   select.value = policy?.approval ?? 'first_use';
   const askNote = element('small', '', 'muted');
-  const sayAsk = () => { askNote.textContent = select.value === 'auto' ? '不问：能用它的 Bot 随时可以登录，你只在使用记录里看到。' : select.value === 'each_run' ? '每个 Run 都问：改成这个后，之前的「允许」都撤回。' : '第一次问你；点「允许」以后这个 Bot 就不再问，可以在这里撤回。'; };
+  const sayAsk = () => { askNote.textContent = group
+    ? select.value === 'auto' ? '不问：群主在这个群里的 Bot（或上面勾的）随时可以用，只在使用记录里看得到。' : select.value === 'each_run' ? '每个 Run 都问群主：改成这个后，之前的「允许」都撤回。' : '第一次问群主；点「允许」以后这个 Bot 在这个群里就不再问，可以在这里撤回。'
+    : select.value === 'auto' ? '不问：能用它的 Bot 随时可以登录，你只在使用记录里看到。' : select.value === 'each_run' ? '每个 Run 都问：改成这个后，之前的「允许」都撤回。' : '第一次问你；点「允许」以后这个 Bot 就不再问，可以在这里撤回。'; };
   select.addEventListener('change', sayAsk); sayAsk();
-  ask.append(element('span', '要不要问我'), select, askNote);
-  return { nodes: [bots, rooms, ask], fill, read: () => ({
+  ask.append(element('span', group ? '要不要问群主' : '要不要问我'), select, askNote);
+  return { nodes: group ? [bots, ask] : [bots, rooms, ask], fill, read: () => ({
     ...(touched ? { bots: checks.filter(check => check.checked).map(check => check.value) } : {}),
     ...(roomsTouched ? { rooms: roomChecks.filter(check => check.checked).map(check => check.value) } : {}),
     approval: select.value as CredentialRow['policy']['approval'],
@@ -2011,7 +2021,11 @@ function apiKeyFields(apiKey?: CredentialRow['apiKey']): { nodes: HTMLElement[];
     passTypes: [...new Set(types.input.value.split(/[\s,，、]+/).map(item => item.trim().toLowerCase()).filter(Boolean))],
   }) };
 }
-function renderCredentialsPanel(host: HTMLElement): void {
+/** My own logins and keys, or with `roomId` the ones that belong to that group (§7.2): the same rows and forms. */
+function renderCredentialsPanel(host: HTMLElement, roomId?: string): void {
+  const listPath = roomId ? `/rooms/${encodeURIComponent(roomId)}/credentials` : '/credentials';
+  let group: CredentialGroup | undefined;
+  const botName = (id: string) => roomId ? group?.bots.find(bot => bot.id === id)?.name ?? ownedBotRecords.find(bot => bot.id === id)?.name ?? '已不在群里的 Bot' : credentialBotName(id);
   const note = element('p', '', 'muted');
   note.setAttribute('role', 'status');
   let opened: { id: string; part: 'edit' | 'password' | 'grants' | 'uses' } | undefined;
@@ -2027,11 +2041,11 @@ function renderCredentialsPanel(host: HTMLElement): void {
   // The Bots arrived or changed: open forms offer them, and with no row open the rows are drawn again so their tags
   // name the Bots (the add form is kept, so nothing typed is lost).
   // The groups arrive once per drawing of the panel; open forms then offer them.
-  void api<{ rooms?: Array<{ id: string; title: string }> }>('/credentials/rooms').then(answer => {
+  if (!roomId) void api<{ rooms?: Array<{ id: string; title: string }> }>('/credentials/rooms').then(answer => {
     credentialRooms = answer.rooms ?? [];
     refreshCredentialBots?.();
   }, () => undefined);
-  refreshCredentialBots = () => {
+  if (!roomId) refreshCredentialBots = () => {
     if (!host.isConnected) return;
     adder?.fill(); keyAdder?.fill();
     if (opened) openFill?.();
@@ -2047,10 +2061,18 @@ function renderCredentialsPanel(host: HTMLElement): void {
     } catch (error) { note.textContent = errorMessage(error); }
   };
   const load = async (): Promise<boolean> => {
-    let page: { enabled?: boolean; reason?: string; credentials?: CredentialRow[] };
-    try { page = await api('/credentials'); }
-    catch (error) { host.replaceChildren(element('p', `读不到密码与登录：${errorMessage(error)}`, 'muted')); return false; }
+    let page: { enabled?: boolean; reason?: string; credentials?: CredentialRow[] } & Partial<CredentialGroup>;
+    try { page = await api(listPath); }
+    catch (error) { if (roomId && openGroupId !== roomId) return true; host.replaceChildren(element('p', `读不到${roomId ? '频道凭据' : '密码与登录'}：${errorMessage(error)}`, 'muted')); return false; }
+    // Another group was opened meanwhile: this answer is not for what is on the page.
+    if (roomId && openGroupId !== roomId) return true;
     if (!page?.enabled) { host.replaceChildren(element('p', `密码库没开：${page?.reason ?? '这台 AEEIS 没配密码库'}。开了以后才能在这里加登录。`, 'muted')); return false; }
+    if (roomId) {
+      const before = JSON.stringify(group);
+      group = { id: roomId, canManage: page.canManage === true, canApprove: page.canApprove === true, archived: page.archived === true, bots: Array.isArray(page.bots) ? page.bots : [] };
+      // The add forms offer the Bots and choices of the group as it was read; nothing typed is lost while it stays the same.
+      if (before !== undefined && before !== JSON.stringify(group)) { adder = undefined; keyAdder = undefined; }
+    }
     draw(Array.isArray(page.credentials) ? page.credentials : []);
     return true;
   };
@@ -2066,8 +2088,8 @@ function renderCredentialsPanel(host: HTMLElement): void {
     const username = credentialInput('用户名', 'text', { name: 'username', required: true, autocomplete: 'off' });
     const password = credentialInput('密码', 'password', { name: 'password', required: true, autocomplete: 'new-password' });
     const totp = credentialInput('两步验证密钥（可不填）', 'password', { name: 'totp', autocomplete: 'off', placeholder: '网站给的那串字母，不是 6 位数' });
-    const policy = credentialPolicyFields();
-    const tip = element('p', '给 Bot 的账号只给它该有的权限：单独的账号、只读角色、权限小的组织成员。登录后 Bot 做的每一步还是按它平时的审批走。', 'muted');
+    const policy = credentialPolicyFields(undefined, group);
+    const tip = element('p', group ? '给群用单独的账号，只给它该有的权限。登录后 Bot 看到的页面和截图只有群主看得到；写进结果、发回群里的内容，群里的人都看得到。' : '给 Bot 的账号只给它该有的权限：单独的账号、只读角色、权限小的组织成员。登录后 Bot 做的每一步还是按它平时的审批走。', 'muted');
     const save = element('button', '存下') as HTMLButtonElement; save.type = 'submit';
     form.append(label.wrap, sites.wrap, username.wrap, password.wrap, totp.wrap, ...policy.nodes, tip, save);
     form.addEventListener('submit', event => {
@@ -2075,7 +2097,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
       const chosen = policy.read();
       save.disabled = true;
       void run(async () => {
-        const created = await withEdgeSpaceCheck(confirmEdgeSpaces => api('/credentials', {
+        const created = await withEdgeSpaceCheck(confirmEdgeSpaces => api(listPath, {
           label: label.input.value, origins: credentialOrigins(sites.input.value), username: username.input.value, password: password.input.value,
           ...(totp.input.value.trim() ? { totp: totp.input.value } : {}), policy: chosen, ...(confirmEdgeSpaces ? { confirmEdgeSpaces } : {}),
         }, 'POST'));
@@ -2100,14 +2122,14 @@ function renderCredentialsPanel(host: HTMLElement): void {
     const site = credentialInput('API 的主机（只写一个，常常和网站不一样）', 'text', { name: 'origin', required: true, placeholder: 'api.github.com' });
     const value = credentialInput('API Key', 'password', { name: 'value', required: true, autocomplete: 'new-password' });
     const where = apiKeyFields();
-    const policy = credentialPolicyFields();
+    const policy = credentialPolicyFields(undefined, group);
     const save = element('button', '存下') as HTMLButtonElement; save.type = 'submit';
     form.append(label.wrap, site.wrap, value.wrap, ...where.nodes, ...policy.nodes, save);
     form.addEventListener('submit', event => {
       event.preventDefault();
       save.disabled = true;
       void run(async () => {
-        const created = await api('/credentials', { kind: 'api_key', label: label.input.value, origin: credentialOrigins(site.input.value)[0] ?? '', value: value.input.value, ...where.read(), policy: policy.read() }, 'POST');
+        const created = await api(listPath, { kind: 'api_key', label: label.input.value, origin: credentialOrigins(site.input.value)[0] ?? '', value: value.input.value, ...where.read(), policy: policy.read() }, 'POST');
         value.input.value = '';
         keyAdder = undefined;
         return created;
@@ -2124,12 +2146,12 @@ function renderCredentialsPanel(host: HTMLElement): void {
     const site = credentialInput('API 的主机', 'text', { name: 'origin', required: true, value: credential.origins[0] ?? '' });
     const value = credentialInput('新的 API Key（不换就空着）', 'password', { name: 'value', autocomplete: 'new-password' });
     const where = apiKeyFields(credential.apiKey);
-    const policy = credentialPolicyFields(credential.policy);
+    const policy = credentialPolicyFields(credential.policy, group);
     openFill = policy.fill;
     const save = element('button', '保存') as HTMLButtonElement; save.type = 'submit';
     const cancel = element('button', '取消', 'quiet-button') as HTMLButtonElement; cancel.type = 'button';
     cancel.addEventListener('click', () => { opened = undefined; void load(); });
-    form.append(label.wrap, site.wrap, element('small', '改了主机、git 的主机，或加了仓库，之前的「允许」都作废。', 'muted'), value.wrap, ...where.nodes, ...policy.nodes, save, cancel);
+    form.append(label.wrap, site.wrap, element('small', group ? '改了主机，要把 Key 重新填一次。让它能做的事变多了（能改东西、加了仓库等），之前的「允许」都作废；编辑改的，还会从「不问」退回到问群主。' : '改了主机、git 的主机，或加了仓库，之前的「允许」都作废。', 'muted'), value.wrap, ...where.nodes, ...policy.nodes, save, cancel);
     form.addEventListener('submit', event => {
       event.preventDefault();
       void run(async () => {
@@ -2148,16 +2170,32 @@ function renderCredentialsPanel(host: HTMLElement): void {
     form.autocomplete = 'off';
     const label = credentialInput('名字', 'text', { name: 'label', required: true, value: credential.label });
     const sites = credentialInput('网站', 'text', { name: 'origins', required: true, value: credential.origins.join(' ') });
-    const policy = credentialPolicyFields(credential.policy);
+    const policy = credentialPolicyFields(credential.policy, group);
     openFill = policy.fill;
     const save = element('button', '保存') as HTMLButtonElement; save.type = 'submit';
     const cancel = element('button', '取消', 'quiet-button') as HTMLButtonElement; cancel.type = 'button';
     cancel.addEventListener('click', () => { opened = undefined; void load(); });
-    form.append(label.wrap, sites.wrap, element('small', '改了网站，之前的「允许」都作废，存下的登录态也清掉。', 'muted'), ...policy.nodes, save, cancel);
+    // §7.2: a site added to the group's login needs the whole login typed again, so nobody sends it somewhere without having it.
+    const username = credentialInput('用户名（加了网站，要重新填）', 'text', { name: 'username' });
+    const password = credentialInput('密码（加了网站，要重新填）', 'password', { name: 'password', autocomplete: 'new-password' });
+    const totp = credentialInput('两步验证密钥（空着就去掉它）', 'password', { name: 'totp' });
+    const addsSite = () => Boolean(group) && credentialOrigins(sites.input.value).some(origin => !credential.origins.includes(origin));
+    const again = group ? [username.wrap, password.wrap, ...(credential.hasTotp ? [totp.wrap] : [])] : [];
+    const showAgain = () => { const needed = addsSite(); for (const node of again) node.hidden = !needed; username.input.required = needed; password.input.required = needed; };
+    sites.input.addEventListener('input', showAgain); showAgain();
+    form.append(label.wrap, sites.wrap, element('small', `改了网站，之前的「允许」都作废，存下的登录态也清掉。${group ? '加了网站，还要把用户名和密码重新填一次。' : ''}`, 'muted'), ...again, ...policy.nodes, save, cancel);
     form.addEventListener('submit', event => {
       event.preventDefault();
       const chosen = policy.read();
-      void run(() => api(`/credentials/${encodeURIComponent(credential.id)}`, { label: label.input.value, origins: credentialOrigins(sites.input.value), policy: chosen }, 'PUT').then(result => { opened = undefined; return result; }), '改好了。');
+      const body = { label: label.input.value, origins: credentialOrigins(sites.input.value), policy: chosen,
+        ...(addsSite() ? { username: username.input.value, password: password.input.value, ...(credential.hasTotp ? { totp: totp.input.value.trim() ? totp.input.value : null } : {}) } : {}) };
+      void run(async () => {
+        const changed = await withEdgeSpaceCheck(confirmEdgeSpaces => api(`/credentials/${encodeURIComponent(credential.id)}`, { ...body, ...(confirmEdgeSpaces ? { confirmEdgeSpaces } : {}) }, 'PUT'));
+        if (changed === undefined) return false;
+        password.input.value = ''; totp.input.value = '';
+        opened = undefined;
+        return changed;
+      }, '改好了。');
     });
     return form;
   };
@@ -2198,15 +2236,15 @@ function renderCredentialsPanel(host: HTMLElement): void {
     void api<{ grants?: CredentialGrantRow[] }>(`/credentials/${encodeURIComponent(credential.id)}/grants`).then(answer => {
       const live = (answer.grants ?? []).filter(grant => !grant.revokedAt);
       box.replaceChildren();
-      if (!live.length) { box.append(element('small', credential.policy.approval === 'auto' ? '设成了不问，用不着允许。' : '还没有允许：Bot 第一次用时会问你。', 'muted')); return; }
+      if (!live.length) { box.append(element('small', credential.policy.approval === 'auto' ? '设成了不问，用不着允许。' : `还没有允许：Bot 第一次用时会问${group ? '群主' : '你'}。`, 'muted')); return; }
       for (const grant of live) {
         const line = element('div', '', 'credential-grant');
         line.dataset.grant = grant.id;
-        const where = grant.roomId ? `在「${credentialRoomName(grant.roomId)}」群里` : '';
-        const what = grant.scope === 'lasting' ? `${credentialBotName(grant.botId)} ${where}以后都能用` : `${credentialBotName(grant.botId)} ${where}只在一个 Run 里能用`;
+        const where = grant.roomId && !group ? `在「${credentialRoomName(grant.roomId)}」群里` : '';
+        const what = grant.scope === 'lasting' ? `${botName(grant.botId)} ${where}以后都能用` : `${botName(grant.botId)} ${where}只在一个 Run 里能用`;
         line.append(element('span', `${what}（${credentialWhen(grant.grantedAt)} 允许）`));
         const revoke = element('button', '撤回', 'quiet-button') as HTMLButtonElement; revoke.type = 'button';
-        revoke.addEventListener('click', () => { void run(() => api(`/credentials/${encodeURIComponent(credential.id)}/grants/${encodeURIComponent(grant.id)}`, undefined, 'DELETE'), `撤回了：${credentialBotName(grant.botId)} 下次用会再问你。`); });
+        revoke.addEventListener('click', () => { void run(() => api(`/credentials/${encodeURIComponent(credential.id)}/grants/${encodeURIComponent(grant.id)}`, undefined, 'DELETE'), `撤回了：${botName(grant.botId)} 下次用会再问${group ? '群主' : '你'}。`); });
         line.append(revoke);
         box.append(line);
       }
@@ -2216,7 +2254,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
   const usesBox = (credential: CredentialRow): HTMLElement => {
     const box = element('div', '', 'credential-detail');
     box.append(element('small', '读取使用记录…', 'muted'));
-    void api<{ uses?: CredentialUseRow[] }>(`/credentials/${encodeURIComponent(credential.id)}/uses?limit=30`).then(answer => {
+    void api<{ uses?: CredentialUseRow[]; people?: Record<string, string> }>(`/credentials/${encodeURIComponent(credential.id)}/uses?limit=30`).then(answer => {
       const uses = answer.uses ?? [];
       box.replaceChildren();
       if (!uses.length) { box.append(element('small', '还没有记录。', 'muted')); return; }
@@ -2224,12 +2262,12 @@ function renderCredentialsPanel(host: HTMLElement): void {
       for (const use of uses) {
         // The actor did it: a Bot (`bot:<id>`) or the owner. A grant also names the Bot it was given to.
         const byBot = use.actor.startsWith('bot:');
-        const who = byBot ? credentialBotName(use.actor.slice(4)) : '你';
+        const who = byBot ? botName(use.actor.slice(4)) : answer.people?.[use.actor] ?? (!group || use.actor === sessionPrincipal ? '你' : use.actor === 'aeeis' ? 'AEEIS' : '群里的人');
         // Clearing the saved login is kept as an `update` with that reason (older code still reads it); say what was done.
         const cleared = use.action === 'update' && use.reason === '清掉了登录态';
         const what = cleared ? '清掉了登录态'
-          : use.action === 'grant' && !byBot && use.botId ? `允许 ${credentialBotName(use.botId)} 用`
-          : use.action === 'revoke' && !byBot && use.botId ? `撤回了 ${credentialBotName(use.botId)} 的允许`
+          : use.action === 'grant' && !byBot && use.botId ? `允许 ${botName(use.botId)} 用`
+          : use.action === 'revoke' && !byBot && use.botId ? `撤回了 ${botName(use.botId)} 的允许`
           : credential.kind === 'api_key' && use.action === 'path_denied' ? '没让发一个请求'
           : `${CREDENTIAL_ACTION[use.action] ?? use.action}${use.field ? CREDENTIAL_FIELD[use.field] ?? '' : ''}`;
         const where = use.origin ? `（${credentialSites([use.origin])}）` : '';
@@ -2240,15 +2278,30 @@ function renderCredentialsPanel(host: HTMLElement): void {
     }, error => { box.replaceChildren(element('small', errorMessage(error), 'muted')); });
     return box;
   };
+  /** What someone who may not manage them sees: names and sites (§7). */
+  const drawNames = (credentials: CredentialRow[]): void => {
+    const list = element('div', '', 'member-list');
+    if (!credentials.length) list.append(element('p', '这个群还没有频道凭据。', 'muted'));
+    for (const credential of credentials) {
+      const item = element('div', '', 'member-row credential-row');
+      item.dataset.credential = credential.id;
+      const title = element('strong', credential.label);
+      if (credential.kind === 'api_key') { const tags = element('span', '', 'member-tags'); tags.append(memberTag('API Key')); title.append(tags); }
+      item.append(title, element('small', credentialSites(credential.origins)));
+      list.append(item);
+    }
+    host.replaceChildren(list, element('p', '群主和编辑可以加、改和删除。', 'muted'));
+  };
   const draw = (credentials: CredentialRow[]): void => {
+    if (group && !group.canManage) { drawNames(credentials); return; }
     adder ??= addForm(); keyAdder ??= keyAddForm();
     openFill = undefined;
     shown = credentials;
-    savedCredentials = { at: Date.now(), list: credentials };
+    if (!group) savedCredentials = { at: Date.now(), list: credentials };
     drawnBots = botNames();
-    host.replaceChildren(adder.node, keyAdder.node);
+    if (group?.archived) host.replaceChildren(element('p', '这个群归档了：频道凭据用不了，也不能加和改，只能看和删。', 'muted')); else host.replaceChildren(adder.node, keyAdder.node);
     const list = element('div', '', 'member-list');
-    if (!credentials.length) list.append(element('p', '还没有存登录或 API Key。', 'muted'));
+    if (!credentials.length) list.append(element('p', group ? '这个群还没有频道凭据。' : '还没有存登录或 API Key。', 'muted'));
     for (const credential of credentials) {
       const isKey = credential.kind === 'api_key';
       const item = element('div', '', 'member-row credential-row');
@@ -2261,10 +2314,10 @@ function renderCredentialsPanel(host: HTMLElement): void {
       if (isKey && credential.apiKey?.git) tags.append(memberTag(`git：${credential.apiKey.git.repos.length} 个仓库`));
       if (credential.fillLimited && Date.now() - Date.parse(credential.fillLimited.at) < 60 * 60_000) tags.append(memberTag('这一小时登录太多次', 'pending'));
       if (credential.hasTotp) tags.append(memberTag('有两步验证'));
-      if (credential.createdBy?.kind === 'bot') tags.append(memberTag(`${credentialBotName(credential.createdBy.botId)} 注册的`));
+      if (credential.createdBy?.kind === 'bot') tags.append(memberTag(`${botName(credential.createdBy.botId)} 注册的`));
       if (credential.weakPassword) tags.append(memberTag('密码较弱', 'pending'));
       if (credential.policy.approval !== 'first_use') tags.append(memberTag(credential.policy.approval === 'auto' ? '不问' : '每个 Run 都问'));
-      if (credential.policy.bots.length) tags.append(memberTag(`只给 ${credential.policy.bots.map(credentialBotName).join('、')}`));
+      if (credential.policy.bots.length) tags.append(memberTag(`只给 ${credential.policy.bots.map(botName).join('、')}`));
       if (credential.policy.rooms.length) tags.append(memberTag(`也在 ${credential.policy.rooms.length} 个群里用`));
       title.append(tags);
       const facts = [credentialSites(credential.origins), credential.apiKey?.git ? `git ${credential.apiKey.git.host.replace(/^https:\/\//, '')}：${credential.apiKey.git.repos.join('、')}` : '', credential.usernameHint ? `用户名 ${credential.usernameHint}` : '', credential.lastUsedAt ? `上次用：${credentialWhen(credential.lastUsedAt)}` : '还没用过'].filter(Boolean).join(' · ');
@@ -2291,7 +2344,7 @@ function renderCredentialsPanel(host: HTMLElement): void {
         button.addEventListener('click', () => { opened = opened?.id === credential.id && opened.part === part ? undefined : { id: credential.id, part }; draw(credentials); });
         return button;
       };
-      const frozen = credential.status === 'frozen';
+      const frozen = credential.status === 'frozen' || Boolean(group?.archived);
       const clear = element('button', '清掉登录态', 'quiet-button') as HTMLButtonElement; clear.type = 'button';
       clear.title = '删掉存下的 cookie，下次用密码重新登录';
       clear.addEventListener('click', () => { void run(() => api(`/credentials/${encodeURIComponent(credential.id)}/session`, undefined, 'DELETE'), `清掉了「${credential.label}」的登录态，下次重新登录。正在用它的 Run 可能在结束前再存一份；要彻底清掉，等它结束再点一次。`); });
@@ -2312,6 +2365,13 @@ function renderCredentialsPanel(host: HTMLElement): void {
   };
   host.replaceChildren(element('p', '正在读取…', 'muted'));
   void load();
+}
+/** 「频道凭据」 in the open group (§7.2). */
+function openChannelCredentials(): void {
+  const panel = $('channel-credentials'), body = $('channel-credentials-body');
+  if (!panel || !body || !openGroupId) return;
+  panel.hidden = false;
+  renderCredentialsPanel(body, openGroupId);
 }
 function loadCredentials(): void {
   const host = $('credentials-panel');
@@ -5197,6 +5257,8 @@ function hideChannelSurfaces(): void {
   stopStudioPlay();
   studioIndex = -1;
   studioKey = '';
+  const credentials = $('channel-credentials');
+  if (credentials) { credentials.hidden = true; $('channel-credentials-body')?.replaceChildren(); }
   const memory = $('channel-memory');
   const profile = $('channel-bot');
   const studio = $('channel-studio');
@@ -6947,7 +7009,7 @@ function conversationDecisionCard(task: ConversationTaskView, answerDraft = ''):
     // Stage 6a-3 (credential vault §7): the words come from the vault (the credential's name and site), never the model.
     card.dataset.kind = 'credential';
     const keyNote = apiKeyNote(action.reason);
-    card.setAttribute('aria-label', `「${task.title}」想用你存的${keyNote ? ' API Key' : '登录'}`);
+    card.setAttribute('aria-label', `「${task.title}」想用${groupCredentialCard(action.reason) ? '频道凭据' : `你存的${keyNote ? ' API Key' : '登录'}`}`);
     card.append(element('strong', credentialCardTitle(action.reason), 'decision-card-title'));
     card.append(element('p', keyNote ?? '它看不到密码：密码由单独的登录浏览器填，只填进这个登录绑定的网站。允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run。', 'decision-card-note'));
     const actions = element('div', '', 'decision-card-actions');
@@ -9096,6 +9158,8 @@ async function keepTeachingProfile(): Promise<void> {
 $('channel-board-open')?.addEventListener('click', () => { void showChannelBoard().catch(error => message(errorMessage(error))); });
 $('channel-board-more')?.addEventListener('click', () => { void showChannelBoard().catch(error => message(errorMessage(error))); });
 $('channel-board-close')?.addEventListener('click', () => { hideChannelBoard(); renderGroupTranscript(); });
+$('channel-credentials-open')?.addEventListener('click', openChannelCredentials);
+$('channel-credentials-close')?.addEventListener('click', () => { const panel = $('channel-credentials'); if (panel) { panel.hidden = true; $('channel-credentials-body')?.replaceChildren(); } });
 $('channel-memory-open')?.addEventListener('click', () => { void openChannelMemory().catch(error => message(errorMessage(error))); });
 $('channel-memory-close')?.addEventListener('click', () => { const panel = $('channel-memory'); if (panel) panel.hidden = true; });
 $('channel-memory-form')?.addEventListener('submit', event => { void saveChannelMemory(event).catch(error => message(errorMessage(error))); });
@@ -11095,7 +11159,7 @@ function renderRunDecision(run: RunView): void {
     } else if (isReview && pendingAction && pendingAction.ref.startsWith(CREDENTIAL_REF_PREFIX)) {
       const item = element('div', '', 'review-fact');
       const keyNote = apiKeyNote(pendingAction.reason);
-      item.append(element('small', keyNote ? '想用你存的 API Key' : '想用你存的登录'), element('strong', credentialCardTitle(pendingAction.reason)));
+      item.append(element('small', groupCredentialCard(pendingAction.reason) ? '想用频道凭据' : keyNote ? '想用你存的 API Key' : '想用你存的登录'), element('strong', credentialCardTitle(pendingAction.reason)));
       reviewGrid.append(item);
       reviewTasks.append(element('p', keyNote ? `${keyNote}拒绝时这一步不做，Run 会继续。` : '它看不到密码：密码由单独的登录浏览器填，只填进这个登录绑定的网站。允许：以后这个 Bot 用它不再问（设成每个 Run 都问的登录除外）；只允许这一次：只给这个 Run；拒绝时这一步不做，Run 会继续，执行器会知道原因。', 'muted'));
       if (!readOnlyShare && run.canEdit !== false) {

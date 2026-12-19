@@ -123,4 +123,35 @@ describe('PostgreSQL credential vault (credential vault design §3, §4)', () =>
     await vault.remove(alice, created.id);
     expect((await raw.query('SELECT count(*)::int AS n FROM aeeis_credential_sessions')).rows[0].n).toBe(0);
   });
+
+  it.skipIf(!databaseUrl)('keeps a group’s credentials apart from a person’s, and deletes them with the group (§7.2)', async () => {
+    const db = await isolatedPostgres(databaseUrl!);
+    cleanup.push(() => db.close());
+    const keys = PostgresCredentialStore.keyStore(db.url);
+    cleanup.push(() => keys.close());
+    const store = new PostgresCredentialStore(db.url, vaultCipher(randomBytes(32), keys.keys));
+    cleanup.push(() => store.close());
+    await store.init();
+    // The group and a person share an id on purpose: the owner's kind keeps them apart.
+    const vault = new CredentialVault(store, { ownedBotIds: async () => ['bot-a'], groupRoom: async () => ({ title: '群', owner: 'alice', active: true, people: [], bots: [{ id: 'bot-a', name: 'A' }] }) });
+    const value = { label: 'GitHub', origins: ['https://github.com'], username: 'alice@example.com', password: PASSWORD };
+    const own = await vault.create(alice, value);
+    const shared = await vault.createInRoom(alice, 'alice', value);
+    const gone = await vault.createInRoom(alice, 'room-2', value);
+    await vault.remove(alice, gone.id);
+    expect((await vault.list(alice)).map(item => item.id)).toEqual([own.id]);
+    expect((await vault.listRoom(alice, 'alice')).credentials.map(item => item.id)).toEqual([shared.id]);
+    expect(await store.roomsWithCredentials('team-a')).toEqual(['alice']);
+    const run = { tenantId: 'team-a', runId: 'run-1', botId: 'bot-a', botOwner: 'alice', requester: 'alice', roomId: 'alice' };
+    await vault.grant(alice, shared.id, run, 'lasting');
+    expect(await vault.check(run, shared.id)).toEqual({ ok: true, via: 'lasting' });
+    expect(await vault.purgeRooms('team-b', ['alice', 'room-2'], 10)).toBe(0);
+    expect(await vault.purgeRooms('team-a', [], 10)).toBe(0);
+    let steps = 0;
+    while (await vault.purgeRooms('team-a', ['alice', 'room-2', 'room-none'], 10)) if (++steps > 5) throw new Error('never done');
+    const raw = new pg.Pool({ connectionString: db.url }); cleanup.push(() => raw.end());
+    expect((await raw.query("SELECT count(*)::int AS n FROM aeeis_credential_uses WHERE owner_kind='channel'")).rows[0].n).toBe(0);
+    expect((await raw.query('SELECT count(*)::int AS n FROM aeeis_credential_grants')).rows[0].n).toBe(0);
+    expect((await vault.list(alice)).map(item => item.id)).toEqual([own.id]);
+  });
 });

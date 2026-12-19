@@ -54,7 +54,7 @@ import { isSourceReadTool, isSourceTool, isStructuredSourceTool, isPdfTool } fro
 import { boundedExecutorInput, boundedObservations, receiptsWithEarlierResults } from './prompt-context.js';
 /** Source reads in the reviewer's input keep their earlier budget; the larger observation budget is for web evidence. */
 const REVIEW_SOURCE_OBSERVATION_CHARS = 10_000;
-import { approvalReason, browserSession, credentialOfRef, credentialRef, credentialsGuidance, CREDENTIALS_LIST_TOOL, isSignUpRef, gitUrl, KEY_BASE_URL, KEY_TOOLS, keyRelayReviewGuidance, keyRelays, keysGuidance, keysOf, missingToolGuidance, runUseContext, SIGN_UP_CAUTION, signUpOf, signUpReason, signUpRef, type RunCredentialPort } from './run-credentials.js';
+import { approvalReason, browserSession, credentialOfRef, credentialRef, credentialsGuidance, CREDENTIALS_LIST_TOOL, isSignUpRef, gitUrl, KEY_BASE_URL, KEY_TOOLS, keyRelayReviewGuidance, keyRelays, keysGuidance, keysOf, missingToolGuidance, plannerCredentialsGuidance, runUseContext, SIGN_UP_CAUTION, signUpOf, signUpReason, signUpRef, type RunCredentialPort } from './run-credentials.js';
 import type { RunUseContext } from '../credential-vault.js';
 import { acceptWorkingSummary, captureWorkingOriginals, compactionInput, compactionSystem, isContextTool, lookupWorkingMemory, memoryRecallGuidance, WorkingMemoryLookupRejected, manifestCurrent, newWorkingMemory, prepareWorkingManifest, workingMemoryGuidance, workingMemoryInput, workingObservations, workingDependencies, workingOriginalIds, WORKING_MEMORY_LIMITS, type WorkingManifest } from './working-memory.js';
 import { executionLimitReason, executionLimitsSchema, nodeModelCalls, runSourceReadUsage, sourceReadUsage, type ExecutionLimits } from './execution-limits.js';
@@ -2877,6 +2877,7 @@ export class AgentEngine {
     await this.call(run, model, 'planner', {
       system: plannerBase
         + '\nPlan a small number of useful tasks from source summaries. CSV schema, row counts, statistics and samples are sufficient for planning. Instruct executors to use sources.csvQuery for whole-file analysis and bounded readers (sources.sample, sources.markdownOutline/markdownSection, sources.jsonSummary/jsonRead or sources.read) for relevant details. Avoid exhaustive paging or copying raw sources into task instructions.'
+        + await this.plannerCredentials(run)
         + (feedback ? '\nRevise previousPlan to satisfy userFeedback while preserving the original goal and earlier requirements. User feedback does not grant additional tools or permissions. Include evidenceRequirements on tasks when evidence is required.' : '')
         + (usesProjectPulse(run) ? projectPulsePlannerGuidance : singleWriterPlannerGuidance)
         + (!run.context.sources.length && !historyMetadata.length ? sourcelessPlannerGuidance : '')
@@ -3241,8 +3242,8 @@ export class AgentEngine {
         // Only what this Run has the tools for: logins need the browser, API keys a shell or Python.
         listed = listed.filter(item => item.kind === 'api_key' ? keys : logins);
         const apiKeys = listed.filter(item => item.kind === 'api_key');
-        const result = { credentials: listed.filter(item => item.kind !== 'api_key').map(item => ({ id: item.id, name: item.label, sites: item.origins, ...(item.usernameHint ? { username: item.usernameHint } : {}), hasTotp: item.hasTotp })),
-          ...(apiKeys.length ? { keys: apiKeys.map(item => ({ id: item.id, name: item.label, host: item.origins[0] ? new URL(item.origins[0]).host : '', url: `${KEY_BASE_URL}${item.id}`, changes: Boolean(item.changes),
+        const result = { credentials: listed.filter(item => item.kind !== 'api_key').map(item => ({ id: item.id, name: item.label, ...(item.group ? { group: true } : {}), sites: item.origins, ...(item.usernameHint ? { username: item.usernameHint } : {}), hasTotp: item.hasTotp })),
+          ...(apiKeys.length ? { keys: apiKeys.map(item => ({ id: item.id, name: item.label, ...(item.group ? { group: true } : {}), host: item.origins[0] ? new URL(item.origins[0]).host : '', url: `${KEY_BASE_URL}${item.id}`, changes: Boolean(item.changes),
             ...(item.git ? { git: { host: new URL(item.git.host).host, repos: item.git.repos.map(repo => ({ repo, url: gitUrl(item.id, repo) })) } } : {}),
             ...(item.passTypes?.length ? { passTypes: item.passTypes } : {}) })) } : {}),
           note: `Use a login's id as "session" in a browser call${apiKeys.length ? ', and a key\'s id in "keys" of a shell or python call' : ''}. Values are never shown.`, ...(listed.length ? {} : { found: 'no saved logins this Run may use' }) };
@@ -3877,6 +3878,14 @@ export class AgentEngine {
     if (!this.credentials || !context || !(run.approvedTools ?? []).some(tool => tools.includes(tool.id))) return undefined;
     const ready = await (this.credentials.ready?.(run.id) ?? Promise.resolve(true)).catch(() => false);
     return ready ? context : undefined;
+  }
+  /** What the planner is told about saved credentials: only those this Run has the tool and host for. */
+  private async plannerCredentials(run: AgentRun): Promise<string> {
+    const [logins, keys] = await Promise.all([this.savedLogins(run), this.savedKeys(run)]);
+    const context = logins ?? keys;
+    if (!this.credentials || !context) return '';
+    const listed = await this.credentials.listForRun(context).catch(() => []);
+    return plannerCredentialsGuidance(listed.filter(view => view.kind === 'api_key' ? keys : logins));
   }
   /** Saved logins or API keys this Run has no tool for: the model says what is missing instead of guessing (§6.1). */
   private async unusableCredentials(run: AgentRun): Promise<string> {
