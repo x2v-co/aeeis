@@ -10562,10 +10562,12 @@ function currentPlanningDecision(goal = conversationExecutionGoal(), extraTools 
 /**
  * Saved logins and API keys need a tool the chat may not give (§6.1): a key needs shell, a login the browser. The tools
  * stay the owner's choice, so a message that names one gets an offer to bring the tool along, for that message only.
+ * Signing up for an account (§5.6) needs the browser too, and names nothing saved: the words are what there is to go by.
+ * `open`: a Run here could keep an account in the vault.
  */
-let savedCredentials: { at: number; list: CredentialRow[] } = { at: 0, list: [] };
+let savedCredentials: { at: number; list: CredentialRow[]; open?: boolean } = { at: 0, list: [] };
 /** §7.2: the credentials of the group the message's task came from, those this Bot can use there. */
-let groupCredentials: { roomId: string; agent: string; at: number; list: CredentialRow[] } | undefined;
+let groupCredentials: { roomId: string; agent: string; at: number; list: CredentialRow[]; open?: boolean } | undefined;
 let onceTools: { conversationId: string; tools: string[] } | undefined;
 function onceToolsHere(): string[] {
   return conversation && onceTools?.conversationId === conversation.id && rosterView() === 'bot' && !selectedWorkGrant() ? onceTools.tools : [];
@@ -10573,13 +10575,14 @@ function onceToolsHere(): string[] {
 /** Read when the person starts on a message, at most once a minute: a key may have been added in another window. */
 function readSavedCredentials(): void {
   if (rosterView() !== 'bot' || !conversation || conversation.botOwner || Date.now() - savedCredentials.at < 60_000) return;
-  savedCredentials = { at: Date.now(), list: savedCredentials.list };
+  savedCredentials = { ...savedCredentials, at: Date.now() };
   const epoch = conversationEpoch;
   void api<{ enabled?: boolean; credentials?: CredentialRow[] }>('/credentials').then(page => {
     if (epoch !== conversationEpoch) { savedCredentials.at = 0; return; }
+    savedCredentials.open = page?.enabled === true;
     savedCredentials.list = page?.enabled && Array.isArray(page.credentials) ? page.credentials : [];
     syncToolHint();
-  }).catch(() => { savedCredentials.list = []; });
+  }).catch(() => { savedCredentials.list = []; savedCredentials.open = false; });
 }
 /** The same for the group of the task the message goes to. Only its owner's Bots in it can use them, and none once it is archived. */
 function readGroupCredentials(): void {
@@ -10587,12 +10590,13 @@ function readGroupCredentials(): void {
   if (!roomId || rosterView() !== 'bot' || !conversation || conversation.botOwner) return;
   const last = groupCredentials?.roomId === roomId && groupCredentials.agent === agent ? groupCredentials : undefined;
   if (last && Date.now() - last.at < 60_000) return;
-  const reading = groupCredentials = { roomId, agent, at: Date.now(), list: last?.list ?? [] };
+  const reading = groupCredentials = { roomId, agent, at: Date.now(), list: last?.list ?? [], open: last?.open ?? false };
   void api<{ enabled?: boolean; archived?: boolean; bots?: Array<{ id: string }>; credentials?: CredentialRow[] }>(`/rooms/${encodeURIComponent(roomId)}/credentials`).then(page => {
     if (groupCredentials !== reading) return;
-    reading.list = page?.enabled && !page.archived && page.bots?.some(bot => bot.id === agent) && Array.isArray(page.credentials) ? page.credentials : [];
+    reading.open = page?.enabled === true && !page.archived && Boolean(page.bots?.some(bot => bot.id === agent));
+    reading.list = reading.open && Array.isArray(page.credentials) ? page.credentials : [];
     syncToolHint();
-  }).catch(() => { reading.list = []; });
+  }).catch(() => { reading.list = []; reading.open = false; });
 }
 /** What a Run of this message could use: in a group's task that group's, and one's own opened to it (§7.1); otherwise one's own. */
 function usableCredentials(): CredentialRow[] {
@@ -10600,8 +10604,21 @@ function usableCredentials(): CredentialRow[] {
   if (!roomId) return savedCredentials.list;
   return [...(groupCredentials?.roomId === roomId && groupCredentials.agent === lifeAgent(conversation) ? groupCredentials.list : []), ...savedCredentials.list.filter(credential => credential.policy.rooms.includes(roomId))];
 }
-/** The saved credentials this message names whose tool the chat would not give. */
-function missingCredentialTools(text: string): { tool: string; label: string }[] {
+/** Whether a Run of this message could sign up for an account: the vault is on and, for a group's task, the Bot is in that live group (§7.3). */
+function canSignUp(): boolean {
+  const roomId = conversationTargetTask()?.roomId;
+  if (!roomId) return savedCredentials.open === true;
+  return groupCredentials?.roomId === roomId && groupCredentials.agent === lifeAgent(conversation) && groupCredentials.open === true;
+}
+/** A message asking for a new account: 注册 with 账号 or a site near it, or the English for it. Only an offer hangs on it, so it stays simple. */
+function asksForSignUp(text: string): boolean {
+  const account = '(?:账号|帐号|账户|帐户)', site = '(?:https?:\\/\\/|[a-z0-9-]+\\.[a-z]{2,})', near = '[^。！？；\\n]{0,60}';
+  const join = '(?<!不要|不用|不能|不|别|已|已经)注册(?!用户|人数|量|率|表|商标|公司|资本|过)';
+  return new RegExp(`${join}${near}(?:${account}|${site})|(?:${account}|${site})${near}${join}`, 'i').test(text)
+    || /\b(?:sign\s?up (?:for|on|at|with)|(?:create|register|open)(?: for)? (?:an?|a new|the) (?:[\w.-]+ )?account)\b/i.test(text);
+}
+/** The tools this message needs and the chat would not give: for the saved credentials it names, and to sign up for an account. */
+function missingCredentialTools(text: string): { tool: string; why: string }[] {
   const agent = lifeAgent(conversation);
   // The vault is for the person's own Bots, not the built-in ones.
   if (!ownedBotRecords.some(bot => bot.id === agent)) return [];
@@ -10615,9 +10632,10 @@ function missingCredentialTools(text: string): { tool: string; label: string }[]
     const tool = tools.find(id => offeredTools.includes(id));
     if (!tool || found.has(tool) || tools.some(id => given.has(id))) continue;
     const named = [credential.label, ...credential.origins.map(origin => new URL(origin).host)].some(name => said.includes(name.toLowerCase()));
-    if (named || (isKey && /api[\s_-]?key/.test(said))) found.set(tool, credential.label);
+    if (named || (isKey && /api[\s_-]?key/.test(said))) found.set(tool, `用「${credential.label}」要 ${tool}`);
   }
-  return [...found].map(([tool, label]) => ({ tool, label }));
+  if (!found.has('browser') && offeredTools.includes('browser') && !given.has('browser') && canSignUp() && asksForSignUp(text)) found.set('browser', '注册账号要 browser');
+  return [...found].map(([tool, why]) => ({ tool, why }));
 }
 function syncToolHint(): void {
   const hint = $('conversation-tool-hint');
@@ -10635,7 +10653,7 @@ function syncToolHint(): void {
   const choose = (tools: string[]) => { if (conversation) onceTools = { conversationId: conversation.id, tools }; updateConversationControls(); };
   const button = (text: string, act: () => void) => { const node = element('button', text, 'quiet-button') as HTMLButtonElement; node.type = 'button'; node.addEventListener('click', act); return node; };
   const parts: HTMLElement[] = [];
-  for (const { tool, label } of missing) parts.push(element('span', `用「${label}」要 ${tool}，这个对话现在没给。`), button(`这次带上 ${tool}`, () => choose([...chosen, tool])));
+  for (const { tool, why } of missing) parts.push(element('span', `${why}，这个对话现在没给。`), button(`这次带上 ${tool}`, () => choose([...chosen, tool])));
   if (usable && chosen.length) parts.push(element('span', `这次会带上 ${chosen.join('、')}，只管下一条。`), button('不带了', () => choose([])));
   hint.hidden = !parts.length;
   hint.replaceChildren(...parts);
