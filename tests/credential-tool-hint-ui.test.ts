@@ -121,4 +121,55 @@ describe('a message that needs a tool the chat does not give', () => {
     type('GET https://api.github.com/user 。');
     expect(hint().hidden).toBe(true);
   });
+
+  it.each([
+    '在 https://toolkit.fun 注册一个测试账号，用户名 bot-demo@example.org',
+    '去 example.com 注册一下',
+    '帮我申请注册 Example 的帐号',
+    'Sign up for example.com with bot@example.org',
+    'Create an account on example.com',
+  ])('offers the browser to sign up for an account, with nothing saved yet: %s (§5.6)', async text => {
+    const h = await open([]);
+    type(text);
+    await vi.waitFor(() => expect(hint().textContent).toContain('注册账号要 browser，这个对话现在没给。'));
+    hint().querySelector('button')!.click();
+    send();
+    await vi.waitFor(() => expect(h.posts.some(post => post.url.endsWith('/messages'))).toBe(true));
+    expect(h.posts.find(post => post.url.endsWith('/messages'))!.body.runOptions.allowedTools).toEqual(['web-search@1', 'browser']);
+  });
+
+  it.each(['统计 example.com 的注册用户数', '查一下这家公司的注册资本和账户情况', '不要注册账号，只看 example.com', '写一段注册流程的说明'])('does not take this for a sign-up: %s', async text => {
+    const h = await open([]);
+    type(text);
+    await vi.waitFor(() => expect(asked(h, '/api/credentials')).toBeGreaterThan(0));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    type(`${text}。`);
+    expect(hint().hidden).toBe(true);
+  });
+
+  it('offers it once when a saved login is named too, and not when the browser is already given', async () => {
+    await open([credential({ kind: 'login', apiKey: undefined, label: '工作号', origins: ['https://example.com'] })]);
+    type('在 example.com 再注册一个账号');
+    await vi.waitFor(() => expect(hint().textContent).toContain('用「工作号」要 browser'));
+    expect(hint().querySelectorAll('button')).toHaveLength(1);
+    const tools = el<HTMLInputElement>('allowed-tools'); tools.value = 'web-search@1, browser@3'; tools.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    expect(hint().hidden).toBe(true);
+  });
+
+  it('offers it for a group’s task only while the Bot could sign up there (§7.3)', async () => {
+    const words = '在 example.com 注册一个账号';
+    await open([], undefined, {});
+    target('task_a');
+    type(words);
+    await vi.waitFor(() => expect(hint().textContent).toContain('注册账号要 browser'));
+    for (const group of [{ archived: true }, { bots: [{ id: 'bot_other', name: 'x' }] }, { enabled: false }]) {
+      const h = await open([], undefined, group);
+      target('task_a');
+      type(words);
+      await vi.waitFor(() => { expect(asked(h, '/rooms/room_a/credentials')).toBe(1); expect(asked(h, '/api/credentials')).toBeGreaterThan(0); });
+      await new Promise(resolve => setTimeout(resolve, 50));
+      type(`${words}。`);
+      expect(hint().hidden).toBe(true);
+    }
+  });
 });

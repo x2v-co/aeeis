@@ -31,7 +31,8 @@ async function setup(runEnded?: (tenantId: string, runId: string) => Promise<boo
   const store = new InMemoryCredentialStore(vaultCipher(randomBytes(32)));
   const read = credentialRooms({ rooms: domainStore, memberships, bots });
   const groupRoom = vi.fn(read);
-  const clock = { at: Date.parse('2026-12-19T10:00:00Z') };
+  // The real time: the notices over HTTP look back an hour from now.
+  const clock = { at: Date.now() };
   const vault = new CredentialVault(store, {
     ownedBotIds: async scope => (await bots.list(scope)).map(bot => bot.id), groupRoom, now: () => new Date(clock.at), ...(runEnded ? { runEnded } : {}),
     activeRooms: async (tenantId, person) => (await domain.listRoomsForPrincipal(person, tenantId)).filter(item => item.status === 'active').map(item => ({ id: item.id, title: item.title })),
