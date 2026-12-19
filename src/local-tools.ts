@@ -668,7 +668,8 @@ export class CombinedToolGateway implements ToolGateway {
     return lists.flat();
   }
   private async gateway(request: ToolInvocation) {
-    await this.listTools();
+    // One gateway at a time, the local one first: a local tool does not wait for the remote Registry. listTools, which
+    // every Run goes through before it runs, refuses an ID that two gateways offer.
     for (const gateway of this.gateways) if ((await gateway.listTools()).some(tool => tool.id === request.toolId && tool.version === request.toolVersion)) return gateway;
     throw new Error('Tool is not configured');
   }
