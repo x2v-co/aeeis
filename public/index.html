@@ -360,18 +360,19 @@
 </span>
 </div>
 <p id="chat-note" class="muted"></p>
-<section id="channel-noise" hidden>
-<div class="group-head"><h3>频道设置</h3><button id="channel-noise-close" type="button" class="quiet-button">收起</button></div>
-<p class="muted">安静时由一位 Bot 接话；热闹允许其他 Bot 接话。普通进展合并为摘要，每 10 分钟最多 6 条主动消息。审批、提问、升级和阻塞照常提醒。</p>
-<form id="channel-noise-form">
-<label>发言方式<select id="channel-noise-mode"><option value="quiet">安静 · 一个声音</option><option value="lively">热闹 · 允许 Bot 接话</option></select></label>
-<label>摘要间隔（分钟）<input id="channel-noise-minutes" type="number" min="15" max="30" step="1" value="15" required></label>
-<label><input id="channel-noise-hours" type="checkbox">开启安静时段</label>
-<label>开始<input id="channel-noise-start" type="time" value="22:00" required></label>
-<label>结束<input id="channel-noise-end" type="time" value="08:00" required></label>
-<label>时区<input id="channel-noise-zone" type="text" value="Asia/Shanghai" maxlength="100" required></label>
-<p class="muted">安静时段可跨午夜。普通消息只在频道和收件箱累积；需要你决定的事仍会推送。全频道共用，仅群主可修改。</p>
-<button id="channel-noise-save" type="submit">保存设置</button><p id="channel-noise-note" role="status" class="muted"></p>
+<section id="channel-noise" class="channel-config" hidden>
+<div class="group-head"><h3>频道设置</h3><button id="channel-noise-close" type="button" class="quiet-button">回到消息</button></div>
+<form id="channel-noise-form" class="memory-form credential-form">
+<label class="credential-field"><span>发言方式</span><select id="channel-noise-mode"><option value="quiet">安静 · 只有一位 Bot 接话</option><option value="lively">热闹 · 其他 Bot 也能接话</option></select></label>
+<label class="credential-field"><span>普通进展多久汇总一次（15–30 分钟）</span><input id="channel-noise-minutes" type="number" min="15" max="30" step="1" value="15" required></label>
+<label class="memory-check"><input id="channel-noise-hours" type="checkbox"> 安静时段不推送普通消息</label>
+<div id="channel-noise-window" class="channel-noise-window" hidden>
+<label class="credential-field"><span>开始</span><input id="channel-noise-start" type="time" value="22:00" required></label>
+<label class="credential-field"><span>结束</span><input id="channel-noise-end" type="time" value="08:00" required></label>
+<label class="credential-field"><span>时区</span><input id="channel-noise-zone" type="text" value="Asia/Shanghai" maxlength="100" required></label>
+</div>
+<small class="muted">需要你决定的事照常提醒。全频道共用，只有群主能改。</small>
+<div class="form-actions"><button id="channel-noise-save" type="submit">保存设置</button><span id="channel-noise-note" role="status" class="muted"></span></div>
 </form>
 </section>
 <section id="channel-artifact" hidden>
@@ -391,18 +392,18 @@
 <div id="channel-board-failures" class="muted"></div>
 <div id="channel-board-columns"></div>
 </section>
-<section id="channel-credentials" hidden>
+<section id="channel-credentials" class="channel-config" hidden>
 <div class="group-head">
 <h3>频道凭据</h3>
-<button id="channel-credentials-close" type="button" class="quiet-button">收起</button>
+<button id="channel-credentials-close" type="button" class="quiet-button">回到消息</button>
 </div>
-<p class="muted">这些登录和 API Key 属于这个频道，只在群里交出去的任务里用，现在只有群主的 Bot 用得上。群主和编辑可以加、改、删；第一次用由群主允许。群里的人看得到名字和网站，看不到用户名和值。</p>
+<p class="muted">只在群里交出去的任务里用，现在只有群主的 Bot 用得上。群里的人看得到名字和网站，看不到用户名和值。</p>
 <div id="channel-credentials-body"></div>
 </section>
-<section id="channel-memory" hidden>
+<section id="channel-memory" class="channel-config" hidden>
 <div class="group-head">
 <h3>频道记忆</h3>
-<button id="channel-memory-close" type="button" class="quiet-button">收起</button>
+<button id="channel-memory-close" type="button" class="quiet-button">回到消息</button>
 </div>
 <p class="muted">这些事实属于这个频道，群里的人都能看到。群主和编辑可以记下、修正、撤回；修正留下新的一版，撤回要写原因。群里 Bot 的回话和群里交出去的任务会带上它们（团队规则照着做，其他只作背景），标「机密」或「私人」的不带。看一眼不会执行。</p>
 <div id="channel-memory-candidates"></div>

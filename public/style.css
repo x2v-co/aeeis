@@ -1443,8 +1443,8 @@ button.bot-group-label { color: var(--muted); font-size: 12px; cursor: pointer; 
 .group-run-card small { font-size: 12px; white-space: pre-wrap; }
 .group-run-card button { justify-self: start; margin-top: 4px; }
 #channel-board, #channel-task, #channel-memory, #channel-credentials, #channel-bot, #channel-studio, #channel-digest, #channel-teach { display: grid; gap: 8px; }
-#channel-memory, #channel-credentials, #channel-bot, #channel-studio, #channel-digest, #channel-teach { padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); }
-#channel-memory h3, #channel-credentials h3, #channel-bot h3, #channel-studio h3, #channel-digest h3, #channel-teach h3 { margin: 0; font-size: 14px; }
+#channel-noise, #channel-memory, #channel-credentials, #channel-bot, #channel-studio, #channel-digest, #channel-teach { padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); }
+#channel-noise h3, #channel-memory h3, #channel-credentials h3, #channel-bot h3, #channel-studio h3, #channel-digest h3, #channel-teach h3 { margin: 0; font-size: 14px; }
 .studio-toolbar, .studio-replay { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .studio-floor { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .studio-seat { display: grid; align-content: start; gap: 8px; }
@@ -1584,6 +1584,16 @@ body.gb.group-open #group-composer { display: flex; flex-direction: column; }
   body.gb.conversation-mode:not(.roster-focus) .gb-stage { display: flex; }
   body.gb.conversation-mode.roster-focus .gb-stage { display: none; }
 }
+
+/* With a panel open the group page scrolls as a whole: the stage used to cut a long panel off, its save button with it. */
+@media (min-width: 781px) {
+  body.conversation-mode #group-panel:not([hidden]):has(> section[id^="channel-"]:not([hidden], #channel-upgrades)) { overflow-y: auto; }
+  body.conversation-mode #group-panel:has(> section[id^="channel-"]:not([hidden], #channel-upgrades)) > * { flex-shrink: 0; }
+  body.conversation-mode #group-panel:has(> section[id^="channel-"]:not([hidden], #channel-upgrades)) > #group-transcript { flex: none; overflow: visible; }
+  body.conversation-mode #group-panel:has(> section[id^="channel-"]:not([hidden], #channel-upgrades)) > #group-composer { position: sticky; bottom: 0; z-index: 2; background: var(--surface, #fff); }
+}
+/* A config panel takes the page over; the talk comes back when it closes. */
+#group-panel:has(> .channel-config:not([hidden])) > :is(#group-transcript, #channel-upgrades, #group-memory-cards, #group-thread-empty, #group-composer) { display: none !important; }
 
 /* Bots that act on their own */
 .group-message .bot-auto { margin-left: 6px; padding: 0 6px; border: 1px solid var(--line-strong); border-radius: 999px; font-size: 11px; color: var(--muted); }
@@ -1892,12 +1902,22 @@ body.gb.conversation-mode #conversation-messages:not(:empty):not([hidden]) { min
 .credential-row > .credential-note { grid-column: 1; margin: 0; font-size: 13px; color: var(--muted, #5b6472); }
 .credential-row > .credential-note > button { margin-left: 4px; }
 .credential-add > summary { cursor: pointer; font-weight: 600; margin: 8px 0; }
-.credential-form { max-width: 520px; }
+.credential-form { max-width: 520px; grid-template-columns: minmax(0, 1fr); }
+/* A long choice wraps; on a phone it used to push the form off the screen. */
+.credential-form .memory-check { align-items: flex-start; white-space: normal; }
+.credential-form .memory-check input { flex: none; margin-top: .3em; }
 .credential-bots[hidden] { display: none; }
 .credential-field { display: grid; gap: 4px; font-weight: 400; }
 .credential-field > span { font-weight: 600; }
 .credential-field input, .credential-field select { width: 100%; box-sizing: border-box; }
-.credential-form > button { justify-self: start; }
+.credential-more { display: grid; gap: 8px; }
+.credential-more > summary { cursor: pointer; color: var(--muted); }
+.credential-more > * + * { margin-top: 8px; }
+.channel-noise-window:not([hidden]) { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+/* Save stays in view while a long form scrolls. */
+.form-actions { position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 0; background: #fff; }
+.channel-config .form-actions { background: var(--surface-soft); }
+.form-actions > button[type="submit"] { border-color: var(--ink); color: #fff; background: var(--ink); }
 .credential-detail { margin-top: 6px; display: grid; gap: 4px; }
 .credential-grant { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .credential-uses { margin: 0; padding-left: 1.2em; font-size: 0.9em; display: grid; gap: 2px; }
