@@ -392,6 +392,7 @@ export function buildApp(options: Options) {
       ...(process.env.AEEIS_BOT_HANDOFF_MAX_TURNS ? { handoffMaxTurns: Number(process.env.AEEIS_BOT_HANDOFF_MAX_TURNS) } : {}),
       personName,
       ownerActive: memberActive,
+      ...(openBots ? { openTo: async (botId: string, who: Ownership) => Boolean(await openBots.access(botId, who)) } : {}),
       log: (message, detail) => console.error(message, detail ?? ''),
     })
     : undefined;

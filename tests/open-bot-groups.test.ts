@@ -46,6 +46,7 @@ async function fixture() {
   const engine = new AgentEngine(runs, { tools, model: { pin: { model: 'group-open-test', endpoint: 'http://localhost', promptVersion: 'fixture/1' }, complete: async request => {
     calls.push({ system: request.system, input: request.input });
     if (request.system.includes('Plan a real deliverable')) return { value: { summary: '执行计划', nodes: [{ id: 'work', title: '核对', instruction: '核对公开资料', dependsOn: [] }] } };
+    if (request.system.includes('在团队群聊（或私聊）里回复一条消息') && JSON.stringify((request.input as { message?: unknown }).message).includes('整理')) return { value: { reply: '可以按型号列。', tasks: [{ title: '整理公开价格' }] }, usage: { inputTokens: 10, outputTokens: 5 } };
     return { value: { reply: '收到。' }, usage: { inputTokens: 10, outputTokens: 5 } };
   } } });
   const tenantMembers = new TenantMembers(new InMemoryTenantMemberStore(), [
@@ -100,6 +101,35 @@ describe('a non-owner hands a group line to a Bot opened to them (others-talk-to
     expect(await f.aggregates.list(alice)).toEqual(before);
     expect(await f.board.inRoom(f.roomId, 'team-a')).toEqual([]);
     expect((await f.boardOf('alice')).placeholders).toBeUndefined();
+  });
+
+  it('says in the group how to hand it work: 「交给它」 once it is opened to them, the owner otherwise', async () => {
+    const f = await fixture();
+    const answer = async (who: string, text: string, botId: string) => {
+      const line = await f.say(who, text);
+      const items = (await f.call('alice', 'GET', `/rooms/${f.roomId}/session-events?limit=200&includeQueued=1`)).json().items as Array<{ idempotencyKey?: string; content: string }>;
+      const input = f.calls.filter(call => call.system.includes('回复一条消息')).at(-1)!.input as { onlyDiscuss?: string };
+      return { said: items.find(item => item.idempotencyKey === `bot-reply:${line.id}:${botId}`)!.content, told: input.onlyDiscuss };
+    };
+    const closed = '可以按型号列。\nalice没有把我开放给你，可以请alice来交给我。';
+    expect((await answer('bob', '@阿研 整理价格', f.bot.id)).said).toBe(closed);
+    expect((await f.open({ audience: { kind: 'people', people: ['bob'] }, tools: [] })).statusCode).toBe(200);
+    const named = await answer('bob', '@阿研 整理价格', f.bot.id);
+    expect(named.said).toBe('可以按型号列。\n要做这件事，点你那句话下面的「交给它」，交给我。');
+    expect(named.told).toContain('交给你');
+    expect(named.told).not.toContain('没有把你开放');
+    // AEEIS is never opened; it names the Bot that is.
+    const front = await answer('bob', '整理价格', 'aeeis');
+    expect(front.said).toBe('可以按型号列。\n要做这件事，点你那句话下面的「交给它」，交给阿研。');
+    expect(front.told).toContain('交给阿研');
+    // Nothing to do: no extra line. Not on the list: as before. Still only talk: no task for anyone.
+    expect((await answer('bob', '@阿研 你好', f.bot.id)).said).toBe('收到。');
+    expect((await answer('carol', '@阿研 整理价格', f.bot.id)).said).toBe(closed);
+    expect((await f.aggregates.list(bob)).flatMap(chat => chat.tasks)).toEqual([]);
+    expect((await f.boardOf('alice')).cards).toEqual([]);
+    // Closed again: back to the owner.
+    expect((await f.call('alice', 'DELETE', `/bots/${f.bot.id}/open`)).statusCode).toBeLessThan(300);
+    expect((await answer('bob', '@阿研 整理价格', f.bot.id)).said).toBe(closed);
   });
 
   it('writes the task in the requester\'s own borrowed chat, and the group board shows a placeholder with no content', async () => {
