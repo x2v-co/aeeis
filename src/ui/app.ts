@@ -1979,13 +1979,19 @@ async function withEdgeSpaceCheck<T>(send: (confirmEdgeSpaces: boolean) => Promi
     return send(true);
   }
 }
+/** The buttons that end a form, kept in view while a long form scrolls. */
+function formActions(...buttons: HTMLElement[]): HTMLElement {
+  const row = element('div', '', 'form-actions');
+  row.append(...buttons);
+  return row;
+}
 /** Where an API key goes (stage 6b): the usual two, or a header of the service's own. */
 type ApiKeyFieldValues = { header: string; bearer: boolean; changes: boolean; git?: { host?: string; repos: string[] } | null; passTypes: string[] };
 /** §6.2: the repos a key's git may reach, as written: one per line, or separated by commas or spaces. */
 function gitRepoList(text: string): string[] {
   return [...new Set(text.split(/[\s,，、]+/).map(item => item.trim().replace(/^https?:\/\/[^/]+\//i, '').replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '')).filter(Boolean))];
 }
-function apiKeyFields(apiKey?: CredentialRow['apiKey']): { nodes: HTMLElement[]; read: () => ApiKeyFieldValues } {
+function apiKeyFields(apiKey?: CredentialRow['apiKey']): { nodes: HTMLElement[]; more: HTMLElement; read: () => ApiKeyFieldValues } {
   const where = element('label', '', 'credential-field');
   const select = document.createElement('select'); select.name = 'header';
   for (const [value, label] of [['bearer', 'Authorization: Bearer（最常见）'], ['x-api-key', 'X-Api-Key'], ['other', '别的请求头']] as const) { const option = document.createElement('option'); option.value = value; option.textContent = label; select.append(option); }
@@ -1996,8 +2002,8 @@ function apiKeyFields(apiKey?: CredentialRow['apiKey']): { nodes: HTMLElement[];
   select.addEventListener('change', show); show();
   const changes = element('label', '', 'memory-check');
   const check = document.createElement('input'); check.type = 'checkbox'; check.name = 'changes'; check.checked = Boolean(apiKey?.changes);
-  changes.append(check, document.createTextNode(' 让 Bot 用它改东西（POST、PUT、PATCH、DELETE）'));
-  const note = element('small', '不勾就只能读取（GET）。有的服务用 GET 也能改东西，有的读取要用 POST（比如 GraphQL）。最稳的办法是在那个服务里给 Key 只开该有的权限。', 'muted');
+  changes.append(check, document.createTextNode(' 让 Bot 用它改东西（POST、PUT、PATCH、DELETE；GraphQL 也要勾）'));
+  const note = element('small', '不勾就只能读取（GET）。有的服务用 GET 也能改东西，最好在那个服务里就限制 Key 的权限。', 'muted');
   // §6.2: the same key used by git, for the repos named here only.
   const gitBox = element('label', '', 'memory-check');
   const gitCheck = document.createElement('input'); gitCheck.type = 'checkbox'; gitCheck.name = 'git'; gitCheck.checked = Boolean(apiKey?.git);
@@ -2011,7 +2017,14 @@ function apiKeyFields(apiKey?: CredentialRow['apiKey']): { nodes: HTMLElement[];
   gitCheck.addEventListener('change', showGit); showGit();
   const types = credentialInput('原样给 Bot 的响应类型（可不填，逗号分开，比如 application/pdf, image/png）', 'text', { name: 'passTypes', value: apiKey?.passTypes?.join(', ') ?? '' });
   const typesNote = element('small', '默认只给文本类的响应，并隐藏里面像秘密的内容。写在这里的类型原样给，不做抹除。', 'muted');
-  return { nodes: [where, own.wrap, changes, note, gitBox, gitHost.wrap, repos, gitNote, types.wrap, typesNote], read: () => ({
+  // Most keys need none of these: folded away, and open from the start when this key already uses one.
+  const more = document.createElement('details');
+  more.className = 'credential-more';
+  more.open = select.value !== 'bearer' || gitCheck.checked || Boolean(apiKey?.passTypes?.length);
+  more.append(element('summary', '更多选项：请求头、git、响应类型'), where, own.wrap, gitBox, gitHost.wrap, repos, gitNote, types.wrap, typesNote);
+  // A field the browser refuses must be on the page, or pressing save would seem to do nothing.
+  more.addEventListener('invalid', () => { more.open = true; }, true);
+  return { nodes: [changes, note], more, read: () => ({
     // A key kept as 「Bearer」 under a header of its own stays that way unless another choice is made.
     ...(select.value === 'bearer' ? { header: 'Authorization', bearer: true } : select.value === 'x-api-key' ? { header: 'X-Api-Key', bearer: false } : { header: own.input.value.trim(), bearer: Boolean(apiKey?.bearer && apiKey.header.toLowerCase() !== 'authorization') }),
     changes: check.checked,
@@ -2032,6 +2045,8 @@ function renderCredentialsPanel(host: HTMLElement, roomId?: string): void {
   // Kept across redraws, so opening a row never throws away what is being typed here; rebuilt after a save.
   let adder: { node: HTMLElement; fill: () => void } | undefined;
   let keyAdder: typeof adder;
+  // One add form open at a time; what was typed in the other stays.
+  const addName = `credential-add-${roomId ?? 'mine'}`;
   let openFill: (() => void) | undefined;
   let shown: CredentialRow[] | undefined;
   // The Bots the rows were last drawn with. The page re-reads the Bot list every few seconds; the rows are drawn
@@ -2078,7 +2093,7 @@ function renderCredentialsPanel(host: HTMLElement, roomId?: string): void {
   };
   const addForm = (): { node: HTMLElement; fill: () => void } => {
     const details = document.createElement('details');
-    details.className = 'credential-add';
+    details.className = 'credential-add'; details.setAttribute('name', addName);
     details.append(element('summary', '加一个登录'));
     const form = document.createElement('form');
     form.className = 'memory-form credential-form';
@@ -2091,7 +2106,7 @@ function renderCredentialsPanel(host: HTMLElement, roomId?: string): void {
     const policy = credentialPolicyFields(undefined, group);
     const tip = element('p', group ? '给群用单独的账号，只给它该有的权限。登录后 Bot 看到的页面和截图只有群主看得到；写进结果、发回群里的内容，群里的人都看得到。' : '给 Bot 的账号只给它该有的权限：单独的账号、只读角色、权限小的组织成员。登录后 Bot 做的每一步还是按它平时的审批走。', 'muted');
     const save = element('button', '存下') as HTMLButtonElement; save.type = 'submit';
-    form.append(label.wrap, sites.wrap, username.wrap, password.wrap, totp.wrap, ...policy.nodes, tip, save);
+    form.append(label.wrap, sites.wrap, username.wrap, password.wrap, totp.wrap, ...policy.nodes, tip, formActions(save));
     form.addEventListener('submit', event => {
       event.preventDefault();
       const chosen = policy.read();
@@ -2113,7 +2128,7 @@ function renderCredentialsPanel(host: HTMLElement, roomId?: string): void {
   };
   const keyAddForm = (): { node: HTMLElement; fill: () => void } => {
     const details = document.createElement('details');
-    details.className = 'credential-add'; details.dataset.credentialAdd = 'api-key';
+    details.className = 'credential-add'; details.setAttribute('name', addName); details.dataset.credentialAdd = 'api-key';
     details.append(element('summary', '加一个 API Key'));
     const form = document.createElement('form');
     form.className = 'memory-form credential-form';
@@ -2124,7 +2139,7 @@ function renderCredentialsPanel(host: HTMLElement, roomId?: string): void {
     const where = apiKeyFields();
     const policy = credentialPolicyFields(undefined, group);
     const save = element('button', '存下') as HTMLButtonElement; save.type = 'submit';
-    form.append(label.wrap, site.wrap, value.wrap, ...where.nodes, ...policy.nodes, save);
+    form.append(label.wrap, site.wrap, value.wrap, ...where.nodes, ...policy.nodes, where.more, formActions(save));
     form.addEventListener('submit', event => {
       event.preventDefault();
       save.disabled = true;
@@ -2151,7 +2166,7 @@ function renderCredentialsPanel(host: HTMLElement, roomId?: string): void {
     const save = element('button', '保存') as HTMLButtonElement; save.type = 'submit';
     const cancel = element('button', '取消', 'quiet-button') as HTMLButtonElement; cancel.type = 'button';
     cancel.addEventListener('click', () => { opened = undefined; void load(); });
-    form.append(label.wrap, site.wrap, element('small', group ? '改了主机，要把 Key 重新填一次。让它能做的事变多了（能改东西、加了仓库等），之前的「允许」都作废；编辑改的，还会从「不问」退回到问群主。' : '改了主机、git 的主机，或加了仓库，之前的「允许」都作废。', 'muted'), value.wrap, ...where.nodes, ...policy.nodes, save, cancel);
+    form.append(label.wrap, site.wrap, element('small', group ? '改了主机，要把 Key 重新填一次。让它能做的事变多了（能改东西、加了仓库等），之前的「允许」都作废；编辑改的，还会从「不问」退回到问群主。' : '改了主机、git 的主机，或加了仓库，之前的「允许」都作废。', 'muted'), value.wrap, ...where.nodes, ...policy.nodes, where.more, formActions(save, cancel));
     form.addEventListener('submit', event => {
       event.preventDefault();
       void run(async () => {
@@ -2183,7 +2198,7 @@ function renderCredentialsPanel(host: HTMLElement, roomId?: string): void {
     const again = group ? [username.wrap, password.wrap, ...(credential.hasTotp ? [totp.wrap] : [])] : [];
     const showAgain = () => { const needed = addsSite(); for (const node of again) node.hidden = !needed; username.input.required = needed; password.input.required = needed; };
     sites.input.addEventListener('input', showAgain); showAgain();
-    form.append(label.wrap, sites.wrap, element('small', `改了网站，之前的「允许」都作废，存下的登录态也清掉。${group ? '加了网站，还要把用户名和密码重新填一次。' : ''}`, 'muted'), ...again, ...policy.nodes, save, cancel);
+    form.append(label.wrap, sites.wrap, element('small', `改了网站，之前的「允许」都作废，存下的登录态也清掉。${group ? '加了网站，还要把用户名和密码重新填一次。' : ''}`, 'muted'), ...again, ...policy.nodes, formActions(save, cancel));
     form.addEventListener('submit', event => {
       event.preventDefault();
       const chosen = policy.read();
@@ -2212,7 +2227,7 @@ function renderCredentialsPanel(host: HTMLElement, roomId?: string): void {
     const save = element('button', '换') as HTMLButtonElement; save.type = 'submit';
     const cancel = element('button', '取消', 'quiet-button') as HTMLButtonElement; cancel.type = 'button';
     cancel.addEventListener('click', () => { opened = undefined; void load(); });
-    form.append(username.wrap, password.wrap, totp.wrap, ...(credential.hasTotp ? [dropTotp] : []), element('small', '换了用户名或密码，存下的登录态会清掉，下次重新登录。', 'muted'), save, cancel);
+    form.append(username.wrap, password.wrap, totp.wrap, ...(credential.hasTotp ? [dropTotp] : []), element('small', '换了用户名或密码，存下的登录态会清掉，下次重新登录。', 'muted'), formActions(save, cancel));
     form.addEventListener('submit', event => {
       event.preventDefault();
       const body: Record<string, unknown> = {};
@@ -5250,21 +5265,22 @@ function commitGroupCap(commitInvalid: boolean): void {
   renderGroupCandidates();
 }
 
+/** The panels that take the page over from the talk (`.channel-config`). */
+function hideChannelConfig(): void {
+  for (const id of ['channel-noise', 'channel-credentials', 'channel-memory']) { const panel = $(id); if (panel) panel.hidden = true; }
+  $('channel-credentials-body')?.replaceChildren();
+}
 function hideChannelSurfaces(): void {
-  const noise = $('channel-noise'); if (noise) noise.hidden = true;
+  hideChannelConfig();
   hideChannelArtifact();
   hideChannelBoard();
   stopStudioPlay();
   studioIndex = -1;
   studioKey = '';
-  const credentials = $('channel-credentials');
-  if (credentials) { credentials.hidden = true; $('channel-credentials-body')?.replaceChildren(); }
-  const memory = $('channel-memory');
   const profile = $('channel-bot');
   const studio = $('channel-studio');
   const digest = $('channel-digest');
   const teach = $('channel-teach');
-  if (memory) memory.hidden = true;
   if (profile) profile.hidden = true;
   if (studio) studio.hidden = true;
   if (digest) digest.hidden = true;
@@ -5665,6 +5681,8 @@ async function markOpenChatRead(): Promise<void> {
   if (!item || item.unread <= 0 || document.visibilityState === 'hidden') return;
   const transcript = rosterView() === 'group' ? $('group-transcript') : $('conversation-messages');
   if (!transcript || transcript.hidden || !scrolledToEnd(transcript)) return;
+  // A config panel covers the talk: nothing there has been read.
+  if (rosterView() === 'group' && document.querySelector('#group-panel > .channel-config:not([hidden])')) return;
   const count = typeof item.newCount === 'number' ? item.newCount : 1_000_000;
   if ((readSent.get(item.chatId) ?? -1) >= count) return;
   readSent.set(item.chatId, count);
@@ -8500,6 +8518,7 @@ async function openChannelBot(agentId: string): Promise<void> {
   const bot = botById(agentId);
   const name = bot?.name ?? participantLabel(agentId);
   if (title) title.textContent = `${name}的档案`;
+  hideChannelConfig();
   body.replaceChildren(element('p', '正在读取这份档案。看一眼不会执行。'));
   panel.hidden = false;
   const summary = agentId === 'aeeis' ? aeeisThread() : lifeSummary(agentId);
@@ -9155,6 +9174,13 @@ async function keepTeachingProfile(): Promise<void> {
     message(`已收进${participantLabel(agentId)}的档案。只影响这个人。`);
   } catch (error) { message(errorMessage(error)); }
 }
+// One panel at a time: opening one closes the others. Pressing the open one again leaves it, and what is typed there, alone.
+$('group-panel')?.querySelector('.group-head-actions')?.addEventListener('click', event => {
+  const id = (event.target as HTMLElement | null)?.closest('button')?.id ?? '';
+  if (!/^channel-.+-open$/.test(id)) return;
+  if ($(id.replace(/-open$/, ''))?.hidden === false) event.stopPropagation();
+  else hideChannelSurfaces();
+}, true);
 $('channel-board-open')?.addEventListener('click', () => { void showChannelBoard().catch(error => message(errorMessage(error))); });
 $('channel-board-more')?.addEventListener('click', () => { void showChannelBoard().catch(error => message(errorMessage(error))); });
 $('channel-board-close')?.addEventListener('click', () => { hideChannelBoard(); renderGroupTranscript(); });
@@ -12577,11 +12603,13 @@ $('channel-noise-open')?.addEventListener('click', () => {
     $<HTMLInputElement>('channel-noise-end')!.value = settings.quietHours?.end ?? '08:00';
     $<HTMLInputElement>('channel-noise-zone')!.value = settings.quietHours?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
     document.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>('#channel-noise-form input, #channel-noise-form select, #channel-noise-form button').forEach(input => { input.disabled = !settings.canEdit; });
+    $('channel-noise-window')!.hidden = !settings.quietHours;
     $('channel-noise-note')!.textContent = settings.canEdit ? '' : '只有群主可以修改。';
     $('channel-noise')!.hidden = false;
   }).catch(error => message(errorMessage(error)));
 });
 $('channel-noise-close')?.addEventListener('click', () => { $('channel-noise')!.hidden = true; });
+$('channel-noise-hours')?.addEventListener('change', event => { $('channel-noise-window')!.hidden = !(event.target as HTMLInputElement).checked; });
 $('channel-noise-form')?.addEventListener('submit', event => {
   event.preventDefault();
   const roomId = openGroupId;

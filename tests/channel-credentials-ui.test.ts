@@ -102,6 +102,38 @@ describe('「频道凭据」 in a group', () => {
     expect([...row().querySelectorAll('button')].map(item => item.textContent)).toEqual(['允许记录', '最近使用', '删除']);
   });
 
+  it('opens one panel at a time, and keeps what is typed when its own button is pressed again', async () => {
+    await open(page());
+    const label = () => body().querySelector<HTMLInputElement>('[data-credential-add="api-key"] input[name="label"]')!;
+    label().value = 'Linear';
+    el('channel-credentials-open').click();
+    expect(label().value).toBe('Linear');
+    el('channel-memory-open').click();
+    await vi.waitFor(() => expect(el('channel-memory').hidden).toBe(false));
+    expect(el('channel-credentials').hidden).toBe(true);
+    expect(body().children.length).toBe(0);
+  });
+
+  it('folds the rarely used key choices away, and opens them when the browser refuses a field there', async () => {
+    await open(page());
+    const more = body().querySelector<HTMLDetailsElement>('[data-credential-add="api-key"] .credential-more')!;
+    expect(more.open).toBe(false);
+    const header = more.querySelector<HTMLSelectElement>('select[name="header"]')!;
+    header.value = 'other'; header.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    expect(more.closest('form')!.checkValidity()).toBe(false);
+    expect(more.open).toBe(true);
+  });
+
+  it('asks for the quiet hours only when they are on', async () => {
+    await open(page());
+    const hours = el<HTMLInputElement>('channel-noise-hours');
+    expect(el('channel-noise-window').hidden).toBe(true);
+    hours.click();
+    expect(el('channel-noise-window').hidden).toBe(false);
+    hours.click();
+    expect(el('channel-noise-window').hidden).toBe(true);
+  });
+
   it('says so when the vault is off', async () => {
     await open({ enabled: false, reason: '没配主密钥', credentials: [] });
     expect(body().textContent).toContain('密码库没开：没配主密钥');
