@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import { validateHealthEndpoint, type DependencyHealth } from './dependency-health.js';
 import { LOCAL_TOOLS_PROVIDER, toolFailureDetails } from './tool-failures.js';
+import { toolkitUnreachable } from './tool-defaults.js';
 const execFile = promisify(execFileCallback);
 
 export const receiptSchema = z.object({
@@ -301,6 +302,13 @@ export class ConfiguredHttpToolGateway implements ToolGateway {
   }
 }
 
+/** A Registry that has listed its tools before gets this long to answer before its last list is used. */
+const REGISTRY_PATIENCE_MS = 3_000;
+/** After the Registry could not be reached, its last list is used for this long before it is asked again. */
+const REGISTRY_RETRY_MS = 30_000;
+/** How long a list may stand in for an unreachable Registry; never past the expiry of the keyset that signed it. */
+const REGISTRY_LIST_KEPT_MS = 24 * 60 * 60_000;
+
 /**
  * Adapter for toolkit_new's public Registry and published-tool REST contract.
  *
@@ -311,7 +319,10 @@ export class ConfiguredHttpToolGateway implements ToolGateway {
 export class ToolkitRegistryGateway implements ToolGateway {
   private manifestCache = new Map<string, { id: string; version: string; capabilities: string[]; inputSchema: unknown; outputSchema: unknown; endpoint: string; description?: string }>();
   private verifiedManifests = new Map<string, Record<string, unknown>>();
-  private loading?: Promise<ToolDescriptor[]>;
+  private loading?: { started: number; tools: Promise<ToolDescriptor[]> };
+  /** The last complete, verified listing, for when the Registry cannot be reached. */
+  private lastList?: { tools: ToolDescriptor[]; at: number; until: number };
+  private retryAt = 0;
   /** Registry tools hidden by a pinned entry of the same id and version, as of the last load. */
   private shadowedPins: string[] = [];
   reconcile?: ToolGateway['reconcile'];
@@ -347,11 +358,13 @@ export class ToolkitRegistryGateway implements ToolGateway {
   async health(): Promise<{ ready: boolean; detail: string; checkedAt: string }> {
     const checkedAt = new Date().toISOString();
     try {
-      const tools = await this.listTools();
+      // A fresh listing, not the kept one: health says whether the Registry answers.
+      const tools = await this.load();
       const shadowed = this.shadowedPins.length ? `; pinned entries take precedence over the Registry for ${this.shadowedPins.join(', ')}` : '';
       return { ready: true, detail: `Toolkit Registry reachable (${tools.length} tools)${shadowed}`, checkedAt };
     } catch (error) {
-      return { ready: false, detail: `Toolkit Registry unavailable: ${error instanceof Error ? error.message : 'unknown error'}`.slice(0, 500), checkedAt };
+      const kept = this.keptList();
+      return { ready: false, detail: `Toolkit Registry unavailable: ${error instanceof Error ? error.message : 'unknown error'}`.slice(0, 400) + (kept ? `; using its tool list from ${new Date(kept.at).toISOString()}` : ''), checkedAt };
     }
   }
 
@@ -367,7 +380,7 @@ export class ToolkitRegistryGateway implements ToolGateway {
     return endpoint.toString();
   }
 
-  private async trust(): Promise<{ keyset: Record<string, unknown> }> {
+  private async trust(): Promise<{ keyset: Record<string, unknown>; expiresAt?: number }> {
     if (!this.options.verifySignatures) return { keyset: {} };
     const url = this.options.trustBundleUrl ?? this.registryPath('/keysets/current');
     const response = await fetch(url, { headers: this.headers(), redirect: 'error', signal: AbortSignal.timeout(15_000) });
@@ -378,7 +391,7 @@ export class ToolkitRegistryGateway implements ToolGateway {
     verifyToolkitDigestSignature(envelope.digest, envelope.signature, this.options.rootPublicJwk, 'Toolkit Registry keyset');
     const expiresAt = typeof keyset.expiresAt === 'string' ? Date.parse(keyset.expiresAt) : NaN;
     if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) throw new Error('Toolkit Registry keyset is expired or missing expiry');
-    return { keyset };
+    return { keyset, expiresAt };
   }
 
   private verifyEnvelope(value: Record<string, unknown>, label: string, keyset: Record<string, unknown>): void {
@@ -393,18 +406,57 @@ export class ToolkitRegistryGateway implements ToolGateway {
     verifyToolkitDigestSignature(envelope.digest, envelope.signature, jwk, label);
   }
 
-  async listTools(): Promise<ToolDescriptor[]> {
-    if (this.loading) return this.loading;
-    const loading = this.loadTools();
-    this.loading = loading;
-    try {
-      return await loading;
-    } finally {
-      if (this.loading === loading) delete this.loading;
-    }
+  private keptList() {
+    return this.lastList && Date.now() < this.lastList.until ? this.lastList : undefined;
   }
 
-  private async loadTools(): Promise<ToolDescriptor[]> {
+  /**
+   * A slow or unreachable Registry must not take every tool away, so its last list is used meanwhile, unchanged: a Run
+   * compares the digest of the whole list with the one it was approved with. An answer that is wrong (a bad signature,
+   * a refused token) still fails, and the list before it is dropped.
+   */
+  async listTools(): Promise<ToolDescriptor[]> {
+    const kept = this.keptList();
+    if (!kept) return this.load();
+    if (!this.loading && Date.now() < this.retryAt) return kept.tools;
+    const tools = this.load();
+    let timer: NodeJS.Timeout | undefined;
+    const patience = new Promise<ToolDescriptor[]>(resolve => {
+      timer = setTimeout(() => resolve(this.keptList()?.tools ?? tools), Math.max(0, this.loading!.started + REGISTRY_PATIENCE_MS - Date.now()));
+    });
+    try {
+      return await Promise.race([tools, patience]);
+    } catch (error) {
+      const list = toolkitUnreachable(error) ? this.keptList() : undefined;
+      if (!list) throw error;
+      return list.tools;
+    } finally { clearTimeout(timer); }
+  }
+
+  /** Asks the Registry; callers at the same time share one request. */
+  private load(): Promise<ToolDescriptor[]> {
+    if (this.loading) return this.loading.tools;
+    const ask = async () => {
+      try {
+        const { tools, expiresAt } = await this.loadTools();
+        const at = Date.now();
+        this.lastList = { tools, at, until: Math.min(at + REGISTRY_LIST_KEPT_MS, expiresAt ?? Infinity) };
+        this.retryAt = 0;
+        return tools;
+      } catch (error) {
+        if (toolkitUnreachable(error)) this.retryAt = Date.now() + REGISTRY_RETRY_MS;
+        else delete this.lastList;
+        throw error;
+      } finally { delete this.loading; }
+    };
+    const tools = ask();
+    // Nobody may be waiting any more when a slow request fails.
+    tools.catch(() => undefined);
+    this.loading = { started: Date.now(), tools };
+    return tools;
+  }
+
+  private async loadTools(): Promise<{ tools: ToolDescriptor[]; expiresAt?: number }> {
     const response = await fetch(this.registryPath('/manifest'), { headers: this.headers(), redirect: 'error', signal: AbortSignal.timeout(15_000) });
     if (!response.ok) throw new Error('Toolkit Registry manifest returned HTTP ' + response.status);
     const index = z.object({
@@ -480,7 +532,7 @@ export class ToolkitRegistryGateway implements ToolGateway {
         resolved.push({ id: tool.id, version: tool.version, capabilities: tool.capabilities, inputSchema: tool.inputSchema, outputSchema: tool.outputSchema, ...(tool.description === undefined ? {} : { description: tool.description }) });
       }
     }
-    return resolved;
+    return { tools: resolved, ...(trust.expiresAt === undefined ? {} : { expiresAt: trust.expiresAt }) };
   }
 
   private async tool(request: ToolInvocation): Promise<{ id: string; version: string; endpoint: string; capabilities: string[] }> {

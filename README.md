@@ -297,6 +297,8 @@ npm run smoke:toolkit
 
 该命令读取并验证真实 Registry index/Manifest，按发布版本调用一个工具，并检查 AEEIS Receipt 中的 toolkit provider receipt。它只证明协议、签名和调用链路，不代表生产凭证、ACL、供应商容量或工具业务质量已经验收；根公钥必须通过 Registry 之外的可信配置提供。 当前 toolkit_new 的 `/api/v1/run/receipts/:id` 查询路由使用用户会话认证，不能直接作为 AEEIS 的 bearer-token reconcile 端点；如果部署侧提供 `AEEIS_TOOLKIT_RECONCILE_URL`，它必须接受 `tool-reconcile/1` 并返回 `tool-result/1`，AEEIS 才会把未知调用交给该机器间 gateway 核查；否则未知结果会保持 unknown。
 
+Registry 超过 3 秒没回答、连不上，或返回 5xx、408、429 时，AEEIS 沿用上一次完整验过的工具清单（原样不变，所以进行中的 Run 不会因为清单变化而停下），30 秒后再问；最多沿用 24 小时，也不会超过签名 keyset 的有效期。签名不对、Token 被拒这类错误照常报错，并丢掉旧清单。本机工具的调用不再等 Registry。`/readyz` 和 `toolsHealth` 仍如实报告 Registry 连不上。API 重启后还没读到过清单时没有可沿用的，读取工具清单仍会失败。
+
 若要对真实 Planprice 服务做一次端到端目录验收，先启动 Planprice，再完成 AEEIS 构建，并显式提供按 provider slug 配置的模型 endpoint：
 
 ```bash
