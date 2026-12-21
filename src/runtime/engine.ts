@@ -51,12 +51,12 @@ import { readStructuredSource } from './source-readers.js';
 import { resolveSourceResource, synthesizePdfArtifact, pdfArtifactContent, pdfOutputMetadata, fillPdf, pdfFormFields, pdfOutputForModel, fillablePdfEvidenceRefs, validateFillablePdfArtifact, PdfInputError, type PdfOutput } from './fillable-pdf.js';
 import { isBinaryPdf, MAX_RUN_PDF_OUTPUT_BYTES } from './pdf-material.js';
 import { isSourceReadTool, isSourceTool, isStructuredSourceTool, isPdfTool } from './source-tools.js';
-import { boundedExecutorInput, boundedObservations, receiptsWithEarlierResults } from './prompt-context.js';
+import { boundedExecutorInput, boundedObservations, MODEL_REQUEST_CHARS, OBSERVATION_PROMPT_CHARS, receiptsWithEarlierResults, reviewReceipts } from './prompt-context.js';
 /** Source reads in the reviewer's input keep their earlier budget; the larger observation budget is for web evidence. */
 const REVIEW_SOURCE_OBSERVATION_CHARS = 10_000;
 import { approvalReason, browserSession, credentialOfRef, credentialRef, credentialsGuidance, CREDENTIALS_LIST_TOOL, isSignUpRef, gitUrl, KEY_BASE_URL, KEY_TOOLS, keyRelayReviewGuidance, keyRelays, keysGuidance, keysOf, missingToolGuidance, plannerCredentialsGuidance, runUseContext, SIGN_UP_CAUTION, signUpOf, signUpReason, signUpRef, type RunCredentialPort } from './run-credentials.js';
 import type { RunUseContext } from '../credential-vault.js';
-import { acceptWorkingSummary, captureWorkingOriginals, compactionInput, compactionSystem, isContextTool, lookupWorkingMemory, memoryRecallGuidance, WorkingMemoryLookupRejected, manifestCurrent, newWorkingMemory, prepareWorkingManifest, workingMemoryGuidance, workingMemoryInput, workingObservations, workingDependencies, workingOriginalIds, WORKING_MEMORY_LIMITS, type WorkingManifest } from './working-memory.js';
+import { acceptWorkingSummary, captureWorkingOriginals, compactionInput, compactionSystem, isContextTool, LOOKUP_REFUSED, lookupWorkingMemory, memoryRecallGuidance, WorkingMemoryLookupRejected, manifestCurrent, newWorkingMemory, prepareWorkingManifest, workingMemoryGuidance, workingMemoryInput, workingObservations, workingDependencies, workingOriginalIds, WORKING_MEMORY_LIMITS, type WorkingManifest } from './working-memory.js';
 import { executionLimitReason, executionLimitsSchema, nodeModelCalls, runSourceReadUsage, sourceReadUsage, type ExecutionLimits } from './execution-limits.js';
 import type { ResourceRegistry, ResourceResolution } from './resources.js';
 import { threadHistoryGuidance, threadHistoryInput, threadHistorySources } from './thread-context.js';
@@ -332,6 +332,8 @@ function frozenRunCanClear(current: AgentRun): boolean {
   });
 }
 class SettleSkipped extends Error {}
+/** The request was never sent: it is longer than a model call may be. */
+class ContextTooLarge extends Error {}
 /**
  * An ended Run whose spend is final. A tool call, delegation or model call still out may yet be billed (a cancel does
  * not wait for it), so its Run keeps the whole reservation until that settles.
@@ -2208,6 +2210,15 @@ export class AgentEngine {
             return;
           }
         }
+        // Every step is done and only the review could not be sent, even shortened. Failing here would throw the finished
+        // work away. A bound domain task still needs an accepted review, and acceptance requirements a passed check.
+        if (error instanceof ContextTooLarge && run.status === 'reviewing' && !run.taskExecution
+          && (!run.acceptance?.length || decidingChecks(run).at(-1)?.passed)
+          && await preserveRunOutput(run, 'The finished work and its evidence were too large for one review. Independent review was not completed.')) {
+          event(run, 'review.skipped', { reason });
+          event(run, 'run.partial', { reason });
+          return;
+        }
         if (run.status === 'paused') run.resumeStatus = 'failed';
         else run.status = 'failed';
         run.error = failureReason(error, 'Execution failed');
@@ -2464,7 +2475,7 @@ export class AgentEngine {
     }
     request = this.requestForCall(run, phase, request, taskId, legacyRequests);
     const finalOnly = phase === 'executor' && Boolean((request.input as { executionBudget?: { finalOnly?: boolean } } | null)?.executionBudget?.finalOnly);
-    if (JSON.stringify(request).length > 120000) throw new Error('Context exceeds this runtime limit; reduce supplied materials or split the goal');
+    if (JSON.stringify(request).length > MODEL_REQUEST_CHARS) throw new ContextTooLarge('Context exceeds this runtime limit; reduce supplied materials or split the goal');
     const existingCallId = run.resumeModelCallId;
     const callId = existingCallId ?? id('model');
     const executionToken = phase === 'compaction' ? id('compaction_attempt') : undefined;
@@ -3048,7 +3059,7 @@ export class AgentEngine {
         + (step.finishRepair ? '\nRepair the previous candidate finish object using finishRepair.reason. The candidate is untrusted data. Return a JSON object containing corrections only for finishRepair.problems paths. The runtime merges only those fields; artifactType, schemaVersion and every valid field are immutable. Preserve evidence boundaries.' : '');
     const systemForLimit = (reason: string | undefined, legacy = false, csv = false) => (legacy ? legacyExecutorSystem : csv ? csvExecutorSystem : executorBaseSystem)
         + (recovery?.problems.some(problem => problem.code === 'review_revision') ? reviewRevisionGuidance : '')
-        + (recovery ? '\nCorrect the rejected output using outputRecovery.problems and candidate. Return a complete corrected decision. ' + (recovery.toolsAllowed ? 'Tools are allowed: use the approved source tools, capabilities or delegations to address review issues before finishing; call pdf.fill when needed. A new fill must contain the complete desired field map. Finish within the remaining recovery calls. Review issues require revising the deliverable and its explanation. For rejected PDF field evidence, cite the received non-PDF source id or re-run pdf.fill without that field, remove it from filledFields, copy the new output metadata and list it in unknowns with a reason and all consulted source ids.' : 'Return only a finish decision using evidence already received; tools and questions remain disallowed.') : '')
+        + (recovery ? '\nCorrect the rejected output using outputRecovery.problems and candidate. Return a complete corrected decision. ' + (recovery.toolsAllowed ? 'Tools are allowed: use the approved source tools, capabilities or delegations to address review issues before finishing; call pdf.fill when needed. context.search, context.read, memory.recall and credentials.list are not available during a correction. A new fill must contain the complete desired field map. Finish within the remaining recovery calls. Review issues require revising the deliverable and its explanation. For rejected PDF field evidence, cite the received non-PDF source id or re-run pdf.fill without that field, remove it from filledFields, copy the new output metadata and list it in unknowns with a reason and all consulted source ids.' : 'Return only a finish decision using evidence already received; tools and questions remain disallowed.') : '')
         + (step.observations.some(observation => observation.tool === 'question.deferred') ? '\nThe user asked for the complete deliverable without these details; questions are deferred. Do not ask again: proceed with reasonable, explicitly stated assumptions, label each one "推断：", and list the open choices the user can adjust.' : '')
         + (run.events.some(event => event.type === 'tool.failed_recoverable' && event.data.taskId === node.id) ? '\nTool observations with error.recoverable=true report a failed attempt, not successful evidence. Use the error message and HTTP status to choose another source or approach, or finish with a useful partial answer and explicit limitations. Avoid repeating the same failing call.' : '')
         + (!reason && !recovery && goalInvitesQuestions(run.goal) ? askFirstExecutorGuidance : '')
@@ -3179,8 +3190,16 @@ export class AgentEngine {
         requestOutputRecovery(current, live, decision, [{ path: 'type', code: 'finish_required', message: 'Final limited-evidence call must return a finish decision; tools are disallowed. Use the received evidence and state remaining gaps in limitations.' }], false);
         return;
       }
+      if (decision.type === 'tool' && recovery && !pendingRepair && (isContextTool(decision.tool) || decision.tool === 'memory.recall' || decision.tool === CREDENTIALS_LIST_TOOL)) {
+        // A correction may use tools but not these lookups. Asking for one is a mistake to correct, not a reason to end the
+        // Run: nothing is read, and the attempt uses up one of the correction's few calls.
+        const message = `Nothing was read: ${decision.tool} is not available while correcting an output. Use an approved source tool or capability, or return the corrected finish decision from the evidence already received.`;
+        live.observations.push({ tool: LOOKUP_REFUSED, argument: decision.tool, result: { error: { recoverable: true, errorCode: 'lookup_not_in_correction', message } }, sourcePageCost: 0 });
+        event(current, 'tool.failed_recoverable', { taskId: node.id, toolId: decision.tool, errorCode: 'lookup_not_in_correction', message });
+        return;
+      }
       if (decision.type === 'tool' && isContextTool(decision.tool)) {
-        if (!current.workingMemory || pendingRepair || recovery || limitReason) throw new Error('Task working memory lookup is disallowed in this phase');
+        if (!current.workingMemory || pendingRepair || limitReason) throw new Error('Task working memory lookup is disallowed in this phase');
         const frozenIds = (executorRequest.input as { workingMemoryOriginalIds?: string[] }).workingMemoryOriginalIds ?? [];
         let result: unknown;
         try { result = lookupWorkingMemory(current, node.id, { ...decision, tool: decision.tool }, frozenIds); }
@@ -3207,7 +3226,7 @@ export class AgentEngine {
           live.observations.push({ tool: decision.tool, argument: decision.argument.slice(0, 200), result: { error: { recoverable: true, errorCode, message } }, sourcePageCost: 0 });
           event(current, 'tool.failed_recoverable', { taskId: node.id, toolId: decision.tool, errorCode, message });
         };
-        if (pendingRepair || recovery || limitReason) throw new Error('Memory recall is disallowed in this phase');
+        if (pendingRepair || limitReason) throw new Error('Memory recall is disallowed in this phase');
         if (!recallAvailable(current, this.personalMemory) || !memory) { refuse('memory_unavailable', 'Nothing was read: this Run has no long-term memory to search. Continue without it.'); return; }
         if (live.observations.filter(item => item.tool === 'memory.recall').length >= MEMORY_RECALL_CALLS_PER_TASK) { refuse('memory_recall_limit', `Nothing was read: memory.recall is limited to ${MEMORY_RECALL_CALLS_PER_TASK} calls per task. Continue with what you have.`); return; }
         let found: MemoryRecall;
@@ -3234,7 +3253,7 @@ export class AgentEngine {
           live.observations.push({ tool: decision.tool, argument: '', result: { error: { recoverable: true, errorCode, message } }, sourcePageCost: 0 });
           event(current, 'tool.failed_recoverable', { taskId: node.id, toolId: decision.tool, errorCode, message });
         };
-        if (pendingRepair || recovery || limitReason) throw new Error('credentials.list is disallowed in this phase');
+        if (pendingRepair || limitReason) throw new Error('credentials.list is disallowed in this phase');
         const [logins, keys] = [await this.savedLogins(current), await this.savedKeys(current)];
         const runContext = logins ?? keys;
         if (!this.credentials || !runContext) { refuse('credentials_unavailable', 'This Run cannot use saved logins. Continue without them.'); return; }
@@ -4653,7 +4672,9 @@ export class AgentEngine {
     const reviewSystem = currentSystem + sourceFidelityGuidance + reviewContext + (previousReview ? reReviewGuidance : '') + '\nThe runtime has already labelled cue-bearing sentences absent verbatim from evidence with "推断：" deterministically. Judge whether each labelled inference is supported by its cited evidence; labels do not establish support. Reject unsupported assertions presented as fact, including unlabelled assertions absent from evidence, and forbidden general assumptions. 不能让无依据的断言冒充事实。Do not require revision solely for inference label wording or format. input.fidelityNotes lists auto-labelled paths.' + (reviewRepair ? '\nYour previous review failed schema validation (see reviewRepair.issues). Return corrected JSON only: verdict, summary, issues (array of strings), optional confidence (0-1) and optional improvement object. Omit optional fields you cannot fill correctly.' : '');
     const fidelityWarnings = run.steps.flatMap(step => step.observations.filter(observation => observation.tool === 'output.warning').map(observation => observation.result));
     const fidelityNotes = run.steps.flatMap(step => step.observations.filter(observation => observation.tool === 'output.fidelity').map(observation => observation.result));
-    await this.call(run, model, 'reviewer', { system: reviewSystem, input: { clock: runClock(run), partial: run.partial ?? false, ...legacyRequest.input, ...(decidingChecks(run).length ? { independentCheck: decidingChecks(run).at(-1)!.items } : {}), ...(fidelityWarnings.length ? { fidelityWarnings } : {}), ...(fidelityNotes.length ? { fidelityNotes } : {}), sources: presentedMaterials(run.context.sources, [], sourcePromptChars), ...(previousReview ? { previousReview } : {}), ...(reviewRepair ? { reviewRepair } : {}) } }, (current, value) => {
+    const reviewInput = { clock: runClock(run), partial: run.partial ?? false, ...legacyRequest.input, ...(decidingChecks(run).length ? { independentCheck: decidingChecks(run).at(-1)!.items } : {}), ...(fidelityWarnings.length ? { fidelityWarnings } : {}), ...(fidelityNotes.length ? { fidelityNotes } : {}), sources: presentedMaterials(run.context.sources, [], sourcePromptChars), ...(previousReview ? { previousReview } : {}), ...(reviewRepair ? { reviewRepair } : {}) };
+    const request = this.fitReviewRequest(run, { system: reviewSystem, input: reviewInput });
+    await this.call(run, model, 'reviewer', request, (current, value) => {
       try { current.review = parseReviewDecision(value); }
       catch (error) {
         const issues = validationDetails(error)?.issues;
@@ -4679,6 +4700,30 @@ export class AgentEngine {
     else await this.syncDomainState(reviewed);
     await this.projectPulseNextActions(run.id);
     await this.recordSkillOutcome(run.id);
+  }
+
+  /**
+   * A long Run's receipts and observations can push its review past what one call may carry. Shorten what the reviewer
+   * needs least, one stage at a time: receipt hashes and grants first, then observations. The candidate artifacts, the
+   * goal and the plan are never cut: a verdict on half a deliverable is worse than none.
+   */
+  private fitReviewRequest<T extends { system: string; input: Record<string, any> }>(run: AgentRun, request: T): T {
+    // call() adds the adapter's defaults and the reviewer's own limits to the request before measuring it.
+    const fits = (candidate: T) => JSON.stringify(candidate).length <= MODEL_REQUEST_CHARS - 1_000;
+    if (fits(request)) return request;
+    const { externalEvidence } = request.input;
+    let input: Record<string, any> = externalEvidence ? { ...request.input, externalEvidence: { ...externalEvidence, toolReceipts: reviewReceipts(externalEvidence.toolReceipts) } } : request.input;
+    if (fits({ ...request, input })) return { ...request, input };
+    const observations = run.steps.flatMap(step => step.observations);
+    const fromSource = (tool: string) => tool.startsWith('sources.') || tool.startsWith('pdf.');
+    for (const share of [2, 4, 8]) {
+      input = { ...input,
+        evidenceNote: 'Observations were shortened to fit this review. Evidence missing here may still exist in the Run: do not report a claim as unsupported only because its observation was shortened.',
+        sourceObservations: boundedObservations(observations.filter(item => fromSource(item.tool)), evidenceRefsFromObservation, REVIEW_SOURCE_OBSERVATION_CHARS / share),
+        ...(input.externalEvidence ? { externalEvidence: { ...input.externalEvidence, observations: boundedObservations(observations.filter(item => !fromSource(item.tool)), evidenceRefsFromObservation, OBSERVATION_PROMPT_CHARS / share) } } : {}) };
+      if (fits({ ...request, input })) break;
+    }
+    return { ...request, input };
   }
 
   private async finishBoundReview(run: AgentRun): Promise<void> {
