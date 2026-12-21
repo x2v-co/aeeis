@@ -2964,13 +2964,13 @@ export class AgentEngine {
     const request = this.requestForCall(run, 'compaction', { system: compactionSystem, input: compactionInput(run, manifest),
       // Slow providers took 50s for one summary; at 60s the next one ran out of time. A call being resumed keeps the
       // limit it was made with: its durable request hash covers it.
-      maxTokens: 2048, maxResponseBytes: WORKING_MEMORY_LIMITS.responseBytes, timeoutMs: resumedTimeoutMs ?? 120_000, disableRetries: true }, manifest.taskId);
+      maxTokens: WORKING_MEMORY_LIMITS.summaryTokens, maxResponseBytes: WORKING_MEMORY_LIMITS.responseBytes, timeoutMs: resumedTimeoutMs ?? 120_000, disableRetries: true }, manifest.taskId);
     await this.call(run, model, 'compaction', request, (current, value) => {
       const call = current.calls.find(item => item.phase === 'compaction' && item.taskId === manifest.taskId &&
         (item.modelRequest?.input as { manifestId?: string } | undefined)?.manifestId === manifest.id)!;
       const summary = acceptWorkingSummary(current, manifest, call.id, normalizeModelJson(value));
       if (summary.status === 'discarded') call.state = 'discarded';
-      event(current, `context.summary_${summary.status}`, { taskId: manifest.taskId, manifestId: manifest.id, version: summary.version, callId: call.id });
+      event(current, `context.summary_${summary.status}`, { taskId: manifest.taskId, manifestId: manifest.id, version: summary.version, callId: call.id, ...(summary.rejection ? { rejection: summary.rejection } : {}) });
     }, manifest.taskId);
   }
   private async execute(run: AgentRun, model: ModelAdapter): Promise<void> {

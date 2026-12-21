@@ -65,7 +65,7 @@ describe('task scoped working memory through the durable engine', () => {
     const call = compacted.calls[1]!, request = fixture.complete.mock.calls[1]![0];
     expect(call).toMatchObject({ state: 'completed', taskId: 'work', usage });
     expect(call.inputHash).toBe(digest(call.modelRequest));
-    expect(request).toMatchObject({ disableRetries: true, maxTokens: 2048, maxResponseBytes: WORKING_MEMORY_LIMITS.responseBytes });
+    expect(request).toMatchObject({ disableRetries: true, maxTokens: 4096, maxResponseBytes: WORKING_MEMORY_LIMITS.responseBytes });
     expect(request.idempotencyKey).toBe(call.idempotencyKey);
     expect(compacted.model).toEqual(pin);
     const original = compacted.workingMemory!.originals[0]!;
@@ -104,15 +104,59 @@ describe('task scoped working memory through the durable engine', () => {
     const fixture = await setup({ compact: request => ({ usage, value: mode === 'malformed refs' ? { items: [{ text: 'Forged', references: ['wm_slice_other-task'] }] }
       : mode === 'nonbeneficial summary' ? { items: Array.from({ length: 3 }, () => ({ text: 'a'.repeat(900), references: [(request.input as any).slices[0].id] })) }
       : mode === 'oversized summary' ? { items: Array.from({ length: 10 }, () => ({ text: 'a'.repeat(900), references: [(request.input as any).slices[0].id] })) }
-        : { items: [{ text: 'x'.repeat(20000), references: [(request.input as any).slices[0].id] }] } }) });
+        : { items: [{ text: 'x'.repeat(30000), references: [(request.input as any).slices[0].id] }] } }) });
     const result = await drain(fixture);
     expect(result.status, result.error).toBe('succeeded');
     expect(result.calls.filter(call => call.phase === 'compaction')).toHaveLength(1);
     expect(result.calls[1]).toMatchObject({ usage, state: mode === 'transport oversized' ? 'failed' : 'completed' });
     expect(result.workingMemory!.summaries.every(summary => summary.status === 'rejected')).toBe(true);
+    const code = { 'malformed refs': 'unknown_reference', 'nonbeneficial summary': 'not_shorter', 'oversized summary': 'too_long' }[mode];
+    const event = result.events.find(item => item.type === 'context.summary_rejected');
+    if (code) expect(event!.data.rejection).toMatchObject({ code, chars: expect.any(Number), coveredChars: expect.any(Number) });
+    else expect(event).toBeUndefined();
+    expect(JSON.stringify(event ?? {})).not.toMatch(/Forged|aaaa/);
     expect(result.modelUsage).toMatchObject({ tokens: 80, unreportedCalls: 0 });
     const executor = fixture.complete.mock.calls.find(([request]) => (request.input as any).executionBudget)![0];
     expect((executor.input as any).workingMemory.summaries).toEqual([]);
+  });
+
+  it('names slices s1, s2, … for the model and stores the real IDs, whichever the answer uses', async () => {
+    const answers = [(slices: any[]) => slices.map(slice => slice.id), () => [' S1 ', 's1']];
+    for (const answer of answers) {
+      const fixture = await setup({ compact: request => ({ usage, value: { items: [{ text: 'Short note.', references: answer((request.input as any).slices) }] } }) });
+      await fixture.engine.advance(fixture.run.id);
+      const run = await fixture.repository.get(fixture.run.id), manifest = run.workingMemory!.manifests[0]!, summary = run.workingMemory!.summaries[0]!;
+      const input = fixture.complete.mock.calls[1]![0].input as any;
+      expect(input.slices[0]).toMatchObject({ id: 's1', original: 'o1', offset: 0 });
+      expect(JSON.stringify(input.slices)).not.toMatch(/wm_slice_|wm_original_|[a-f0-9]{64}/);
+      expect(summary).toMatchObject({ status: 'active', items: [{ text: 'Short note.', references: [manifest.slices[0]!.id] }] });
+      expect(summary.rejection).toBeUndefined();
+    }
+    const fixture = await setup();
+    await fixture.engine.advance(fixture.run.id);
+    const run = await fixture.repository.get(fixture.run.id), manifest = run.workingMemory!.manifests[0]!;
+    const accept = (references: string[], callId: string) => acceptWorkingSummary(run, manifest, callId, { items: [{ text: 'Short note.', references }] });
+    expect(accept([manifest.slices[0]!.id], 'made-before-short-names').status).toBe('active');
+    for (const [index, reference] of ['s0', `s${manifest.slices.length + 1}`, 's1x'].entries())
+      expect(accept([reference], `unknown-${index}`)).toMatchObject({ status: 'rejected', items: [], rejection: { code: 'unknown_reference' } });
+  });
+
+  it('says which part of a malformed summary was wrong, without its text', async () => {
+    const fixture = await setup({ compact: () => ({ usage, value: { items: [{ text: 'secret '.repeat(200), references: ['s1'] }] } }) });
+    await fixture.engine.advance(fixture.run.id);
+    const event = (await fixture.repository.get(fixture.run.id)).events.find(item => item.type === 'context.summary_rejected')!;
+    expect(event.data.rejection).toMatchObject({ code: 'invalid_shape', problem: 'items.0.text: too_big' });
+    expect(JSON.stringify(event)).not.toContain('secret');
+  });
+
+  it('lets a full-length Chinese summary through the byte cap', async () => {
+    const fixture = await setup({ compact: request => ({ usage, value: { items: (request.input as any).slices.slice(0, 6).map((slice: any) => ({ text: '摘'.repeat(950), references: [slice.id] })) } }) });
+    await fixture.repository.mutate(fixture.run.id, run => { (run.steps[0]!.observations[0]!.result as any).content = 'large-original '.repeat(7000); });
+    await fixture.engine.advance(fixture.run.id);
+    const run = await fixture.repository.get(fixture.run.id);
+    expect(run.calls[1]!.state).toBe('completed');
+    expect(run.workingMemory!.summaries[0]).toMatchObject({ status: 'active' });
+    expect(Buffer.byteLength(JSON.stringify(run.workingMemory!.summaries[0]!.items), 'utf8')).toBeGreaterThan(16_000);
   });
 
   it('caps compaction attempts at two, keeps versioned disjoint original slices, and never summarizes summaries', async () => {
@@ -124,8 +168,10 @@ describe('task scoped working memory through the durable engine', () => {
     expect(calls).toHaveLength(2);
     const inputs = calls.map(([request]) => request.input as any);
     expect(JSON.stringify(inputs)).not.toContain('MODEL GENERATED');
-    const first = new Set(inputs[0].slices.map((slice: any) => slice.id));
-    expect(inputs[1].slices.some((slice: any) => first.has(slice.id))).toBe(false);
+    const [one, two] = result.workingMemory!.manifests;
+    const first = new Set(one!.slices.map(slice => slice.id));
+    expect(two!.slices.some(slice => first.has(slice.id))).toBe(false);
+    expect(inputs[1].slices[0].offset).toBeGreaterThan(inputs[0].slices.at(-1).offset);
     expect(result.workingMemory!.summaries.map(summary => summary.version)).toEqual([1, 2]);
     expect(result.steps[0]!.observations).toHaveLength(2);
     const executor = fixture.complete.mock.calls.find(([request]) => (request.input as any).executionBudget)![0];
