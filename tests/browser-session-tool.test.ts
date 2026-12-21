@@ -136,6 +136,21 @@ describe('browser with a saved login', () => {
     expect((await call({ session, steps: [] }, 3)).receipt.errorCode).toBe('tool_failed');
   });
 
+  it('hands back a page that did not open, but not a crashed browser, a dead proxy or a message that only mentions one', async () => {
+    await load(proxied);
+    const execute = vi.spyOn(DockerSandbox.prototype, 'execute');
+    const codes: Record<string, string[]> = {
+      invalid_input: ['net::ERR_NAME_NOT_RESOLVED at https://example.com/', 'net::ERR_CONNECTION_REFUSED at http://127.0.0.1:3000/', 'net::ERR_TUNNEL_CONNECTION_FAILED at https://example.com/', 'Timeout 60000ms exceeded.'].map(text => `Browser step failed: Page.goto: ${text}`),
+      tool_failed: ['Browser step failed: Page.goto: Page crashed', 'Browser step failed: Page.goto: Target page, context or browser has been closed', 'Browser step failed: Page.goto: net::ERR_PROXY_CONNECTION_FAILED at https://example.com/',
+        'Browser step failed: Page.click: net::ERR_CONNECTION_REFUSED', 'Something else: Page.goto: Timeout 1ms exceeded'],
+    };
+    let n = 10;
+    for (const [code, errors] of Object.entries(codes)) for (const error of errors) {
+      execute.mockResolvedValueOnce({ status: 'failed', output: { error }, files: null } as any);
+      expect((await call({ url: 'http://127.0.0.1:3000/' }, n++)).receipt.errorCode, error).toBe(code);
+    }
+  });
+
   it('signs up (§5.6) only from session "new" on a page this Run may open, with one new_credential and nothing a saved login does', async () => {
     await load({ ...proxied, egressHosts: ['example.com', '*.example.com'] });
     gateway.issueRunPass = async () => 'aeeis-pass.1.claims.sig';

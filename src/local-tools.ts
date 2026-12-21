@@ -43,8 +43,13 @@ const runsCode = (id: string) => ['python', 'shell', 'process', 'browser'].inclu
 /** A browser step that did not fit the page (no such element, no login form) is the model's to fix, so the engine hands it
  * back as a recoverable failure (its own per-task and per-Run limits apply). Nothing else the container says changes the code. */
 function failedCode(toolId: string, output: unknown): string {
-  return toolId === 'browser' && (output as { errorCode?: unknown } | null)?.errorCode === 'invalid_input' ? 'invalid_input' : 'tool_failed';
+  if (toolId !== 'browser') return 'tool_failed';
+  const { errorCode, error } = (output ?? {}) as { errorCode?: unknown; error?: unknown };
+  return errorCode === 'invalid_input' || (typeof error === 'string' && PAGE_DID_NOT_OPEN.test(error)) ? 'invalid_input' : 'tool_failed';
 }
+/** runner.py's words when the first page did not open: the site is down or slow, or a dev server is not running yet. No step
+ * ran, so the model may start the server or choose another page. A crashed browser or an unreachable proxy stays fatal. */
+const PAGE_DID_NOT_OPEN = /^Browser step failed: Page\.goto: (?:Timeout \d+ms exceeded|net::ERR_(?!PROXY_|INSUFFICIENT_RESOURCES|OUT_OF_MEMORY))/;
 export const localToolsConfigSchema = z.object({
   schemaVersion: z.literal('local-tools/1'),
   workspaceRoot: z.string().min(1),
