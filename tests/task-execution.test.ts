@@ -77,6 +77,26 @@ describe('bound domain task execution', () => {
     await expect(engine.command(run.id, 'replan', {})).rejects.toThrow('immutable');
   });
 
+  it.each([
+    ['refused lookups', () => ({ type: 'tool', tool: 'context.search', argument: '*' })],
+    ['ordinary source tools', (call: number) => ({ type: 'tool', tool: 'sources.search', argument: `query ${call}` })],
+  ])('fails, keeping the work, when a correction spends its calls on %s', async (_name, decide) => {
+    const { engine, repository, complete, domain, plan, input } = await setup();
+    const run = await engine.create(input, 'alice', 'team-a'); await approve(engine, repository, run.id);
+    await engine.advance(run.id); await engine.advance(run.id);
+    let corrections = 0;
+    complete.mockImplementation(async request => ({ value: request.system.includes('Independently review')
+      ? { verdict: 'needs_revision', summary: 'Missing rollback steps', issues: ['Missing rollback steps'] } : decide(++corrections) }) as never);
+    for (let i = 0; i < 10; i++) if (['failed', 'succeeded'].includes(await engine.advance(run.id))) break;
+    const ended = await repository.get(run.id);
+    expect(corrections).toBe(3);
+    expect(ended.status).toBe('failed');
+    expect(ended.error).toContain('Missing rollback steps');
+    expect(ended.artifacts[0]!.content).toContain('Release notes prepared.');
+    expect(ended.events.filter(event => event.type === 'run.failed')).toHaveLength(1);
+    expect((await domain.getPlan(plan.id, 'alice', 'team-a')).nodes.map(node => node.status)).toEqual(['failed', 'planned', 'ready']);
+  });
+
   it('recovers an accepted review before domain completion without another billable call', async () => {
     const { engine, repository, model, complete, domain, plan, input } = await setup();
     const run = await engine.create(input, 'alice', 'team-a'); await approve(engine, repository, run.id);
