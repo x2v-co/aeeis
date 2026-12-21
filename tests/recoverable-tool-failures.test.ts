@@ -15,7 +15,7 @@ afterEach(async () => {
   for (const { directory, repo } of resources.splice(0)) { await repo.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-async function setup(options: { output?: unknown; errorCode?: string; failuresPerTask?: number; tasks?: number; status?: ToolResult['status']; cost?: Receipt['cost']; budget?: { moneyUsd: number }; receipt?: Partial<Receipt>; toolId?: string } = {}) {
+async function setup(options: { output?: unknown; errorCode?: string; failuresPerTask?: number; tasks?: number; status?: ToolResult['status']; cost?: Receipt['cost']; budget?: { moneyUsd: number }; receipt?: Partial<Receipt>; toolId?: string; ignoresLimit?: boolean } = {}) {
   const toolId = options.toolId ?? 'web-fetch';
   const directory = await mkdtemp(join(tmpdir(), 'aeeis-recoverable-tools-'));
   const repo = new FileRunRepository(directory); await repo.init(); resources.push({ directory, repo });
@@ -42,7 +42,8 @@ async function setup(options: { output?: unknown; errorCode?: string; failuresPe
       if (request.system.includes('Plan a real deliverable')) return { value: { summary: 'Research available sources',
         nodes: Array.from({ length: options.tasks ?? 1 }, (_, i) => ({ id: `work_${i}`, title: 'Research', instruction: 'Fetch a source or report limitations', dependsOn: [] })) } };
       if (request.system.includes('Independently review')) return { value: { verdict: 'accepted', summary: 'Limitations reported', issues: [] } };
-      const input = request.input as { observations: unknown[] };
+      const input = request.input as { observations: unknown[]; executionBudget?: { finalOnly?: boolean } };
+      if (input.executionBudget?.finalOnly && !options.ignoresLimit) return { value: { type: 'finish', title: 'Partial report', content: 'The sources could not be fetched.', evidenceRefs: [] } };
       return { value: input.observations.length < (options.failuresPerTask ?? 1)
         ? { type: 'capability', toolId, toolVersion: '1', input: { input: `https://example.com/source-${input.observations.length}` }, purpose: 'Fetch a source' }
         : { type: 'finish', title: 'Partial report', content: 'The source could not be fetched; its claims remain unverified.', evidenceRefs: [] } };
@@ -167,21 +168,31 @@ describe('recoverable tool failures', () => {
     expect((await policy.finish()).status).toBe('failed');
   });
 
-  it('fails on the fourth recoverable failure with the default task cap', async () => {
+  it('finishes with a partial result, without more tools, after the fourth recoverable failure', async () => {
     const fixture = await setup({ failuresPerTask: Infinity });
     const run = await fixture.finish();
-    expect(run.status).toBe('failed');
-    expect(run.error).toBe('External tool execution failed');
-    expect(run.steps[0]).toMatchObject({ error: run.error, failureReason: run.error });
-    expect(run.events.filter(event => event.type === 'tool.failed_recoverable')).toHaveLength(3);
+    expect(run).toMatchObject({ status: 'succeeded', partial: true });
+    expect(run.artifacts[0]).toMatchObject({ partial: true, limitations: expect.arrayContaining(['Too many tool calls failed']) });
+    expect(run.artifacts[0]!.content).toContain('The sources could not be fetched.');
+    expect(run.events.filter(event => event.type === 'tool.failed_recoverable')).toHaveLength(4);
+    expect(run.events.filter(event => event.type === 'execution.limited' && event.data.reason === 'Too many tool calls failed').length).toBeGreaterThan(0);
     expect(fixture.toolCalls()).toBe(4);
+  });
+
+  it('calls no more tools when the model keeps asking for one past the allowance', async () => {
+    const fixture = await setup({ failuresPerTask: Infinity, ignoresLimit: true });
+    const run = await fixture.finish();
+    expect(['failed', 'succeeded']).toContain(run.status);
+    expect(run.status === 'failed' || run.partial).toBe(true);
+    expect(fixture.toolCalls()).toBe(4);
+    expect(run.calls.length).toBeLessThan(12);
   });
 
   it('honors the configured task cap across an engine restart', async () => {
     vi.stubEnv('AEEIS_MAX_RECOVERABLE_TOOL_FAILURES', '1');
     const fixture = await setup({ failuresPerTask: Infinity });
     expect(await fixture.engine.advance(fixture.id)).toBe('running');
-    expect((await fixture.finish(fixture.restart())).status).toBe('failed');
+    expect(await fixture.finish(fixture.restart())).toMatchObject({ status: 'succeeded', partial: true });
     expect(fixture.toolCalls()).toBe(2);
   });
 
@@ -192,12 +203,13 @@ describe('recoverable tool failures', () => {
     expect((await fixture.repo.get(fixture.id)).events.some(event => event.type === 'tool.failed_recoverable')).toBe(false);
   });
 
-  it('bounds the whole run to eight recoverable failures across tasks', async () => {
-    const fixture = await setup({ failuresPerTask: 3, tasks: 3 });
+  it('past eight failures in the whole run, each later task gets one try and then finishes without tools', async () => {
+    const fixture = await setup({ failuresPerTask: 3, tasks: 5 });
     const run = await fixture.finish();
-    expect(run.status).toBe('failed');
-    expect(run.events.filter(event => event.type === 'tool.failed_recoverable')).toHaveLength(8);
-    expect(fixture.toolCalls()).toBe(9);
+    expect(run).toMatchObject({ status: 'succeeded', partial: true });
+    expect(run.artifacts).toHaveLength(5);
+    // Three each for the first two tasks and the third (its last one is the ninth), then one each.
+    expect(fixture.toolCalls()).toBe(11);
   });
 
   it.each([

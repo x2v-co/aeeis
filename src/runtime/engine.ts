@@ -107,6 +107,8 @@ export function handbackAnswer(note: string, actions: ReadonlyArray<{ toolId: st
   return `${note}\n\nWhat they did in your workspace, oldest first${skipped ? ` (${skipped} earlier actions not shown)` : ''}:\n${lines.join('\n')}`;
 }
 const terminalRunStatuses = new Set<RunStatus>(['succeeded', 'failed', 'cancelled']);
+/** Why a task that used up its failed tool calls finishes without tools; shown among the result's limitations. */
+const TOOL_FAILURES_LIMIT = 'Too many tool calls failed';
 /**
  * Read-only, idempotent tools whose interrupted invocation can be re-issued
  * without provider reconciliation: repeating them has no side effect beyond a
@@ -196,9 +198,19 @@ function gateExternalAction(current: AgentRun, live: Step, candidate: ActionCand
  * The arguments inside {"input": "<JSON object>"}, for a tool that would refuse that "input" as unknown;
  * otherwise undefined. The tool still checks them like any others.
  */
-function unwrappedInput(input: unknown, schema: unknown): Record<string, unknown> | undefined {
+function unwrappedInput(toolId: string, input: unknown, schema: unknown): Record<string, unknown> | undefined {
+  if (PLAIN_TEXT_INPUT_TOOL_IDS.has(toolId)) {
+    const inner = parsedInnerInput(input);
+    return typeof inner?.input === 'string' ? inner : undefined;
+  }
   const { properties, additionalProperties } = (schema ?? {}) as { properties?: unknown; additionalProperties?: unknown };
   if (additionalProperties !== false || !properties || typeof properties !== 'object' || Object.hasOwn(properties, 'input')) return undefined;
+  return parsedInnerInput(input);
+}
+/** Tools whose own "input" is an address or a search, never JSON: {"input": "{\"input\": \"https://…\"}"} is the slip there
+ * (25 page fetches refused as "URL 无效" up to 2026-12-21). Other tools with an "input" may really take JSON text. */
+const PLAIN_TEXT_INPUT_TOOL_IDS: ReadonlySet<string> = new Set(['web-fetch', 'web-search']);
+function parsedInnerInput(input: unknown): Record<string, unknown> | undefined {
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).join() !== 'input') return undefined;
   const inner = (input as { input: unknown }).input;
   if (typeof inner !== 'string') return undefined;
@@ -1334,10 +1346,16 @@ export class AgentEngine {
   readonly maxDerivationDepth: number;
   private readonly maxRecoverableToolFailures = z.coerce.number().int().nonnegative().parse(process.env.AEEIS_MAX_RECOVERABLE_TOOL_FAILURES ?? 3);
   private readonly maxRunRecoverableToolFailures = z.coerce.number().int().nonnegative().parse(process.env.AEEIS_MAX_RUN_RECOVERABLE_TOOL_FAILURES ?? 8);
-  /** Counts the failure just recorded, so the limit matches the check made before recording one. */
-  private assertRecoverableFailureBudget(current: AgentRun, taskId: string, message: string): void {
+  /** Counts the failure just recorded. Past the allowance the task gets no more tools: its next call must finish with what it
+   * has and say what is missing (a partial result), so that a few bad calls do not throw away a whole Run. An allowance
+   * of 0 turns recovery off: the first failure ends the Run. */
+  private limitAfterFailures(current: AgentRun, live: Step, message: string): void {
     const failures = current.events.filter(item => item.type === 'tool.failed_recoverable');
-    if (failures.filter(item => item.data.taskId === taskId).length > this.maxRecoverableToolFailures || failures.length > this.maxRunRecoverableToolFailures) throw new Error(message);
+    if (failures.filter(item => item.data.taskId === live.taskId).length <= this.maxRecoverableToolFailures && failures.length <= this.maxRunRecoverableToolFailures) return;
+    if (!this.maxRecoverableToolFailures || !this.maxRunRecoverableToolFailures) throw new Error(message);
+    if (live.limitReason) return;
+    live.limitReason = TOOL_FAILURES_LIMIT;
+    event(current, 'execution.limited', { taskId: live.taskId, reason: TOOL_FAILURES_LIMIT });
   }
   private readonly finalCallTimeoutMs = z.coerce.number().int().positive().parse(process.env.AEEIS_FINAL_CALL_TIMEOUT_MS ?? 180_000);
   /** r79 csv: only an operator-set AEEIS_FINAL_CALL_TIMEOUT_MS caps final-only calls; by default they get the Run share. */
@@ -3335,11 +3353,10 @@ export class AgentEngine {
               } else if (decision.tool === 'pdf.formFields') result = await pdfFormFields(pdfSource, decision.offset, decision.limit);
             } catch (error) {
               if (!(error instanceof PdfInputError)) throw error;
-              const failures = current.events.filter(event => event.type === 'tool.failed_recoverable');
-              if (failures.filter(event => event.data.taskId === node.id).length >= this.maxRecoverableToolFailures || failures.length >= this.maxRunRecoverableToolFailures) throw error;
               // r78 pdf5: a rejected PDF call read nothing; it must not consume the node's source-page allowance.
               live.observations.push({ tool: decision.tool, argument: decision.argument, result: { error: { recoverable: true, errorCode: 'pdf_input', message: error.message.slice(0, 2000) } }, sourcePageCost: 0 });
               event(current, 'tool.failed_recoverable', { taskId: node.id, toolId: decision.tool, errorCode: 'pdf_input', message: error.message.slice(0, 2000) });
+              this.limitAfterFailures(current, live, error.message);
               return;
             }
           } else if (decision.tool === 'sources.csvQuery') {
@@ -3351,11 +3368,9 @@ export class AgentEngine {
               if (!(error instanceof CsvQueryInputError)) throw error;
               // Invalid model-chosen query arguments go back to the executor (same allowance as #38 tool failures).
               const failure = { message: error.message.slice(0, 2000), errorCode: error.errorCode };
-              const recoverableFailures = current.events.filter(event => event.type === 'tool.failed_recoverable');
-              if (recoverableFailures.filter(event => event.data.taskId === node.id).length >= this.maxRecoverableToolFailures
-                || recoverableFailures.length >= this.maxRunRecoverableToolFailures) throw error;
               live.observations.push({ tool: decision.tool, argument: decision.argument, result: { error: { recoverable: true, ...failure } }, sourcePageCost: 0 });
               event(current, 'tool.failed_recoverable', { taskId: node.id, toolId: decision.tool, ...failure });
+              this.limitAfterFailures(current, live, error.message);
               return;
             }
           } else if (decision.tool !== 'sources.read') {
@@ -3438,7 +3453,7 @@ export class AgentEngine {
           const message = versions.length
             ? `Nothing was run: call ${decision.toolId} with one of its approved toolVersion values: ${versions.join(', ')}.`
             : `Nothing was run: "${String(decision.toolId).slice(0, 80)}" is not an approved tool. ${names ? `Approved tools: ${names}.` : 'No external tools are approved for this Run.'}`;
-          this.assertRecoverableFailureBudget(current, node.id, 'External tool is not in the approved allowedTools manifest/version allowlist');
+          this.limitAfterFailures(current, live, 'External tool is not in the approved allowedTools manifest/version allowlist');
           live.observations.push({ tool: String(decision.toolId).slice(0, 200), argument: '', result: { error: { recoverable: true, errorCode, message } } });
           event(current, 'tool.failed_recoverable', { taskId: node.id, toolId: String(decision.toolId).slice(0, 200), errorCode, message });
           return;
@@ -3450,7 +3465,7 @@ export class AgentEngine {
         }
         // Arguments sent as {"input": "<their JSON>"}: the same slip of form (saved-login test Runs of 2026-12-16). Taken
         // out before anyone is asked, so that the owner approves the call that runs.
-        const unwrapped = unwrappedInput(decision.input, approved.inputSchema);
+        const unwrapped = unwrappedInput(decision.toolId, decision.input, approved.inputSchema);
         const input = unwrapped ?? decision.input;
         if (unwrapped) event(current, 'tool.input_unwrapped', { taskId: node.id, toolId: decision.toolId, toolVersion: approved.version });
         // Arguments the tool would refuse anyway go straight back to the model: on 2026-12-17 the owner was asked to approve
@@ -3460,7 +3475,7 @@ export class AgentEngine {
           const message = `${problem}. Nothing was run. Correct the arguments and call it again.`;
           live.observations.push({ tool: decision.toolId, argument: (JSON.stringify(input) ?? '').slice(0, 2000), result: { error: { recoverable: true, errorCode: 'invalid_input', message } } });
           event(current, 'tool.failed_recoverable', { taskId: node.id, toolId: decision.toolId, errorCode: 'invalid_input', message });
-          this.assertRecoverableFailureBudget(current, node.id, `${decision.toolId}: ${problem}`);
+          this.limitAfterFailures(current, live, `${decision.toolId}: ${problem}`);
           return;
         }
         const modelCall = current.calls.at(-1)!;
@@ -3474,7 +3489,7 @@ export class AgentEngine {
         const verdict = gateExternalAction(current, live, { kind: 'tool', id: decision.toolId, version: approved.version, capabilities: approved.capabilities, scope: outward?.scope }, { taskId: node.id, idempotencyKey: current.pendingTool.idempotencyKey, input, summary: outward?.summary });
         if (verdict.decision === 'refuse') {
           delete current.pendingTool;
-          this.assertRecoverableFailureBudget(current, node.id, 'External tool was refused by the owner action policy');
+          this.limitAfterFailures(current, live, 'External tool was refused by the owner action policy');
         }
       } else if (decision.type === 'delegate' && !(current.allowedAgents ?? []).includes(decision.agentId)) {
         // r79 pdf2: the model copied the schema example ("…-agent-id" / "bounded delegated goal") although no Agent was
@@ -3484,11 +3499,9 @@ export class AgentEngine {
         const message = `${placeholder ? 'Delegate rejected: agentId/goal are placeholder values copied from the response schema. ' : ''}External Agent ${JSON.stringify(decision.agentId.slice(0, 120))} is not in the approved allowedAgents list`
           + (allowed.length ? ` (${allowed.join(', ')}).` : '; no external Agent is approved for this run, so delegate is unavailable.')
           + ' Nothing was delegated. Continue with the approved tools and received evidence, or finish with explicit limitations.';
-        const recoverableFailures = current.events.filter(item => item.type === 'tool.failed_recoverable');
-        if (recoverableFailures.filter(item => item.data.taskId === node.id).length >= this.maxRecoverableToolFailures
-          || recoverableFailures.length >= this.maxRunRecoverableToolFailures) throw new Error('External Agent is not in the approved allowedAgents list');
         live.observations.push({ tool: 'delegate', argument: decision.agentId.slice(0, 200), result: { error: { recoverable: true, errorCode: 'agent_not_allowed', message } } });
         event(current, 'tool.failed_recoverable', { taskId: node.id, toolId: 'delegate', errorCode: 'agent_not_allowed', message });
+        this.limitAfterFailures(current, live, 'External Agent is not in the approved allowedAgents list');
       } else if (decision.type === 'delegate') {
         assertExternalBudget(current);
         if (!this.agents) throw new Error('This run requested an external Agent, but no Agent gateway is configured');
@@ -3518,7 +3531,7 @@ export class AgentEngine {
         const verdict = gateExternalAction(current, live, { kind: 'agent', id: decision.agentId }, { taskId: node.id, idempotencyKey: pending.idempotencyKey, input: { goal: decision.goal, expectedOutput: decision.expectedOutput } });
         if (verdict.decision === 'refuse') {
           delete current.pendingDelegation;
-          this.assertRecoverableFailureBudget(current, node.id, 'External Agent delegation was refused by the owner action policy');
+          this.limitAfterFailures(current, live, 'External Agent delegation was refused by the owner action policy');
         }
       } else {
         let contentCheck = { result: 'rejected' as 'ok' | 'fixed' | 'rejected', problems: [] as string[], movedUnknowns: 0, cappedUnknowns: 0, derivedInferences: 0, autoLabeledInferences: 0 };
@@ -4187,11 +4200,9 @@ export class AgentEngine {
       const localToolMiss = result.status === 'failed' && isLocalToolMiss(settledReceipt);
       const browserStepMiss = localToolMiss && isBrowserStepMiss(settledReceipt);
       const failure = result.status === 'failed' ? toolFailureDetails(result.output, settledReceipt.errorCode, browserStepMiss) : undefined;
-      // Events survive replanning/restarts, so neither can reset these allowances.
-      const recoverableFailures = current.events.filter(event => event.type === 'tool.failed_recoverable');
+      // Events survive replanning/restarts, so neither can reset these allowances (limitAfterFailures).
       const recoverable = failure && authorization?.decision === 'authorized' && !budgetError && (localToolMiss || isRecoverableToolFailure(failure))
-        && recoverableFailures.filter(event => event.data.taskId === pending.taskId).length < this.maxRecoverableToolFailures
-        && recoverableFailures.length < this.maxRunRecoverableToolFailures;
+        && this.maxRecoverableToolFailures > 0 && this.maxRunRecoverableToolFailures > 0;
       const observation = recoverable ? { error: { recoverable: true, ...failure }, receiptId: settledReceipt.receiptId }
         : { ...(result.output === undefined ? {} : { output: result.output }), outputRefs: result.outputRefs ?? [], receiptId: settledReceipt.receiptId };
       if (live && authorization?.decision === 'authorized') live.observations.push({ tool: pending.toolId, argument: JSON.stringify(pending.input), result: observation });
@@ -4206,6 +4217,7 @@ export class AgentEngine {
         if (recoverable) {
           current.status = 'running'; delete current.error;
           event(current, 'tool.failed_recoverable', { taskId: pending.taskId, toolId: pending.toolId, receiptId: settledReceipt.receiptId, ...failure });
+          if (live) this.limitAfterFailures(current, live, 'External tool execution failed');
         } else {
           current.status = 'failed';
           current.error = 'External tool execution failed';

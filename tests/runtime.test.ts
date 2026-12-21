@@ -1068,23 +1068,23 @@ describe('AEEIS runtime', () => {
     await repo.close();
   });
 
-  it('takes arguments out of an extra "input" wrapper before anyone is asked, only for a tool that has no "input"', async () => {
+  it('takes arguments out of an extra "input" wrapper before anyone is asked, except where a tool’s own "input" may be JSON', async () => {
     const repo = await repository();
     const strict = { type: 'object', properties: { q: { type: 'string' } }, additionalProperties: false };
-    const runWith = async (inputSchema: unknown, input: unknown) => {
+    const runWith = async (inputSchema: unknown, input: unknown, toolId = 'fixture.lookup') => {
       class Wrapping extends CapabilityFixture {
         override async complete(request: ModelRequest) {
           const answer = await super.complete(request);
           const value = answer.value as { type?: string };
-          return value.type === 'capability' ? { value: { ...value, input } } : answer;
+          return value.type === 'capability' ? { value: { ...value, toolId, input } } : answer;
         }
       }
       class Gateway extends CapabilityGateway {
-        override async listTools() { return [{ id: 'fixture.lookup', version: '1', capabilities: ['read'], inputSchema, outputSchema: {} }]; }
+        override async listTools() { return [{ id: toolId, version: '1', capabilities: ['read'], inputSchema, outputSchema: {} }]; }
       }
       const tools = new Gateway();
       const engine = new AgentEngine(repo, { model: new Wrapping(), tools });
-      const run = await engine.create({ goal: 'Check service status', allowedTools: ['fixture.lookup'], materials: [] });
+      const run = await engine.create({ goal: 'Check service status', allowedTools: [toolId], materials: [] });
       await engine.advance(run.id);
       const plan = (await repo.get(run.id)).plans[0]!;
       await engine.command(run.id, 'approve', { planHash: plan.hash, planVersion: plan.version });
@@ -1097,6 +1097,11 @@ describe('AEEIS runtime', () => {
     const wrapped = { input: '{"q":"x"}' };
     expect(await runWith({ ...strict, properties: { input: { type: 'string' } } }, wrapped)).toEqual({ sent: wrapped, noted: false });
     expect(await runWith({ type: 'object', properties: { q: {} } }, wrapped)).toEqual({ sent: wrapped, noted: false });
+    // An address or a search is never JSON: the call the web page tool refused as "URL 无效" (run of 2026-12-14).
+    const page = { input: 'https://cn.toolkit.fun/login', format: 'markdown', maxChars: '4000' }, own = { type: 'object', properties: { input: { type: 'string' } } };
+    for (const tool of ['web-fetch', 'web-search']) expect(await runWith(own, { input: JSON.stringify(page) }, tool)).toEqual({ sent: page, noted: true });
+    for (const input of [page, { input: 'https://example.com/' }, { input: '{"url":"https://example.com/"}' }]) expect(await runWith(own, input, 'web-fetch')).toEqual({ sent: input, noted: false });
+    expect(await runWith(own, { input: JSON.stringify(page) })).toEqual({ sent: { input: JSON.stringify(page) }, noted: false });
     await repo.close();
   });
 
