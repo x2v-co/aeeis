@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
+import type { Receipt } from '../integrations.js';
 import type { Step } from './contracts.js';
 import { isSourceReadTool, isStructuredSourceTool } from './source-tools.js';
 
+/** The longest serialized request any model call may send. */
+export const MODEL_REQUEST_CHARS = 120_000;
 /** Includes system and serialized input, measured before sending or reserving billing. */
 export const EXECUTOR_PROMPT_CHARS = 96_000;
 // Room for several web searches as citable digests (about 3–5k each), well inside the executor budget.
@@ -119,6 +122,14 @@ export function receiptsWithEarlierResults<T extends { receiptId: string }>(rece
     output[index] = { ...receipts[index]!, fromTask: found.fromTask, resultExcerpt: excerpt, ...(excerpt.length < found.text.length ? { resultExcerptTruncated: true } : {}) };
   }
   return output;
+}
+
+/** What a reviewer reads in a receipt: which call it was, for which task, how it ended and what it produced. The hashes,
+ * grant and idempotency key are for reconciliation and make up most of its length. */
+export function reviewReceipts(receipts: Receipt[]): Array<Record<string, unknown>> {
+  return receipts.map(({ receiptId, operation, status, errorCode, completedAt, inputRefs, outputRefs, authorization }) => ({
+    receiptId, operation, status, ...(errorCode ? { errorCode } : {}), ...(completedAt ? { completedAt } : {}), inputRefs, outputRefs,
+    ...(authorization ? { authorization: { taskId: authorization.taskId, decision: authorization.decision } } : {}) }));
 }
 
 /** Keep the newest bounded result and compact older large results without changing durable observations. */
