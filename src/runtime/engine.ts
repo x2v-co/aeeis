@@ -3785,6 +3785,9 @@ export class AgentEngine {
       await this.repository.mutate(run.id, async current => {
         const live = current.steps.find(step => step.taskId === node.id)!;
         const reason = `Output recovery ${recovery!.exhausted ? 'retries' : 'call allowance'} exhausted: ${recovery!.reason}`;
+        // Work its reviewer rejected must not complete a bound domain task or unlock the tasks after it. It is kept, but
+        // the Run fails. (The recovery's own problems may have changed since the review, so the verdict decides.)
+        const rejectedBoundTask = Boolean(current.taskExecution) && current.review?.verdict === 'needs_revision';
         const candidates: unknown[] = [];
         // Prefer a manifest rebuilt from the latest verified bytes over stale
         // model metadata, then try the last candidate and retained artifact.
@@ -3801,6 +3804,12 @@ export class AgentEngine {
             await applyDecision(current, candidate);
             event(current, 'artifact.recovery_fallback', { taskId: node.id, reason, validationNotes: recovery!.problems });
             if (terminal && current.steps.every(step => step.status === 'succeeded')) {
+              if (rejectedBoundTask) {
+                current.status = 'failed';
+                current.error = `Independent review requires revision and the correction ran out of calls: ${current.review!.summary}`;
+                event(current, 'run.failed', { taskId: node.id, reason: current.error });
+                return;
+              }
               current.status = 'succeeded';
               delete current.error;
               event(current, 'run.partial', { taskId: node.id, reason });
@@ -3810,7 +3819,7 @@ export class AgentEngine {
         }
         const exhausted = `${reason}; no valid artifact candidate remains. ${[...new Set(failures)].join('; ')}`;
         // r75 pdf2: recovery exhausted after a PDF was written; keep it as an unverified partial with Unknown fields.
-        if (degradeExhaustedRepair(current, node.id, current.calls.at(-1)?.id ?? 'output-recovery', exhausted, recovery!.problems)) return;
+        if (!rejectedBoundTask && degradeExhaustedRepair(current, node.id, current.calls.at(-1)?.id ?? 'output-recovery', exhausted, recovery!.problems)) return;
         throw new Error(`${reason}; no valid artifact candidate remains. ${[...new Set(failures)].join('; ')}. Inspect the validation notes and replan with the missing evidence or a corrected PDF.`);
       });
     } else await this.call(run, model, 'executor', executorRequest, applyDecision, node.id);
