@@ -259,7 +259,7 @@ describe('host.py (§5.1, §5.3)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'aeeis-credential-host-'));
     writeFileSync(join(dir, 'stub_browser.py'), STUB_BROWSER);
     const signer = new RunPassSigner(randomBytes(32));
-    const port = 20000 + Math.floor(Math.random() * 20000);
+    const port = 20000 + Math.floor(Math.random() * 12000);
     const child = spawn('python3', ['-I', '-u', join(HOST_DIR, 'host.py')], {
       env: {
         PATH: process.env.PATH!, AEEIS_RUN_PASS_PUBLIC_KEY: signer.publicKeyBase64(), AEEIS_CREDENTIAL_HOST_TOKEN: 'host-token-123', AEEIS_API_URL: `http://127.0.0.1:${apiPort}`,
@@ -1559,7 +1559,7 @@ describe('the forwarder in the Run’s proxy (§5.1)', () => {
     });
     const hostPort = await listen(credentialHost);
     const dir = mkdtempSync(join(tmpdir(), 'aeeis-forwarder-'));
-    const [proxyPort, forwardPort] = [20000 + Math.floor(Math.random() * 10000), 30000 + Math.floor(Math.random() * 10000)];
+    const [proxyPort, forwardPort] = [20000 + Math.floor(Math.random() * 10000), 30000 + Math.floor(Math.random() * 2700)];
     const child = spawn('python3', ['-I', '-u', join(process.cwd(), 'sandbox/proxy.py')], {
       env: { PATH: process.env.PATH!, AEEIS_PROXY_PORT: String(proxyPort), AEEIS_CREDENTIAL_HOST_URL: `http://127.0.0.1:${hostPort}/`, AEEIS_CREDENTIAL_PORT: String(forwardPort), AEEIS_RELAY_SOCKET: join(dir, 'relay.sock') },
       stdio: ['ignore', 'pipe', 'inherit'],
@@ -1589,7 +1589,7 @@ describe('the forwarder in the Run’s proxy (§5.1)', () => {
     const hostPort = await listen(credentialHost);
     cleanup.push(() => { while (held.length) held.pop()!(); });
     const dir = mkdtempSync(join(tmpdir(), 'aeeis-forwarder-'));
-    const [proxyPort, forwardPort] = [20000 + Math.floor(Math.random() * 10000), 30000 + Math.floor(Math.random() * 10000)];
+    const [proxyPort, forwardPort] = [20000 + Math.floor(Math.random() * 10000), 30000 + Math.floor(Math.random() * 2700)];
     const child = spawn('python3', ['-I', '-u', join(process.cwd(), 'sandbox/proxy.py')], {
       env: { PATH: process.env.PATH!, AEEIS_EGRESS_HOSTS: 'egress.invalid', AEEIS_PROXY_PORT: String(proxyPort), AEEIS_CREDENTIAL_HOST_URL: `http://127.0.0.1:${hostPort}`, AEEIS_CREDENTIAL_PORT: String(forwardPort), AEEIS_RELAY_SOCKET: join(dir, 'relay.sock') },
       stdio: ['ignore', 'pipe', 'inherit'],
@@ -1620,7 +1620,7 @@ describe('the forwarder in the Run’s proxy (§5.1)', () => {
   });
 
   it('lets the login browser’s proxy reach a site on its own HTTPS port, and no other port', async () => {
-    const port = 20000 + Math.floor(Math.random() * 20000);
+    const port = 20000 + Math.floor(Math.random() * 12000);
     const child = spawn('python3', ['-I', '-u', join(process.cwd(), 'sandbox/proxy.py')], {
       env: { PATH: process.env.PATH!, AEEIS_EGRESS_HOSTS: 'git.example.test', AEEIS_EGRESS_HOST_PORTS: 'git.example.test:8443', AEEIS_PROXY_PORT: String(port) }, stdio: ['ignore', 'pipe', 'inherit'],
     });

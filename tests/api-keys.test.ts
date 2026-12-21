@@ -163,10 +163,18 @@ async function wholeWay(serve: (request: IncomingMessage & { text: string; raw: 
     AEEIS_API_URL: `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`, AEEIS_SANDBOX_HOSTS: '{"sandbox-a":["127.0.0.1"]}', AEEIS_CREDENTIAL_HOST_BIND: '127.0.0.1', AEEIS_CREDENTIAL_HOST_PORT: '0' } });
   cleanup.push(() => credentialHost.kill());
   const hostPort = JSON.parse((await started(credentialHost, '"ready"')).trim()).port as number;
-  const [proxyPort, port] = [20000 + Math.floor(Math.random() * 10000), 30000 + Math.floor(Math.random() * 10000)];
-  const proxy = spawn('python3', ['-I', '-u', join(process.cwd(), 'sandbox/proxy.py')], { stdio: ['ignore', 'pipe', 'inherit'], env: { PATH: process.env.PATH!, AEEIS_PROXY_PORT: String(proxyPort), AEEIS_CREDENTIAL_HOST_URL: `http://127.0.0.1:${hostPort}`, AEEIS_CREDENTIAL_PORT: String(port), AEEIS_RELAY_SOCKET: join(dir, 'relay.sock') } });
-  cleanup.push(() => proxy.kill());
-  await started(proxy, '"ready"');
+  // proxy.py does not report its ports, so they are chosen here: below 32768, where Linux takes ports for outgoing
+  // connections, and chosen again when another test already listens on one.
+  let port = 0;
+  for (let attempt = 1; ; attempt++) {
+    port = 20000 + Math.floor(Math.random() * 6000);
+    const proxy = spawn('python3', ['-I', '-u', join(process.cwd(), 'sandbox/proxy.py')], { stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH!, AEEIS_PROXY_PORT: String(port + 6000), AEEIS_CREDENTIAL_HOST_URL: `http://127.0.0.1:${hostPort}`, AEEIS_CREDENTIAL_PORT: String(port), AEEIS_RELAY_SOCKET: join(dir, 'relay.sock') } });
+    let errors = ''; proxy.stderr!.on('data', chunk => { errors += chunk; process.stderr.write(chunk); });
+    const closed = new Promise<void>(resolve => proxy.once('close', () => resolve()));
+    cleanup.push(() => proxy.kill());
+    try { await started(proxy, '"ready"'); break; }
+    catch (error) { await closed; if (attempt === 5 || !errors.includes('address already in use')) throw error; }
+  }
   const give = (pass: string) => new Promise<void>((resolve, reject) => { const socket = netConnect(join(dir, 'relay.sock'), () => socket.end(JSON.stringify({ action: 'pass', pass }))); socket.on('data', () => undefined); socket.on('end', () => resolve()); socket.on('error', reject); });
   const pass = signer.sign({ ...run(), host: 'sandbox-a' });
   return { vault, id: credential.id, seen, port, hostPort, give, pass, state, ask: (method: string, path: string, headers?: Record<string, string>, body?: string) => send(port, method, `/key/${credential.id}${path}`, headers, body) };

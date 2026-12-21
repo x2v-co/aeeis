@@ -362,7 +362,7 @@ describe('Run egress proxy (python, no Docker)', () => {
     socket.setTimeout(5000, () => { socket.destroy(); resolve(data); });
   });
   it('refuses hosts outside the list, other ports, IP literals and allowed names that resolve to private addresses', async () => {
-    const port = 20000 + Math.floor(Math.random() * 20000);
+    const port = 20000 + Math.floor(Math.random() * 12000);
     const child = spawn('python3', ['-I', '-u', join(process.cwd(), 'sandbox/proxy.py')], { env: { PATH: process.env.PATH!, AEEIS_EGRESS_HOSTS: 'localhost,*.allowed.test', AEEIS_PROXY_PORT: String(port) }, stdio: ['ignore', 'pipe', 'inherit'] });
     const lines: string[] = [];
     try {
