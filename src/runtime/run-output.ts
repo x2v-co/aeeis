@@ -1,3 +1,4 @@
+import { isEarlierReports } from './earlier-reports.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { AgentRun } from './contracts.js';
 import { fillablePdfEvidenceRefs, pdfArtifactContent, pdfOutputMetadata, synthesizePdfArtifact } from './fillable-pdf.js';
@@ -28,7 +29,7 @@ export async function preserveRunOutput(run: AgentRun, limitation: string): Prom
     }
   }
   // Sources and empty placeholders are not completed work.
-  if (!run.artifacts.some(artifact => artifact.content.trim() && (artifact.evidenceRefs.length || !run.context.sources.length))) return false;
+  if (!run.artifacts.some(artifact => artifact.content.trim() && (artifact.evidenceRefs.length || run.context.sources.every(isEarlierReports)))) return false;
   run.status = 'succeeded';
   run.partial = true;
   for (const artifact of run.artifacts) {

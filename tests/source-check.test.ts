@@ -10,7 +10,7 @@ afterEach(() => { vi.restoreAllMocks(); });
 
 const search = (...urls: string[]) => ({ tool: 'web-search', argument: '{"input":"news"}', result: { output: { results: urls.map(url => ({ url, title: `About ${url}`, snippet: 's' })) }, receiptId: 'receipt_1' } });
 const page = (url: string, text = 'body', finalUrl = url) => ({ tool: 'web-fetch', argument: JSON.stringify({ input: url }), result: { output: { url, finalUrl, text } } });
-const steps = (...observations: unknown[]) => ({ steps: [{ taskId: 'a', status: 'running', attempts: 1, observations }] }) as never;
+const steps = (...observations: unknown[]) => ({ steps: [{ taskId: 'a', status: 'running', attempts: 1, observations }], context: { sources: [] } }) as never;
 
 describe('which cited links were opened', () => {
   it('reads the same page written two ways as one', () => {
@@ -23,6 +23,13 @@ describe('which cited links were opened', () => {
     const use = sourceUse(run, '见 https://a.com/1，[B](https://b.com/2)、https://c.com/3。另见 https://owner.example/given https://d.com/4');
     expect(use).toMatchObject({ cited: 5, opened: 2 });
     expect(use.unopened.map(link => link.url)).toEqual(['https://c.com/3']);
+  });
+  it('keeps the mark on a link repeated from an earlier report, until someone opens it', () => {
+    const earlier = { kind: 'material', source: 'routine:routine_1/earlier-reports.txt', content: `甲：https://a.com/1 ${UNOPENED_MARK}\n[乙](https://b.com/2)${UNOPENED_MARK}\n丙：https://c.com/3` };
+    const run = (...observations: unknown[]) => ({ ...(steps(...observations) as object), context: { sources: [earlier] } }) as never;
+    const text = 'https://a.com/1 https://b.com/2 https://c.com/3';
+    expect(sourceUse(run(), text).unopened.map(link => link.url)).toEqual(['https://a.com/1', 'https://b.com/2']);
+    expect(sourceUse(run(page('https://a.com/1')), text)).toMatchObject({ opened: 1, unopened: [{ url: 'https://b.com/2' }] });
   });
   it('marks a link once, outside the link itself, and takes an old mark away', () => {
     const unopened = [{ url: 'https://c.com/3' }];

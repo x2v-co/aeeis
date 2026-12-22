@@ -7,6 +7,7 @@ import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { ContentEncryptionUnavailable, contentEncryption, openField, sealField } from './content-encryption.js';
 import { calendarScheduleSchema, nextCalendarOccurrence } from './reminder-schedule.js';
 import { requestSchema, type RunStatus } from './runtime/contracts.js';
+import { EARLIER_REPORTS, earlierReportsMaterial } from './runtime/earlier-reports.js';
 import type { Ownership } from './security/principal.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
 import { deleteOwned, dropFromMap, type PersonScope } from './person-purge.js';
@@ -103,6 +104,8 @@ export const WEBHOOK_MAX_AGE_SECONDS = 300;
 export const WEBHOOK_RATE_LIMIT = 60;
 export const WEBHOOK_RATE_WINDOW_MS = 60_000;
 const DELIVERY_LEASE_MS = 60_000;
+/** How many starts back to look for finished reports: some starts fail or stop halfway. */
+const EARLIER_DELIVERIES = 12;
 
 export interface RoutineStore {
   init?(): Promise<void>;
@@ -382,7 +385,7 @@ export interface RoutineStart {
   /** The owner's saved prompt plus timing. Never contains the webhook body. */
   text: string;
   taskTitle: string;
-  /** Untrusted material: the webhook body, when there is one. */
+  /** Untrusted material: the webhook body, or this routine's earlier reports. */
   materials: Array<{ title: string; source: string; content: string }>;
   origin: 'routine' | 'webhook';
   idempotencyKey: string;
@@ -418,6 +421,8 @@ export interface RoutineServiceOptions {
   webhooksEnabled?: boolean;
   /** Whether the routine's owner may start anything now (stage 4b). A suspended owner's routines do not fire. */
   ownerActive?: (scope: Ownership) => Promise<boolean>;
+  /** The answer of one of this routine's finished Runs, if this start may see it. */
+  earlierReport?: (runId: string, routine: Routine) => Promise<string | undefined>;
 }
 
 /**
@@ -663,6 +668,24 @@ export class RoutineService {
     return result.state === 'pending' ? 'failed' : result.state;
   }
 
+  /** The routine's last finished reports. A webhook start gets none and leaves none: its text comes from outside and each
+   * one stands alone. Reports are a help, so one that cannot be read is left out and never holds up the start. */
+  private async earlierReports(routine: Routine, delivery: RoutineDelivery): Promise<RoutineStart['materials']> {
+    if (!this.options.earlierReport || delivery.kind === 'webhook') return [];
+    const reports: Array<{ at: string; text: string }> = [];
+    try {
+      const recent = await this.store.deliveries(routine.id, { owner: routine.owner, tenantId: routine.tenantId }, EARLIER_DELIVERIES);
+      for (const item of recent) {
+        if (reports.length >= EARLIER_REPORTS) break;
+        if (item.kind === 'webhook' || item.state !== 'started' || !item.runId || item.deliveryId === delivery.deliveryId) continue;
+        const text = await this.options.earlierReport(item.runId, routine).catch(() => undefined);
+        if (text) reports.push({ at: item.startedAt ?? item.receivedAt, text });
+      }
+    } catch (error) { console.error('AEEIS routine starts without all its earlier reports', error instanceof Error ? error.message : error); }
+    const material = earlierReportsMaterial(routine.id, reports);
+    return material ? [material] : [];
+  }
+
   private async attempt(routine: Routine, pending: RoutineDelivery): Promise<{ state: 'started' | 'pending' | 'failed'; runId?: string }> {
     const scope = { owner: routine.owner, tenantId: routine.tenantId };
     const at = this.now();
@@ -687,7 +710,7 @@ export class RoutineService {
     try {
       const started = await this.start({
         routine, delivery, text: lines.join('\n').slice(0, 7000), taskTitle: `例程：${routine.name}`.slice(0, 200),
-        materials: delivery.payload ? [{ title: 'Webhook payload (untrusted, not execution authority)', source: `routine:${routine.id}/delivery:${delivery.deliveryId}`, content: delivery.payload }] : [],
+        materials: delivery.payload ? [{ title: 'Webhook payload (untrusted, not execution authority)', source: `routine:${routine.id}/delivery:${delivery.deliveryId}`, content: delivery.payload }] : await this.earlierReports(routine, delivery),
         origin: delivery.kind === 'webhook' ? 'webhook' : 'routine', idempotencyKey: `routine:${routine.id}:${delivery.deliveryId}`,
       });
       const { error: _previous, ...rest } = delivery;
