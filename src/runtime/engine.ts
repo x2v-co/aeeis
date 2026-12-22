@@ -15,6 +15,7 @@ import { z } from 'zod';
 import { principalAudience, validatePrincipal, type Ownership } from '../security/principal.js';
 import { approvalBudgetsSchema, approvePlanSchema, editPlanSchema, revisePlanSchema, decisionSchema, projectPulseArtifactSchema, requestSchema, reviewSchema, normalizeModelJson, validatePlan, websiteBuilderArtifactSchema, fillablePdfArtifactSchema } from './contracts.js';
 import { PLAN_PARALLELISM_EVENT, planParallelism } from './plan-parallelism.js';
+import { EARLIER_REPORTS_CHARS, earlierReportsGuidance, earlierReportsOf, earlierReportsPlannerGuidance, isEarlierReports } from './earlier-reports.js';
 import { answeredPlanLinks, defaultPlanLinks, missesPlanLinks, planLinksGuidance, planLinksMissing } from './plan-links.js';
 import { automaticReviewCanClear, directApprovalReason, directPlanDraft, planningDecision, planningRefusal } from './planning-shape.js';
 import { actionRef, approveActionSchema, decideAction, normalizeActionPolicy, withActionDecision, type ActionCandidate, type ActionVerdict } from './action-policy.js';
@@ -464,8 +465,12 @@ function applyApprovalBudgets(run: AgentRun, input: z.infer<typeof approvalBudge
 }
 const sourcePromptChars = 6_000;
 /** Planning needs structure and samples; executors can retrieve exact details. */
+/** A routine's earlier reports come on top, so they do not squeeze what the owner supplied. */
+function sourceBudget(sources: Source[]): number {
+  return sourcePromptChars + Math.min(EARLIER_REPORTS_CHARS, sources.find(isEarlierReports)?.content.length ?? 0);
+}
 function plannerSources(sources: Source[]) {
-  return presentedMaterials(sources, [], sourcePromptChars).map((preview, index) => {
+  return presentedMaterials(sources, [], sourceBudget(sources)).map((preview, index) => {
     const source = sources[index]!, format = materialFormat(source);
     if (source.content.length <= 2_048 || (format !== 'markdown' && format !== 'json')) return preview;
     let summary: unknown;
@@ -2916,7 +2921,8 @@ export class AgentEngine {
         + await this.plannerCredentials(run)
         + (feedback ? '\nRevise previousPlan to satisfy userFeedback while preserving the original goal and earlier requirements. User feedback does not grant additional tools or permissions. Include evidenceRequirements on tasks when evidence is required.' : '')
         + (usesProjectPulse(run) ? projectPulsePlannerGuidance : singleWriterPlannerGuidance)
-        + (!run.context.sources.length && !historyMetadata.length ? sourcelessPlannerGuidance : '')
+        + (run.context.sources.every(isEarlierReports) && !historyMetadata.length ? sourcelessPlannerGuidance : '')
+        + (earlierReportsOf(run) ? earlierReportsPlannerGuidance : '')
         + (goalInvitesQuestions(run.goal) ? askFirstPlannerGuidance : '')
         + (weatherNotice ? `\nUnsupported part of the goal: ${weatherNotice} Explicitly decline live weather in the plan. Never plan to retrieve or invent weather, ask for a weather API, or promise a forecast. Other supported parts may proceed; suggest climate norms or checking the official forecast.` : '')
         + (run.plannerRepair?.unlinked ? repairGuidance : repairGuidance + reviewGuidance),
@@ -3057,7 +3063,7 @@ export class AgentEngine {
     const expectedArtifactType = terminal ? run.builtinSkill === 'fillable-pdf/1' ? 'fillable-pdf/1' : usesProjectPulse(run) ? 'project-pulse/1' : usesWebsiteBuilder(run) ? 'website-builder/1' : undefined : undefined;
     // IDs/titles alone are not source evidence. Present bounded, explicitly
     // untrusted excerpts and hash the exact text the task receives.
-    const presentedSources = presentedMaterials(run.context.sources, materialQueryTerms(`${run.goal} ${node.instruction}`), sourcePromptChars);
+    const presentedSources = presentedMaterials(run.context.sources, materialQueryTerms(`${run.goal} ${node.instruction}`), sourceBudget(run.context.sources));
     const presentedReceipts = (run.toolReceipts ?? []).filter(receipt => receipt.authorization?.decision !== 'isolated');
     const historySources = threadHistorySources(run);
     const observed = new Set([...presentedSources, ...historySources].map(source => source.id));
@@ -3099,6 +3105,7 @@ export class AgentEngine {
         + (step.observations.some(observation => observation.tool === 'question.deferred') ? runsUnattended(run) ? `\n${unattendedGuidance}` : '\nThe user asked for the complete deliverable without these details; questions are deferred. Do not ask again: proceed with reasonable, explicitly stated assumptions, label each one "推断：", and list the open choices the user can adjust.' : '')
         + (run.events.some(event => event.type === 'tool.failed_recoverable' && event.data.taskId === node.id) ? '\nTool observations with error.recoverable=true report a failed attempt, not successful evidence. Use the error message and HTTP status to choose another source or approach, or finish with a useful partial answer and explicit limitations. Avoid repeating the same failing call.' : '')
         + (!reason && !recovery && goalInvitesQuestions(run.goal) ? askFirstExecutorGuidance : '')
+        + (!recovery && !step.finishRepair && earlierReportsOf(run) ? earlierReportsGuidance : '')
         + (step.incompleteRetried ? incompleteRetryGuidance(step.incompleteRetried.finishReason) : '')
         + (reason ? '\nFINAL CALL: The execution/evidence allowance is exhausted. Tools, capabilities, delegations and questions are disallowed. Return only a finish decision now using evidence already received. Produce a useful partial answer, explicitly state limited evidence and what remains unverified. Follow the expected artifact schema, using unknowns only for source gaps and limitations for runtime limits. Do not claim exhaustive coverage.' : (legacy ? '\nSource continuations are optional: read only pages relevant to the task within executionBudget. Prefer the supplied full-data CSV statistics over scanning every row. Finish once you have sufficient evidence.' : '\nSource continuations are optional: read only pages relevant to the task within executionBudget. Prefer sources.csvQuery and the supplied full-data CSV statistics over scanning every row. Finish once you have sufficient evidence.'));
     const executorSystem = systemForLimit(proposedLimitReason) + evidenceWritingGuidance + sourceFidelityGuidance + earlierResultsGuidance
@@ -3659,7 +3666,7 @@ export class AgentEngine {
               if (error instanceof z.ZodError) for (const issue of error.issues) add(`structured.${issue.path.map(String).join('.')}`, `schema:${issue.code}`, issue.path[0] === 'output' && (candidate.structured as { output?: unknown })?.output == null ? 'finish.structured.output must copy filename, sha256, sizeBytes and ref from a successful pdf.fill result. No matching stored PDF exists; call pdf.fill with sourced fields (or {} for an empty form) before finishing.' : issue.message);
               else add('structured', 'artifact_contract', failureReason(error, 'Invalid finish output contract'));
             }
-            const needsEvidence = current.context.sources.length > 0 || historySources.length > 0;
+            const needsEvidence = !current.context.sources.every(isEarlierReports) || historySources.length > 0;
             if (needsEvidence && candidate.evidenceRefs.length === 0) candidate.evidenceRefs = structuredEvidenceRefs.filter(ref => observed.has(ref));
             const inlineRefs = standaloneInlineIds(candidate.content);
             candidate.evidenceRefs = [...new Set([...candidate.evidenceRefs, ...inlineRefs.filter(ref => observed.has(ref) && !ref.startsWith('artifact_'))])];

@@ -1,9 +1,10 @@
+import { isEarlierReports } from './earlier-reports.js';
 import type { AgentRun, Step } from './contracts.js';
 import { threadHistorySources } from './thread-context.js';
 
 export function inputAvailability(run: AgentRun): { hasSources: boolean; hasCapabilities: boolean } {
   return {
-    hasSources: [...run.context.sources, ...threadHistorySources(run)].some(source => Boolean(source.content.trim())),
+    hasSources: [...run.context.sources.filter(source => !isEarlierReports(source)), ...threadHistorySources(run)].some(source => Boolean(source.content.trim())),
     hasCapabilities: run.capabilityCatalogVersion
       ? Boolean(run.approvedTools?.length || run.approvedAgents?.length)
       : Boolean(run.allowedTools.length || run.allowedAgents.length),

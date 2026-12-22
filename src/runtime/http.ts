@@ -7,6 +7,7 @@ import { readThreadBundleRuns, threadDebugBundle } from './thread-debug.js';
 import { debugBundle, redactRunData, redactRunEvents, sharedRunView, withoutPersonalMemory, withoutWorkingMemoryPayloads } from './run-debug.js';
 import { runInputRequest } from './input-requests.js';
 import { readableDocument } from '../readable-answer.js';
+import { earlierAnswer } from './thread-history.js';
 import { artifactFilename } from './artifact-download.js';
 import { decodePdfMaterial, MAX_PDF_OUTPUT_BYTES, pdfSha256 } from './pdf-material.js';
 import { BackgroundHealthMonitor, HealthProbes, HealthProbeTimeout } from './health-probes.js';
@@ -317,6 +318,11 @@ export function buildApp(options: Options) {
       runActive: async (runId, scope) => {
         try { return routineRunWorking((await options.repository.get(runId, scope)).status); }
         catch (error) { if (error instanceof NotFound) return false; throw error; }
+      },
+      earlierReport: async (runId, routine) => {
+        const scope = { owner: routine.owner, tenantId: routine.tenantId }, engine = options.engine;
+        // Only what the routine's own privacy setting admits; a Run without one is internal.
+        return engine ? earlierAnswer(options.repository, runId, scope, routine.runOptions?.privacy ?? 'internal', (run, access) => engine.authorizeThreadHistory(run, scope, access)) : undefined;
       },
     })
     : undefined;

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ContentCipher, InMemoryContentKeyStore, configureContentEncryption } from '../src/content-encryption.js';
 import { FileConversationStore } from '../src/adapters/conversation-store.js';
+import { isEarlierReports } from '../src/runtime/earlier-reports.js';
 import { AgentEngine } from '../src/runtime/engine.js';
 import { FileRunRepository } from '../src/runtime/repository.js';
 import { InMemoryOwnedBotStore } from '../src/owned-bots.js';
@@ -337,6 +338,25 @@ describe('webhook routines', () => {
     expect(life.messages.at(-1).source).toMatchObject({ kind: 'routine', trigger: 'schedule' });
     const owner = { kind: 'tool' as const, id: 'publish', version: '1', capabilities: ['write'] };
     expect(decideAction(run!.actionPolicy, run!.origin, 'auto', owner)).toMatchObject({ decision: 'ask', rule: 'external' });
+  });
+});
+
+describe('earlier reports', () => {
+  it('reach the routine\'s next Run as untrusted material, once the last one has finished', async () => {
+    const f = await fixture();
+    const created = await f.app.inject({ method: 'POST', url: '/api/routines', headers: f.headers, payload: { agentId: 'bot_writer01', name: '早报', prompt: '写早报', trigger: { kind: 'manual' } } });
+    const { routine } = created.json() as { routine: { id: string } };
+    const start = async () => { const response = await f.app.inject({ method: 'POST', url: `/api/routines/${routine.id}/run`, headers: f.headers }); expect(response.statusCode, response.body).toBe(200); return f.repository.get(response.json().runId); };
+    const first = await start();
+    expect(first.context.sources.some(isEarlierReports)).toBe(false);
+    await f.repository.mutate(first.id, run => {
+      run.status = 'succeeded';
+      run.artifacts.push({ id: 'artifact_1', taskId: 'work', title: '早报', content: '甲降价到 1 美元。', evidenceRefs: [], hash: 'a'.repeat(64), createdAt: new Date().toISOString() });
+    });
+    const second = await start();
+    expect(second.id).not.toBe(first.id);
+    expect(second.context.sources.filter(isEarlierReports)).toMatchObject([{ kind: 'material', untrusted: true, classification: 'internal', content: expect.stringContaining('甲降价到 1 美元。') }]);
+    expect(second.goal).not.toContain('甲降价');
   });
 });
 
