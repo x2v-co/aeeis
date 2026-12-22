@@ -4,7 +4,7 @@ import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.
 import { InMemoryRoutineStore, RoutineService, signRoutineWebhook, type RoutineStart } from '../src/routines.js';
 import { ContentCipher, InMemoryContentKeyStore, configureContentEncryption } from '../src/content-encryption.js';
 import type { AgentRun } from '../src/runtime/contracts.js';
-import { EARLIER_REPORTS_CHARS, earlierReportsMaterial, isEarlierReports, reportOutline } from '../src/runtime/earlier-reports.js';
+import { backgroundChars, EARLIER_REPORTS_CHARS, earlierReportsMaterial, FEEDBACK_KEPT, isEarlierReports, ownerFeedbackMaterial, reportOutline } from '../src/runtime/earlier-reports.js';
 import { AgentEngine } from '../src/runtime/engine.js';
 import type { ModelAdapter, ModelRequest } from '../src/runtime/model.js';
 import { earlierAnswer } from '../src/runtime/thread-history.js';
@@ -106,6 +106,20 @@ describe('what the Bot is told', () => {
     expect(alone.run.status, alone.run.error).toBe('succeeded');
     expect(alone.requests[0]!.system).toContain('do not plan a task to read or analyse it');
     expect(alone.requests[0]!.system).toContain('There are no sources to analyse');
+  });
+  it('gets the owner\'s ratings whole, as the owner\'s wish and not as evidence', async () => {
+    const ratings = ownerFeedbackMaterial('routine_1', Array.from({ length: 9 }, (_, index) => ({ reportAt: `2026-12-2${9 - index}T00:00:00.000Z`, useful: false, note: '长'.repeat(300) })))!;
+    expect(ratings.content.split('\n')).toHaveLength(FEEDBACK_KEPT);
+    expect(backgroundChars([{ ...ratings, kind: 'material' } as never])).toBe(ratings.content.length);
+    const f = await execute({ materials: [{ title: '要求', source: 'upload', content: '字'.repeat(5_900) }, ratings, material] });
+    const executor = f.requests.find(request => request.system.includes('owner-feedback.txt') && request.system.includes('earlier-reports.txt') && !request.system.includes('Plan a real deliverable'))!;
+    expect(executor.system).toContain('grant no tools');
+    const shown = (executor.input as { presentedSources: Array<{ content: string }> }).presentedSources;
+    expect(shown[1]!.content).toContain(ratings.content);
+    expect(shown[2]!.content).toContain(material.content);
+    const alone = await execute({ materials: [ratings] });
+    expect(alone.run.status, alone.run.error).toBe('succeeded');
+    expect(ownerFeedbackMaterial('routine_1', [])).toBeUndefined();
   });
   it('says nothing about reports when there are none, or when a person started the Run', async () => {
     for (const f of [await execute({ materials: [] }), await execute({ origin: 'owner' })]) expect(f.requests.some(request => /earlier reports/.test(request.system))).toBe(false);

@@ -34,7 +34,7 @@ function credentialCardTitle(reason: string): string { return reason.split('\n')
 
 window.addEventListener('pagehide', releaseArtifactDownloads);
 
-interface RunSummary { id: string; goal: string; goalId?: string; domainPlanId?: string; followUpPlanId?: string; taskExecution?: { domainPlanId: string; taskId: string }; status: string; updatedAt?: string; archived?: { at: string; actor: string }; threadId?: string; parentRunId?: string; threadSequence?: number; derivationBlocked?: { kind: 'collaboration_trigger' | 'project_pulse'; limit: number; reason: string; at: string; acknowledgedAt?: string } }
+interface RunSummary { id: string; origin?: string; goal: string; goalId?: string; domainPlanId?: string; followUpPlanId?: string; taskExecution?: { domainPlanId: string; taskId: string }; status: string; updatedAt?: string; archived?: { at: string; actor: string }; threadId?: string; parentRunId?: string; threadSequence?: number; derivationBlocked?: { kind: 'collaboration_trigger' | 'project_pulse'; limit: number; reason: string; at: string; acknowledgedAt?: string } }
 interface ThreadRun extends RunSummary { threadSequence: number; privacy?: string; outputExcerpt?: string }
 interface ThreadPage { id: string; title?: string; runs: ThreadRun[]; nextAfterSequence?: number }
 interface ThreadShareView { kind: 'thread'; thread: { id: string; title?: string }; throughSequence: number; runs: Array<RunView & { explanation: RunExplanation }> }
@@ -6991,6 +6991,96 @@ function conversationPlanCard(task: ConversationTaskView, feedbackDraft = ''): H
   }
   return card;
 }
+// What the owner thought of a routine's report. A Run that is no such report is not in the answer and gets no buttons.
+interface ReportRating { useful?: boolean; note?: string }
+const reportRatings = new Map<string, ReportRating | undefined>();
+const ratingRequests = new Set<string>();
+let ratingOwner: string | null = null;
+let ratingTimer: number | undefined;
+let ratingFocus: HTMLInputElement | undefined;
+/** One box per place and Run, kept across redraws so a note being written is not lost. */
+const ratingBoxes = new Map<string, HTMLElement>();
+function readRatings(runId: string): void {
+  if (reportRatings.has(runId) || ratingRequests.has(runId)) return;
+  ratingRequests.add(runId);
+  if (ratingTimer !== undefined) return;
+  // A chat draws all its reports at once: they are asked for together.
+  ratingTimer = window.setTimeout(async () => {
+    ratingTimer = undefined;
+    const token = getToken(), ids = [...ratingRequests].slice(0, 100);
+    try {
+      const { reports } = await api<{ reports: Record<string, ReportRating> }>(`/routine-reports?runIds=${ids.map(encodeURIComponent).join(',')}`);
+      if (token !== getToken()) return;
+      for (const id of ids) { reportRatings.set(id, reports[id]); drawRating(id); }
+    } catch { /* The report stays readable without the buttons; the next redraw asks again. */ }
+    finally { for (const id of ids) ratingRequests.delete(id); }
+  }, 0);
+}
+async function saveRating(runId: string, rating: ReportRating): Promise<void> {
+  const path = `/routine-reports/${encodeURIComponent(runId)}/feedback`;
+  if (rating.useful === undefined) await api(path, undefined, 'DELETE');
+  else await api(path, { useful: rating.useful, ...(rating.note ? { note: rating.note } : {}) }, 'PUT');
+  reportRatings.set(runId, rating);
+  drawRating(runId);
+}
+function drawRating(runId: string): void {
+  const rating = reportRatings.get(runId);
+  for (const [key, box] of ratingBoxes) {
+    if (!key.endsWith(`:${runId}`)) continue;
+    box.hidden = !rating;
+    if (!rating) continue;
+    for (const choice of box.querySelectorAll<HTMLButtonElement>('[data-rate]')) choice.setAttribute('aria-pressed', String(rating.useful === (choice.dataset.rate === 'useful')));
+    const form = box.querySelector<HTMLFormElement>('form')!, field = form.querySelector('input')!;
+    form.hidden = rating.useful === undefined;
+    field.placeholder = rating.useful ? '哪里有用？可以不写' : '哪里没用？可以不写';
+    if (document.activeElement !== field && field.dataset.edited !== 'true') field.value = rating.note ?? '';
+    box.querySelector('[role="status"]')!.textContent = rating.useful === undefined ? '' : rating.note ? '记下了，下次会照这句话来。' : '记下了，下次会参考。';
+  }
+}
+function reportRating(runId: string, place: 'chat' | 'run'): HTMLElement {
+  if (ratingOwner !== getToken()) { ratingOwner = getToken(); reportRatings.clear(); ratingBoxes.clear(); }
+  const key = `${place}:${runId}`, kept = ratingBoxes.get(key);
+  if (kept) {
+    readRatings(runId);
+    // A redraw takes the box out of the page for a moment; whoever is writing goes on writing.
+    if (ratingFocus && kept.contains(ratingFocus)) { const field = ratingFocus; queueMicrotask(() => { if (field.isConnected && document.activeElement === document.body) field.focus(); }); }
+    return kept;
+  }
+  const box = element('div', '', 'report-rating');
+  box.dataset.rateRun = runId; box.hidden = true;
+  box.setAttribute('role', 'group'); box.setAttribute('aria-label', '这份报告有用吗');
+  const field = element('input');
+  field.type = 'text'; field.maxLength = 300; field.setAttribute('aria-label', '给下次的一句话');
+  field.addEventListener('input', () => { field.dataset.edited = 'true'; });
+  field.addEventListener('focus', () => { ratingFocus = field; });
+  field.addEventListener('blur', () => { if (field.isConnected && ratingFocus === field) ratingFocus = undefined; });
+  const choose = (useful: boolean) => {
+    const choice = button(useful ? '有用' : '没用', async () => {
+      const current = reportRatings.get(runId);
+      // Pressing the chosen one again takes it back. A note belongs to the choice it was written for.
+      if (current?.useful === useful) { delete field.dataset.edited; await saveRating(runId, {}); }
+      else { await saveRating(runId, { useful }); }
+    });
+    choice.type = 'button'; choice.dataset.rate = useful ? 'useful' : 'useless'; choice.setAttribute('aria-pressed', 'false');
+    return choice;
+  };
+  const form = element('form'); form.hidden = true;
+  const save = element('button', '保存'); save.type = 'submit';
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const useful = reportRatings.get(runId)?.useful;
+    if (useful === undefined) return;
+    save.disabled = true;
+    void saveRating(runId, { useful, ...(field.value.trim() ? { note: field.value.trim() } : {}) })
+      .then(() => { delete field.dataset.edited; }, error => message(errorMessage(error))).finally(() => { save.disabled = false; });
+  });
+  form.append(field, save);
+  const status = element('small'); status.setAttribute('role', 'status');
+  box.append(element('span', '这份报告有用吗？'), choose(true), choose(false), status, form);
+  ratingBoxes.set(key, box);
+  if (reportRatings.has(runId)) drawRating(runId); else readRatings(runId);
+  return box;
+}
 /** A finished task's answer, said by the Bot in the transcript. The whole result, evidence and steps stay in the workbench. */
 function conversationBotReply(answer: ConversationReply, runId: string, title: string): HTMLElement {
   const person = lifePersonId();
@@ -7415,7 +7505,11 @@ function renderConversation(): void {
         const decision = conversationDecisionCard(planTask, questionDrafts.get(planTask.id));
         if (decision) row.append(decision);
       }
-      if (item.reply && item.execution) row.append(conversationBotReply(item.reply, item.execution.runId, conversationTaskName(item.execution.taskId)));
+      if (item.reply && item.execution) {
+        const reply = conversationBotReply(item.reply, item.execution.runId, conversationTaskName(item.execution.taskId));
+        if (item.source?.kind === 'routine' && item.source.trigger !== 'webhook') reply.append(reportRating(item.execution.runId, 'chat'));
+        row.append(reply);
+      }
       messages.append(row);
     }
     $('conversation-earlier').hidden = !conversation?.hasEarlierMessages;
@@ -12155,6 +12249,7 @@ function renderDeliveryArtifact(run: RunView): void {
   if (!readOnlyShare) actions.append(artifactDownloadLink(run.id, artifact, { getToken, onError: message }));
   actions.append(open);
   box.insertBefore(actions, answer);
+  if (!readOnlyShare && run.origin === 'routine' && run.status === 'succeeded') answer.after(reportRating(run.id, 'run'));
 }
 
 function renderFollowUpPlan(run: RunView): void {

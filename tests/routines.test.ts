@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ContentCipher, InMemoryContentKeyStore, configureContentEncryption } from '../src/content-encryption.js';
 import { FileConversationStore } from '../src/adapters/conversation-store.js';
-import { isEarlierReports } from '../src/runtime/earlier-reports.js';
+import { isEarlierReports, isOwnerFeedback } from '../src/runtime/earlier-reports.js';
 import { AgentEngine } from '../src/runtime/engine.js';
 import { FileRunRepository } from '../src/runtime/repository.js';
 import { InMemoryOwnedBotStore } from '../src/owned-bots.js';
@@ -357,6 +357,39 @@ describe('earlier reports', () => {
     expect(second.id).not.toBe(first.id);
     expect(second.context.sources.filter(isEarlierReports)).toMatchObject([{ kind: 'material', untrusted: true, classification: 'internal', content: expect.stringContaining('甲降价到 1 美元。') }]);
     expect(second.goal).not.toContain('甲降价');
+  });
+  it('can be rated by their owner only, and the rating reaches the next Run apart from the reports', async () => {
+    const f = await fixture();
+    const created = await f.app.inject({ method: 'POST', url: '/api/routines', headers: f.headers, payload: { agentId: 'bot_writer01', name: '早报', prompt: '写早报', trigger: { kind: 'manual' } } });
+    const { routine } = created.json() as { routine: { id: string } };
+    const start = async () => f.repository.get((await f.app.inject({ method: 'POST', url: `/api/routines/${routine.id}/run`, headers: f.headers })).json().runId);
+    const first = await start(), url = `/api/routine-reports/${first.id}/feedback`;
+    const rate = (payload: unknown, headers = f.headers) => f.app.inject({ method: 'PUT', url, headers, payload: payload as object });
+    const read = async (headers = f.headers) => (await f.app.inject({ method: 'GET', url: `/api/routine-reports?runIds=${first.id},run_other`, headers })).json().reports;
+    expect((await rate({ useful: true })).statusCode).toBe(409);
+    await f.repository.mutate(first.id, run => { run.status = 'succeeded'; });
+    expect(await read()).toEqual({ [first.id]: {} });
+    expect((await rate({ useful: false, note: '太长了，\n只要三条' })).statusCode).toBe(204);
+    expect(await read()).toEqual({ [first.id]: { useful: false, note: '太长了，\n只要三条' } });
+    const bob = { authorization: 'Bearer bob' };
+    expect(await read(bob)).toEqual({});
+    expect((await rate({ useful: true }, bob)).statusCode).toBe(404);
+    expect((await f.app.inject({ method: 'DELETE', url, headers: bob })).statusCode).toBe(404);
+    expect((await rate({ useful: 'yes' })).statusCode).toBe(400);
+    expect((await rate({ useful: true, note: '长'.repeat(301) })).statusCode).toBe(400);
+
+    const second = await start();
+    expect(second.context.sources.filter(isOwnerFeedback)).toMatchObject([{ untrusted: true, content: expect.stringMatching(/没用。主人写道：太长了， 只要三条$/) }]);
+    await f.repository.mutate(second.id, run => { run.status = 'cancelled'; });
+    expect((await f.app.inject({ method: 'DELETE', url, headers: f.headers })).statusCode).toBe(204);
+    expect(await read()).toEqual({ [first.id]: {} });
+    expect((await start()).context.sources.some(isOwnerFeedback)).toBe(false);
+    // A Run that no routine started has nothing to rate, and a deleted routine takes its ratings along.
+    await rate({ useful: true });
+    await f.app.inject({ method: 'DELETE', url: `/api/routines/${routine.id}`, headers: f.headers });
+    expect(await read()).toEqual({});
+    expect((await rate({ useful: true })).statusCode).toBe(404);
+    expect(await f.routines.recentFeedback(routine.id, scope, 10)).toEqual([]);
   });
 });
 

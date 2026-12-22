@@ -89,4 +89,41 @@ describe('Postgres routine store', () => {
       expect(await second.deliveries(routine.id, scope, 10)).toEqual([]);
     } finally { await first.close(); await second.close(); await db.close(); }
   });
+
+  it.skipIf(!databaseUrl)('keeps what the owner said of a report, for that owner, until the routine or the person goes', async () => {
+    const db = await isolatedPostgres(databaseUrl!);
+    let now = '2026-10-29T01:00:00.000Z', starts = 0;
+    const seen: string[][] = [];
+    const store = new PostgresRoutineStore(db.url); await store.init(); await store.init();
+    try {
+      const service = new RoutineService(store, async start => { starts += 1; seen.push(start.materials.map(item => item.content)); return { conversationId: 'c', taskId: 't', runId: `run_${starts}` }; }, { now: () => now, runActive: async () => false, webhooksEnabled: true });
+      const { routine } = await service.create({ agentId: 'writer', name: '早报', prompt: '整理', trigger: { kind: 'manual' } }, scope);
+      const hook = await service.create({ agentId: 'writer', name: '工单', prompt: '读', trigger: { kind: 'webhook' }, webhookEnabled: true }, scope);
+      await service.runNow(routine.id, scope);
+      const timestamp = String(Math.floor(Date.parse(now) / 1000));
+      await service.receiveWebhook(hook.routine.id, '{}', { 'x-aeeis-timestamp': timestamp, 'x-aeeis-delivery': 'evt', 'x-aeeis-signature': signRoutineWebhook(hook.webhookSecret!, timestamp, 'evt', '{}') });
+      expect(starts).toBe(2);
+      await service.rate('run_1', { useful: false, note: '太长' }, scope);
+      await service.rate('run_1', { useful: true, note: '这次好' }, scope);
+      expect(await service.reports(['run_1', 'run_2', 'run_none'], scope)).toEqual({ run_1: { useful: true, note: '这次好' } });
+      const bob = { owner: 'bob', tenantId: 'team-a' };
+      expect(await service.reports(['run_1'], bob)).toEqual({});
+      for (const [run, who] of [['run_1', bob], ['run_2', scope]] as const) await expect(service.rate(run, { useful: true }, who)).rejects.toThrow('例程');
+      now = '2026-10-30T01:00:00.000Z';
+      await service.runNow(routine.id, scope);
+      expect(seen[2]).toEqual([expect.stringMatching(/^2026-10-29T01:00:00.000Z 开始的报告：有用。主人写道：这次好$/)]);
+      await service.rate('run_1', undefined, scope);
+      expect(await service.reports(['run_1'], scope)).toEqual({ run_1: {} });
+      await service.rate('run_3', { useful: true }, scope);
+      await service.remove(routine.id, scope);
+      expect(await store.recentFeedback(routine.id, scope, 5)).toEqual([]);
+
+      const again = await service.create({ agentId: 'writer', name: '早报', prompt: '整理', trigger: { kind: 'manual' } }, scope);
+      await service.runNow(again.routine.id, scope);
+      await service.rate('run_4', { useful: true }, scope);
+      while (await store.purgePerson(scope, 1)) { /* in small steps, as the removal job does */ }
+      expect(await store.recentFeedback(again.routine.id, scope, 5)).toEqual([]);
+      expect(await store.list(scope)).toEqual([]);
+    } finally { await store.close(); await db.close(); }
+  });
 });

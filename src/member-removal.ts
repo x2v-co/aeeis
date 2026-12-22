@@ -290,7 +290,7 @@ export function removalSteps(targets: RemovalTargets): RemovalStep[] {
       'tenant_id + owner (goals and projection intents: state tenantId + owner; plans and receipts through a goal that is); goals in other people\'s groups stay', targets.domain),
     purge('ownedBots', 'aeeis_owned_bots', 'tenant_id + owner', targets.ownedBots),
     purge('openBotUsage', 'aeeis_open_bot_usage', 'tenant_id + bot_owner (rows with the person as requester stay)', targets.openBotUsage),
-    purge('routines', 'aeeis_routine_deliveries, aeeis_routines', 'tenant_id + owner', targets.routines),
+    purge('routines', 'aeeis_routine_deliveries, aeeis_routine_feedback, aeeis_routines', 'tenant_id + owner', targets.routines),
     purge('reminders', 'aeeis_reminders', 'tenant_id + owner', targets.reminders),
     purge('deviceSessions', 'aeeis_device_sessions', 'tenant_id + owner', targets.deviceSessions),
     purge('push', 'aeeis_push_subscriptions, aeeis_push_seen', 'tenant_id + owner', targets.push),

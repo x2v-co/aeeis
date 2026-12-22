@@ -497,6 +497,48 @@ describe('single-entry conversation workbench', () => {
     expect(h.posts).toHaveLength(0);
   });
 
+  it('asks whether a routine\'s report was useful, saves at once and keeps a note being written', async () => {
+    const report = (source: unknown) => {
+      const view = fixture();
+      view.tasks[0] = { ...view.tasks[0]!, status: 'succeeded', runId, latestRunId: runId } as any;
+      view.messages.push({ id: 'asked', role: 'user', text: '写早报', createdAt: date, route: { status: 'routed', reason: 'new-task', taskIds: ['task_a'], candidateTaskIds: [], focusEffect: 'switch' }, execution: { taskId: 'task_a', runId, state: 'completed' },
+        source, reply: { text: '今日无重要变化', artifactId: 'artifact_daily' } } as any);
+      return view;
+    };
+    const sent: Array<{ method: string; body?: any }> = [], reads: string[] = [];
+    const wrap = (base: any): any => vi.fn(async (input: any, init?: any) => {
+      const url = String(input);
+      if (url.startsWith('/api/routine-reports?')) { reads.push(url); return response({ reports: { [runId]: {} } }); }
+      if (url === `/api/routine-reports/${runId}/feedback`) { sent.push({ method: init.method, ...(init.body ? { body: JSON.parse(init.body) } : {}) }); return new Response(null, { status: 204 }); }
+      return base(input, init);
+    });
+    const routine = { kind: 'routine', routineId: 'routine_one', deliveryId: 'schedule:one', trigger: 'schedule' };
+    const h = harness(report(routine)); start(wrap(h.fetch)); await ready();
+    const box = () => doc().querySelector<HTMLElement>('#conversation-messages .report-rating');
+    await vi.waitFor(() => expect(box()?.hidden).toBe(false));
+    expect(reads).toHaveLength(1);
+    const choice = (name: string) => box()!.querySelector<HTMLButtonElement>(`[data-rate="${name}"]`)!, form = () => box()!.querySelector('form')!;
+    expect(form().hidden).toBe(true);
+    choice('useless').click();
+    await vi.waitFor(() => expect(choice('useless').getAttribute('aria-pressed')).toBe('true'));
+    expect(sent).toEqual([{ method: 'PUT', body: { useful: false } }]);
+    expect(form().hidden).toBe(false);
+    const field = form().querySelector('input')!;
+    field.value = '太长了'; field.dispatchEvent(new (doc().defaultView as any).Event('input'));
+    form().dispatchEvent(new (doc().defaultView as any).Event('submit', { cancelable: true }));
+    await vi.waitFor(() => expect(sent.at(-1)).toEqual({ method: 'PUT', body: { useful: false, note: '太长了' } }));
+    await vi.waitFor(() => expect(box()!.textContent).toContain('记下了，下次会照这句话来。'));
+    await vi.waitFor(() => expect(choice('useless').disabled).toBe(false));
+    choice('useless').click();
+    await vi.waitFor(() => expect(sent.at(-1)).toEqual({ method: 'DELETE' }));
+    await vi.waitFor(() => expect(form().hidden).toBe(true));
+
+    dom.window.close();
+    const hook = harness(report({ ...routine, trigger: 'webhook' })); start(wrap(hook.fetch)); await ready();
+    await vi.waitFor(() => expect(doc().querySelector('#conversation-messages .bot-reply')).not.toBeNull());
+    expect(box()).toBeNull();
+  });
+
   it('says only the answer: a partial one points at its details, and a reply to the message above it quotes nothing', async () => {
     const view = fixture();
     view.tasks[0] = { ...view.tasks[0]!, status: 'succeeded', runId, latestRunId: runId } as any;
