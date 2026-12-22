@@ -150,6 +150,8 @@ interface RoutineView {
   /** Other run options (privacy, budgets, agents) the form does not show are kept as they are on edit. */
   runOptions?: { maxModelCalls?: number; allowedTools?: string[]; [option: string]: unknown };
   nextDueAt?: string; pendingDueAt?: string; lastRunId?: string; webhookConfigured?: boolean; webhookEnabled: boolean;
+  /** Late behind a Run that is still going, or a start that failed every try. */
+  problem?: { kind: 'late' | 'start_failed'; key: string; since: string; missed?: number; runId?: string; error?: string };
 }
 interface LifePresence { state: 'idle' | 'working' | 'thinking' | 'waiting' | 'paused' | 'blocked' | 'unknown'; label: string; taskId?: string; taskTitle?: string }
 interface ConversationSummary { id: string; title: string; revision: number; focusTaskId?: string; taskCount?: number; agentId?: string; botOwner?: string; standingInstruction?: string; hasStandingInstruction?: boolean; presence?: LifePresence }
@@ -3029,6 +3031,7 @@ function renderRoutines(): void {
   list.replaceChildren(...items.map(routine => {
     const row = element('li'); row.dataset.status = routine.status; row.dataset.routineId = routine.id;
     const timing = routine.status === 'paused' ? '已暂停'
+      : routine.problem ? `${routineProblemText(routine.problem)}${routine.nextDueAt ? ` · 下次 ${formatTime(routine.nextDueAt)}` : ''}`
       : routine.pendingDueAt ? `上一件还没做完，${formatTime(routine.pendingDueAt)} 那次等它做完再补`
       : routine.nextDueAt ? `下次 ${formatTime(routine.nextDueAt)}` : routine.trigger.kind === 'manual' ? '等你叫它' : routine.webhookEnabled ? '等 Webhook' : 'Webhook 已关闭';
     const cap = routine.runOptions?.maxModelCalls ? ` · 每次最多 ${routine.runOptions.maxModelCalls} 次模型调用` : '';
@@ -3568,6 +3571,17 @@ function presenceFromTasks(all: Array<{ id: string; title: string; status: strin
 interface BoardHoldingView { roomId: string; roomTitle?: string; conversationId: string; taskId: string; holderId: string; fromId: string; title?: string; status: string; putDown?: true; blocked?: string; blockedAt?: string }
 let boardHoldings: BoardHoldingView[] = [];
 let boardHoldingsReadAt = 0;
+let troubledRoutines: RoutineView[] = [];
+let troubledRoutinesReadAt = 0;
+async function loadTroubledRoutines(): Promise<void> {
+  if (!routinesConfigured || Date.now() - troubledRoutinesReadAt < 30_000) return;
+  troubledRoutinesReadAt = Date.now();
+  troubledRoutines = await api<{ routines?: RoutineView[] }>('/routines').then(page => Array.isArray(page.routines) ? page.routines.filter(item => item.problem) : []).catch(() => troubledRoutines);
+}
+function routineProblemText(problem: NonNullable<RoutineView['problem']>): string {
+  return problem.kind === 'late' ? `从 ${formatTime(problem.since)} 起没有开始，错过 ${problem.missed ?? 1} 次：上一次还没做完`
+    : `${formatTime(problem.since)} 那次没能开始${problem.error ? `：${problem.error}` : ''}`;
+}
 async function loadBoardHoldings(): Promise<void> {
   if (Date.now() - boardHoldingsReadAt < 10_000) return;
   boardHoldingsReadAt = Date.now();
@@ -9327,7 +9341,7 @@ function openInputPanel(mode: InputPanelMode): void {
   panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
   answer.focus();
 }
-type InboxKind = 'approval' | 'question' | 'unknown' | 'failure' | 'mention' | 'derivation';
+type InboxKind = 'approval' | 'question' | 'routine' | 'unknown' | 'failure' | 'mention' | 'derivation';
 function inboxKind(status: string): InboxKind | undefined {
   if (status === 'needs_approval') return 'approval';
   if (status === 'needs_input' || status === 'waiting_external' || status === 'paused') return 'question';
@@ -9336,14 +9350,14 @@ function inboxKind(status: string): InboxKind | undefined {
   return undefined;
 }
 function inboxSeverity(kind: InboxKind): number {
-  if (kind === 'approval' || kind === 'question') return 1;
+  if (kind === 'approval' || kind === 'question' || kind === 'routine') return 1;
   if (kind === 'unknown' || kind === 'derivation') return 2;
   return 3;
 }
 function inboxAge(at: string | undefined, kind: InboxKind): { label: string; level: 'normal' | 'remind' | 'escalate' } {
   const stamp = at && Number.isFinite(Date.parse(at)) ? Date.parse(at) : Date.now();
   const hours = Math.max(0, Date.now() - stamp) / 3_600_000;
-  const [remind, escalate] = kind === 'approval' || kind === 'question' ? [1, 4] : kind === 'unknown' || kind === 'derivation' ? [2, 8] : [24, 72];
+  const [remind, escalate] = kind === 'approval' || kind === 'question' || kind === 'routine' ? [1, 4] : kind === 'unknown' || kind === 'derivation' ? [2, 8] : [24, 72];
   if (hours < remind) return { label: '正常', level: 'normal' };
   if (hours < escalate) return { label: '提醒', level: 'remind' };
   return { label: '升级', level: 'escalate' };
@@ -9351,6 +9365,7 @@ function inboxAge(at: string | undefined, kind: InboxKind): { label: string; lev
 function inboxKindLabel(kind: InboxKind): string {
   if (kind === 'approval') return '审批';
   if (kind === 'question') return '提问';
+  if (kind === 'routine') return '例程没有开始';
   if (kind === 'unknown') return '结果不明';
   if (kind === 'failure') return '失败';
   if (kind === 'derivation') return '自动派生已停止';
@@ -9517,6 +9532,17 @@ function renderAttentionInbox(runs: RunSummary[]): void {
       detail: `自动派生链已到 ${block.limit} 跳上限，没有再创建${block.kind === 'project_pulse' ? '后续计划' : '协作'}。要继续就手动开始一次。`,
       at: block.at, status: 'derivation_blocked', selected: run.id === currentId,
       open: () => openAttentionRun(run), quick: '知道了', act: acknowledge,
+    });
+  }
+  for (const routine of troubledRoutines) {
+    const problem = routine.problem!;
+    const runId = problem.kind === 'late' ? problem.runId : undefined;
+    const run = runId ? runs.find(item => item.id === runId) : undefined;
+    const open = async () => { if (run) await openAttentionRun(run); else if (runId) location.assign(`/runs/${encodeURIComponent(runId)}`); else await openLifeThread(routine.agentId); };
+    items.push({
+      key: problem.key, kind: 'routine', title: routine.name, detail: routineProblemText(problem), at: problem.since, status: 'routine', selected: false,
+      open, quick: problem.kind === 'late' ? '去看看' : '现在做一次',
+      act: problem.kind === 'late' ? open : async () => { troubledRoutinesReadAt = 0; await runRoutineNow(routine.id, routine.name); },
     });
   }
   // A channel block waits for a person even when no Run asks; it counts as a question.
@@ -9853,7 +9879,7 @@ async function refresh(background = false): Promise<void> {
   if (full) reloadRoutines();
   await adoptLocalBots();
   reminderItems = reminderPage.items; reminderNextCursor = reminderPage.nextCursor;
-  await loadBoardHoldings();
+  await Promise.all([loadBoardHoldings(), loadTroubledRoutines()]);
   renderAttentionInbox(runs);
   if (full && openGroupId) void renderChannelUpgrades(openGroupId).catch(error => message(errorMessage(error)));
   if (full) { await renderRooms(rooms); await renderGoals(goals, runs, rooms); renderCandidates(candidates); renderImprovementSignals(signals); renderCollaborations(competitions, debates, projections, triggerPolicies, triggerDecisions); renderAgents(agents); renderReminders(reminderItems); }

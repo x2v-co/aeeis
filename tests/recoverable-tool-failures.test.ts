@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.js';
 import { AgentEngine } from '../src/runtime/engine.js';
 import { FileRunRepository } from '../src/runtime/repository.js';
 import type { ModelAdapter, ModelRequest } from '../src/runtime/model.js';
@@ -10,15 +11,20 @@ import type { Receipt, ToolGateway, ToolResult } from '../src/integrations.js';
 import { boundedExecutorInput, boundedObservations } from '../src/runtime/prompt-context.js';
 
 const resources: Array<{ directory: string; repo: FileRunRepository }> = [];
+async function onDisk(): Promise<FileRunRepository> {
+  const directory = await mkdtemp(join(tmpdir(), 'aeeis-recoverable-tools-'));
+  const repo = new FileRunRepository(directory); await repo.init(); resources.push({ directory, repo });
+  return repo;
+}
 afterEach(async () => {
   vi.unstubAllEnvs();
   for (const { directory, repo } of resources.splice(0)) { await repo.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-async function setup(options: { output?: unknown; errorCode?: string; failuresPerTask?: number; tasks?: number; status?: ToolResult['status']; cost?: Receipt['cost']; budget?: { moneyUsd: number }; receipt?: Partial<Receipt>; toolId?: string; ignoresLimit?: boolean } = {}) {
+async function setup(options: { output?: unknown; errorCode?: string; failuresPerTask?: number; tasks?: number; inMemory?: boolean; status?: ToolResult['status']; cost?: Receipt['cost']; budget?: { moneyUsd: number }; receipt?: Partial<Receipt>; toolId?: string; ignoresLimit?: boolean } = {}) {
   const toolId = options.toolId ?? 'web-fetch';
-  const directory = await mkdtemp(join(tmpdir(), 'aeeis-recoverable-tools-'));
-  const repo = new FileRunRepository(directory); await repo.init(); resources.push({ directory, repo });
+  // The longest Run came close to the time limit on disk when the whole suite runs.
+  const repo = options.inMemory ? new InMemoryRunRepository() : await onDisk();
   const requests: ModelRequest[] = [];
   let toolCalls = 0;
   const tools: ToolGateway = {
@@ -204,7 +210,7 @@ describe('recoverable tool failures', () => {
   });
 
   it('past eight failures in the whole run, each later task gets one try and then finishes without tools', async () => {
-    const fixture = await setup({ failuresPerTask: 3, tasks: 5 });
+    const fixture = await setup({ failuresPerTask: 3, tasks: 5, inMemory: true });
     const run = await fixture.finish();
     expect(run).toMatchObject({ status: 'succeeded', partial: true });
     expect(run.artifacts).toHaveLength(5);

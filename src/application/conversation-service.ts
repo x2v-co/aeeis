@@ -1408,8 +1408,11 @@ export class ConversationService implements LifeThreadInbox {
    */
   async startRoutine(input: { agentId: string; text: string; taskTitle: string; runOptions: Record<string, unknown>; key: string; source: Extract<ConversationMessageSource, { kind: 'routine' }> }, scope: Ownership, canExecute: boolean): Promise<{ conversationId: string; taskId: string; runId: string }> {
     const thread = await this.lifeThread(input.agentId, input.agentId === 'aeeis' ? 'AEEIS' : input.agentId, scope);
-    const key = idempotencyKeySchema.parse(input.key);
-    const previous = thread.messages.find(message => message.keyHash === followupHash(key));
+    let key = idempotencyKeySchema.parse(input.key);
+    const sent = () => thread.messages.find(message => message.keyHash === followupHash(key));
+    // A cancelled try never made a Run and cannot be revived: finding it again would fail every retry of this start.
+    for (let retry = 1; sent()?.execution?.state === 'cancelled'; retry++) key = idempotencyKeySchema.parse(`${input.key}:retry-${retry}`);
+    const previous = sent();
     const result = previous
       ? await this.finish(thread.id, previous.id, scope)
       : await this.post(thread.id, { text: input.text, expectedRevision: thread.revision, newTask: { title: input.taskTitle }, intent: 'execute', runOptions: input.runOptions }, scope, key, canExecute, undefined, input.source);
