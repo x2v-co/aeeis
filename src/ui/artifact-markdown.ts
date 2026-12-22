@@ -33,6 +33,44 @@ export function renderArtifactMarkdown(content: string, doc: Document = document
   return root;
 }
 
+/** Rendered markdown as text for a box that takes no formatting: no **, # or [](), lists and links still readable. */
+export function plainText(root: HTMLElement): string {
+  const inline = (node: Node): string => {
+    if (node.nodeType === 3) return (node.textContent ?? '').replace(/\s*\n\s*/g, ' ');
+    const item = node as HTMLElement;
+    if (item.tagName === 'BR') return '\n';
+    const text = [...item.childNodes].map(inline).join('');
+    const href = item.tagName === 'A' ? item.getAttribute('href')?.replace(/^mailto:/, '') : undefined;
+    return !href || href.replace(/\/$/, '').endsWith(text.replace(/\/$/, '')) ? text : `${text} ${href}`;
+  };
+  const block = (node: Element): string => {
+    switch (node.tagName) {
+      case 'HR': return '';
+      case 'PRE': return (node.textContent ?? '').trimEnd();
+      case 'UL': case 'OL': {
+        const first = Number(node.getAttribute('start') ?? 1);
+        return [...node.children].map((item, index) => `${node.tagName === 'OL' ? `${first + index}.` : '-'} ${mixed(item).replace(/\n+/g, '\n  ')}`).join('\n');
+      }
+      case 'TABLE': return [...node.querySelectorAll('tr')].map(row => [...row.children].map(cell => inline(cell).trim()).join(' | ')).join('\n');
+      case 'DIV': case 'BLOCKQUOTE': return mixed(node);
+      default: return inline(node).trim();
+    }
+  };
+  /** A list item or a quote holds words, blocks or both. */
+  const mixed = (node: Element): string => {
+    const parts: string[] = [];
+    let words = '';
+    const flush = () => { if (words.trim()) parts.push(words.trim()); words = ''; };
+    for (const child of node.childNodes) {
+      if (child.nodeType === 1 && /^(?:P|H[1-6]|UL|OL|PRE|TABLE|DIV|BLOCKQUOTE|HR)$/.test((child as Element).tagName)) { flush(); parts.push(block(child as Element)); }
+      else words += inline(child);
+    }
+    flush();
+    return parts.filter(Boolean).join('\n\n');
+  };
+  return mixed(root);
+}
+
 const downloadUrls = new Set<string>();
 export function artifactDownloadLink(runId: string, artifact: { id: string; title: string; structured?: unknown; retainedPdfOutput?: { filename: string } }, options: { getToken: () => string | null; onError: (text: string) => void }): HTMLAnchorElement {
   const link = document.createElement('a');
