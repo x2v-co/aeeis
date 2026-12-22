@@ -4,6 +4,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { reconcileRun } from '../src/runtime/run-reconcile.js';
+import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.js';
 import { AgentEngine, digest } from '../src/runtime/engine.js';
 import type { ModelAdapter, ModelRequest } from '../src/runtime/model.js';
 import { ModelOutcomeUnknown } from '../src/runtime/model.js';
@@ -1069,7 +1070,7 @@ describe('AEEIS runtime', () => {
   });
 
   it('takes arguments out of an extra "input" wrapper before anyone is asked, except where a tool’s own "input" may be JSON', async () => {
-    const repo = await repository();
+    const repo = new InMemoryRunRepository(); // Eleven Runs: on disk they came close to the time limit.
     const strict = { type: 'object', properties: { q: { type: 'string' } }, additionalProperties: false };
     const runWith = async (inputSchema: unknown, input: unknown, toolId = 'fixture.lookup') => {
       class Wrapping extends CapabilityFixture {
@@ -1102,7 +1103,6 @@ describe('AEEIS runtime', () => {
     for (const tool of ['web-fetch', 'web-search']) expect(await runWith(own, { input: JSON.stringify(page) }, tool)).toEqual({ sent: page, noted: true });
     for (const input of [page, { input: 'https://example.com/' }, { input: '{"url":"https://example.com/"}' }]) expect(await runWith(own, input, 'web-fetch')).toEqual({ sent: input, noted: false });
     expect(await runWith(own, { input: JSON.stringify(page) })).toEqual({ sent: { input: JSON.stringify(page) }, noted: false });
-    await repo.close();
   });
 
   it('runs the exact version when two versions of a tool are approved, and guesses neither for a third', async () => {
