@@ -548,6 +548,12 @@ export class TenantMembers implements SignInMembers, PersonLimits {
     return active;
   }
 
+  /** Where to write to a person: the Google address they last signed in with, else the one they are listed under. */
+  async mailAddress(scope: Ownership): Promise<string | undefined> {
+    if (!identity.safeParse(scope.owner).success || !await this.active(scope)) return undefined;
+    return (await this.store.get(scope.tenantId, scope.owner))?.email ?? this.listedEntry(scope.tenantId, scope.owner)?.email;
+  }
+
   /** The person's daily model token limit: their own, else the tenant's default, else 300,000,000. Never cached. */
   async dailyTokenLimit(tenantId: string, principalId: string): Promise<number> {
     const own = identity.safeParse(principalId).success ? (await this.store.get(tenantId, principalId))?.dailyTokenLimit : undefined;

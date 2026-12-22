@@ -3,11 +3,11 @@ import net from 'node:net';
 import tls from 'node:tls';
 
 /**
- * A small SMTP client for the few mails AEEIS sends (an invite). It speaks only what a mail provider such as Google
- * Workspace (smtp.gmail.com) needs: implicit TLS on 465, or STARTTLS on 587; AUTH PLAIN; one recipient; one UTF-8
- * plain-text body sent as base64. It never authenticates without TLS, except to a loopback test server.
+ * A small SMTP client for the few mails AEEIS sends (an invite, a routine's report). It speaks only what a mail provider such as Google
+ * Workspace (smtp.gmail.com) needs: implicit TLS on 465, or STARTTLS on 587; AUTH PLAIN; one recipient; a UTF-8
+ * plain-text body, with an HTML version when there is one, sent as base64. It never authenticates without TLS, except to a loopback test server.
  */
-export interface MailMessage { to: string; subject: string; text: string; replyTo?: string | undefined }
+export interface MailMessage { to: string; subject: string; text: string; html?: string | undefined; replyTo?: string | undefined }
 export interface Mailer { send(message: MailMessage): Promise<void> }
 
 export interface SmtpConfig {
@@ -62,10 +62,12 @@ export function formatMessage(config: Pick<SmtpConfig, 'from'>, message: MailMes
     `Date: ${now.toUTCString().replace('GMT', '+0000')}`,
     `Message-ID: <${randomUUID()}@${domain}>`,
     'MIME-Version: 1.0',
-    'Content-Type: text/plain; charset=UTF-8',
-    'Content-Transfer-Encoding: base64',
   ];
-  return `${headers.join('\r\n')}\r\n\r\n${wrap(Buffer.from(message.text.replace(/\r?\n/g, '\r\n'), 'utf8').toString('base64'))}`;
+  const part = (type: string, body: string) => `Content-Type: ${type}; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrap(Buffer.from(body.replace(/\r?\n/g, '\r\n'), 'utf8').toString('base64'))}`;
+  const start = headers.join('\r\n');
+  if (message.html === undefined) return `${start}\r\n${part('text/plain', message.text)}`;
+  const boundary = `aeeis_${randomUUID()}`;
+  return `${start}\r\nContent-Type: multipart/alternative; boundary="${boundary}"\r\n\r\n--${boundary}\r\n${part('text/plain', message.text)}--${boundary}\r\n${part('text/html', message.html)}--${boundary}--\r\n`;
 }
 
 /** Reads SMTP replies: lines `250-…` continue, `250 …` ends one reply. */

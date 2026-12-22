@@ -311,6 +311,10 @@ A mail that fails (wrong password, server down) does not undo the invite: the
 page says why and shows the line to pass on instead. Inviting the same address
 again sends the mail again. Without `AEEIS_SMTP_HOST` no mail is sent.
 
+The same mailbox sends routine reports, for the routines whose owner turned on
+「发到邮箱」 (off by default). A report goes only to the address its owner signs
+in with; a failed mail is tried 5 times and the reason shows on the routine.
+
 Google sign-in cannot be combined with `AEEIS_ACCESS_TOKEN` or OIDC. Machines
 (a `/metrics` scraper, scripts) get their own entries in `AEEIS_PRINCIPAL_TOKENS`
 beside it, one token per machine; give a scraper only `["operator"]`. A request

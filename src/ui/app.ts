@@ -266,6 +266,9 @@ let modelConfigured = false;
 let routinesConfigured = false;
 /** The routines of the person whose life thread is open. Loaded when that person changes. */
 let routineState: { agentId: string; items: RoutineView[] } | undefined;
+/** Where reports can be mailed and which routines do it. Unset when this server sends no mail. */
+interface RoutineMailStatus { to?: string; on: Record<string, { error?: string }> }
+let routineMail: RoutineMailStatus | undefined;
 let routineLoading = '';
 /** A webhook secret is shown once, right after it is made. */
 let routineSecret: { routineId: string; secret: string } | undefined;
@@ -3012,8 +3015,9 @@ function syncRoutines(agentId: string): void {
 async function loadRoutines(agentId: string): Promise<void> {
   routineLoading = agentId;
   try {
-    const { routines } = await api<{ routines: RoutineView[] }>(`/routines?agentId=${encodeURIComponent(agentId)}`);
+    const { routines, mail } = await api<{ routines: RoutineView[]; mail?: RoutineMailStatus }>(`/routines?agentId=${encodeURIComponent(agentId)}`);
     if (routineLoading !== agentId) return;
+    routineMail = mail;
     routineState = { agentId, items: routines };
   } catch (error) {
     $('routine-error').textContent = errorMessage(error);
@@ -3038,6 +3042,8 @@ function renderRoutines(): void {
     const tools = routine.runOptions?.allowedTools?.length ? ` · 工具：${routine.runOptions.allowedTools.join('、')}` : ' · 不用工具';
     row.append(element('strong', routine.name), element('small', `${routineWhen(routine)} · ${ROUTINE_REVIEW[routine.executionReview]}${cap}${tools} · ${timing}`), element('span', routine.prompt));
     if (routine.trigger.kind === 'webhook') row.append(element('small', `地址：${routineWebhookUrl(routine.id)}`));
+    const mailed = routineMail?.on[routine.id];
+    if (mailed) row.append(element('small', `报告会发到 ${routineMail!.to ?? '你登录用的邮箱'}${mailed.error ? `。最近一封没发出去：${mailed.error}` : ''}`));
     const actions = element('div', '', 'standing-actions');
     const toggle = button(routine.status === 'active' ? '暂停' : '恢复', () => changeRoutine(routine, { status: routine.status === 'active' ? 'paused' : 'active' })); toggle.type = 'button';
     actions.append(toggle);
@@ -3055,6 +3061,15 @@ function renderRoutines(): void {
         replaceRoutine(result.routine);
       }); rotate.type = 'button'; rotate.className = 'quiet-button';
       actions.append(rotate);
+    }
+    if (mailed || (routineMail?.to && routine.trigger.kind !== 'webhook')) {
+      const mailToggle = button(mailed ? '不再发邮件' : '发到邮箱', async () => {
+        // The text leaves AEEIS, so say where it goes before the first one.
+        if (!mailed && !confirm(`以后「${routine.name}」的报告写好时，全文会经邮件服务商发到 ${routineMail!.to}。没做成或停下来等你时也会发一封。`)) return;
+        routineMail = (await api<{ mail: RoutineMailStatus }>(`/routines/${encodeURIComponent(routine.id)}/mail`, { on: !mailed }, 'PUT')).mail;
+        renderRoutines();
+      }); mailToggle.type = 'button'; mailToggle.dataset.routineMail = routine.id;
+      actions.append(mailToggle);
     }
     const edit = button('修改', () => startRoutineEdit(routine)); edit.type = 'button'; edit.className = 'quiet-button'; edit.dataset.routineEdit = routine.id;
     actions.append(edit);
