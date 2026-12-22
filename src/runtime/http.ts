@@ -6,6 +6,7 @@ import { newThreadShare, sharedThreadView } from './thread-shares.js';
 import { readThreadBundleRuns, threadDebugBundle } from './thread-debug.js';
 import { debugBundle, redactRunData, redactRunEvents, sharedRunView, withoutPersonalMemory, withoutWorkingMemoryPayloads } from './run-debug.js';
 import { runInputRequest } from './input-requests.js';
+import { readableDocument } from '../readable-answer.js';
 import { artifactFilename } from './artifact-download.js';
 import { decodePdfMaterial, MAX_PDF_OUTPUT_BYTES, pdfSha256 } from './pdf-material.js';
 import { BackgroundHealthMonitor, HealthProbes, HealthProbeTimeout } from './health-probes.js';
@@ -2853,7 +2854,7 @@ export function buildApp(options: Options) {
     const filename = encodeURIComponent(artifactFilename(artifact.title)).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
     return reply.type('text/markdown; charset=utf-8')
       .header('content-disposition', `attachment; filename="aeeis-artifact.md"; filename*=UTF-8''${filename}`)
-      .send(artifact.content);
+      .send(readableDocument(artifact.content));
   });
   app.get<{ Params: { id: string } }>('/api/runs/:id/explanation', async request => {
     const principal = principalOf(request);

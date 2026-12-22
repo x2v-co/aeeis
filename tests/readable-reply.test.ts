@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { readableReply } from '../src/application/conversation-service.js';
-import { answerArtifact, isStandInAnswer, readableAnswer } from '../src/readable-answer.js';
+import { answerArtifact, isStandInAnswer, readableAnswer, readableDocument } from '../src/readable-answer.js';
 
 describe('what the chat shows of a Run\'s answer', () => {
   // Shaped like the production 番茄钟 reply: a summary block whose empty lists lost their brackets, evidence IDs and a tokened preview link.
@@ -24,6 +24,36 @@ describe('what the chat shows of a Run\'s answer', () => {
     expect(text).toContain('- 预览链接：（预览链接见详情）');
     expect(text).toContain('功能说明\n- 页面标题为「番茄钟」。');
     expect(text).not.toMatch(/schemaVersion|receipt_|executor_|source_|_token|ibp_/);
+  });
+  // The forms production Runs of 2026-12-22 still showed: one ID of an unknown kind kept its whole group.
+  it('drops tool provider receipts, earlier Runs and IDs in round brackets', () => {
+    const id = '04feb1e5-07c5-4408-9f95-757abc44c0f0', history = `history:run_${id}:run_${id}#goal`;
+    expect(readableReply(`按实际数量交付 [source_${id}, receipt_${id}, toolkit-receipt:6b29fa498ff9f7b25e89ed42]。\n- 每百万词元 3 美元。[toolkit-receipt:6b1125d12c84e3d85ce4a6c1][toolkit-receipt:6b1125d12c84e3d85ce4a6c2]`)).toBe('按实际数量交付。\n- 每百万词元 3 美元。');
+    expect(readableReply(`页面标题一致（receipt_f231614f、receipt_32ebbad7）。返回 0 结果（receipt_${id}）。`)).toBe('页面标题一致。返回 0 结果。');
+    expect(readableReply(`上一轮同样结论见 [${history}] 与 [${history}]。我的意见 [source_${id}]：可以。`)).toBe('上一轮同样结论见详情。我的意见：可以。');
+    expect(readableReply(`结论如下。\n\n证据：receipt_${id}、source_${id}。\n\n下一步。`)).toBe('结论如下。\n\n下一步。');
+  });
+  it('keeps words that only look like IDs, and an ID the sentence needs', () => {
+    const text = '改了配置（source_code）和 (model_name)，第一轮见 receipt_57051193（共 1 次）。来源：https://example.com/a';
+    expect(readableReply(text)).toBe(text);
+  });
+  it('stays fast on a long run of IDs that never closes', () => {
+    const started = Date.now();
+    readableReply(`[${'receipt_aaaaaaaa'.repeat(4000)}`); readableReply(`证据：${'receipt_aaaaaaaa '.repeat(4000)}x`); readableReply(`证据：receipt_aaaaaaaa${' '.repeat(20_000)}x`);
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+  it('drops a limited-evidence line the model repeated', () => {
+    const line = 'Partial answer — limited evidence: 只看了前 5 条.\n\n';
+    expect(readableAnswer(`${line}${line}# 简报\n正文`)).toEqual({ text: '# 简报\n正文', caveat: true });
+  });
+  it('downloads the answer first and each unverified point once', () => {
+    const raw = 'Partial answer — limited evidence: 价格没核实; 只看了前 5 条.\n\n# 简报\n\n正文 [receipt_04feb1e5]。\n\nUnknown:\n- Remaining work: unverified or omitted items listed below.\n- 价格没核实（receipt_04feb1e5）\n- 价格没核实\n- 只看了前 5 条';
+    expect(readableDocument(raw)).toBe('# 简报\n\n正文。\n\n---\n\n## 没核实的内容\n\n- 价格没核实\n- 只看了前 5 条\n');
+    // A step that never ran is named; a clean text and a failed step's note stay as they are.
+    expect(readableDocument('正文。\n\nUnknown:\n- Remaining work: 写第三节')).toContain('- Remaining work: 写第三节');
+    expect(readableDocument('  正文。\n')).toBe('  正文。\n');
+    const note = 'Partial answer — limited evidence: 超时.\n\nFinal synthesis was unavailable. The following are untrusted observations.';
+    expect(readableDocument(note)).toBe(note);
   });
   it('leaves ordinary text, brackets and links alone', () => {
     const plain = '结果见 [第 2 节] 和 https://example.com/docs?page=2。\n\n{这不是 JSON}';

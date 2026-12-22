@@ -5074,7 +5074,7 @@ async function openChannelArtifact(runId: string): Promise<void> {
     for (const artifact of artifacts) {
       const block = element('article', '', 'channel-artifact-item');
       block.append(element('strong', artifact.title.trim() || '未命名产物'));
-      const text = artifact.content.trim();
+      const text = readableAnswer(artifact.content).text;
       block.append(element('p', text ? (text.length > 4000 ? `${text.slice(0, 4000)}…` : text) : '这篇产物还没有正文。'));
       if (artifact.evidenceRefs?.length) {
         block.append(element('small', `证据：${artifact.evidenceRefs.slice(0, 8).join('、')}`));
@@ -9816,7 +9816,7 @@ async function refresh(background = false): Promise<void> {
       const view = await api<(RunView & { explanation: RunExplanation }) | ThreadShareView>(`/share/${shareToken}`);
       if ('kind' in view && view.kind === 'thread') {
         document.body.classList.add('thread-page');
-        renderThreadTimeline({ ...view.thread, runs: view.runs.map(run => ({ ...run, threadSequence: run.threadSequence!, outputExcerpt: answerArtifact(run.artifacts)?.content ?? '' })) }, view.throughSequence);
+        renderThreadTimeline({ ...view.thread, runs: view.runs.map(run => ({ ...run, threadSequence: run.threadSequence!, outputExcerpt: readableAnswer(answerArtifact(run.artifacts)?.content ?? '').text })) }, view.throughSequence);
         const run = view.runs.find(run => run.id === currentId) ?? view.runs.at(-1);
         if (!run) { current = undefined; currentId = ''; $('detail').hidden = true; return; }
         currentId = run.id; current = run;

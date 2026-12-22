@@ -3794,7 +3794,8 @@ export class AgentEngine {
           const limitations = [...new Set([...(finalLimit ? [finalLimit] : []), ...limitationNotes, ...dependencies.flatMap(artifact => artifact.limitations ?? [])])];
           if (limitations.length) {
             current.partial = true;
-            finishDecision.content = `Partial answer — limited evidence: ${limitations.join('; ')}.\n\n${finishDecision.content}`;
+            // One line, whatever the notes contain: readers recognise it by that (src/readable-answer.ts).
+            finishDecision.content = `Partial answer — limited evidence: ${limitations.join('; ').replace(/\s+/g, ' ')}.\n\n${finishDecision.content}`;
           }
           const artifact = { id: id('artifact'), taskId: node.id, title: finishDecision.title, content: finishDecision.content, evidenceRefs, ...(limitations.length ? { partial: true, limitations } : {}), ...(structured ? { artifactType: finishDecision.artifactType!, structured } : {}), hash: digest(finishDecision), createdAt: now() };
           current.artifacts = current.artifacts.filter(previous => previous.taskId !== node.id);
