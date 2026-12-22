@@ -69,7 +69,7 @@ import { FeishuSignatureError, parseEnvelope, type FeishuDebateIngress } from '.
 import { FeishuChannelIngress, type FeishuLifeRoute } from '../channel-ingress.js';
 import { BotTeam, SIDE_THREAD } from '../bot-team.js';
 import { ChannelMemories } from '../channel-memory.js';
-import { RoutineConflict, RoutineNotFound, RoutineRateLimitError, RoutineService, RoutineSignatureError, routineRunWorking, type RoutineStore } from '../routines.js';
+import { MAX_DELIVERY_ATTEMPTS, RoutineConflict, RoutineNotFound, RoutineRateLimitError, RoutineService, RoutineSignatureError, routineRunWorking, type RoutineStore } from '../routines.js';
 import type { HermesDebateIngress } from '../hermes-debate-ingress.js';
 import { collaborationTriggerEventSchema, collaborationTriggerReconcileSchema, CollaborationTriggerNotFound, type CollaborationTriggerService } from '../collaboration-triggers.js';
 import { improvementSignalsForRun } from '../rsi-proposal-pump.js';
@@ -1911,6 +1911,12 @@ export function buildApp(options: Options) {
       if (!limited || Date.now() - Date.parse(limited.at) > 60 * 60_000) continue;
       messages.push({ kind: 'credential_limit', key: `credential-limit:${credential.id}:${limited.at}`, url: isOwner ? `/runs/${limited.runId}` : `/#room=${encodeURIComponent(roomId)}`, title: `频道凭据「${clip(credential.label, 40)}」这一小时登录太多次`,
         body: 'Bot 又要填密码，被拒绝了。很多网站会因为反复登录锁账号；群主可以看看是哪个 Run 一直在登录。' });
+    }
+    if (routines) for (const { name, problem } of await routines.list(scope)) {
+      if (!problem) continue;
+      messages.push(problem.kind === 'late'
+        ? { kind: 'routine', key: problem.key, url: problem.runId ? `/runs/${problem.runId}` : '/', title: `例程没有按时开始：${clip(name, 60)}`, body: `上一次还没做完，已经错过 ${problem.missed} 次。打开看看它停在哪里。` }
+        : { kind: 'routine', key: problem.key, url: '/', title: `例程这次没能开始：${clip(name, 60)}`, body: clip(`试了 ${MAX_DELIVERY_ATTEMPTS} 次都没有开始${problem.error ? `：${problem.error}` : ''}`, 160) });
     }
     if (channelBoard) for (const hold of await channelBoard.holdings(scope.owner, scope.tenantId)) {
       if (!hold.blocked) continue;

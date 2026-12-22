@@ -155,8 +155,42 @@ describe('scheduled routines', () => {
     expect((await f.store.deliveries(routine.id, scope, 5))[0]).not.toHaveProperty('error');
     failing = true;
     f.at('2026-10-30T01:01:00.000Z');
-    for (let index = 0; index < MAX_DELIVERY_ATTEMPTS + 2; index++) await f.service.pump();
+    for (let index = 0; index < 4; index++) await f.service.pump();
+    // At once, once more on the next pass, then 1, 5 and 15 minutes after it was due.
+    expect((await f.store.deliveries(routine.id, scope, 5))[0]).toMatchObject({ state: 'pending', attempts: 2 });
+    expect((await f.service.list(scope))[0]).not.toHaveProperty('problem');
+    for (const [at, attempts] of [['01:02', 3], ['01:05', 3], ['01:06', 4], ['01:15', 4], ['01:16', 5]] as const) {
+      f.at(`2026-10-30T${at}:00.000Z`); await f.service.pump();
+      expect((await f.store.deliveries(routine.id, scope, 5))[0]).toMatchObject({ attempts });
+    }
     expect((await f.store.deliveries(routine.id, scope, 5))[0]).toMatchObject({ state: 'failed', attempts: MAX_DELIVERY_ATTEMPTS });
+    // The owner is told until the next start, and not for ever.
+    expect((await f.service.list(scope))[0]!.problem).toEqual({ kind: 'start_failed', key: `routine:${routine.id}:failed:schedule:2026-10-30T01:00:00.000Z`, since: '2026-10-30T01:00:00.000Z', error: 'model is down' });
+    f.at('2026-11-07T00:00:00.000Z');
+    expect((await f.service.list(scope))[0]).not.toHaveProperty('problem');
+    f.at('2026-10-30T02:00:00.000Z');
+    failing = false;
+    await f.service.runNow(routine.id, scope);
+    expect((await f.service.list(scope))[0]).not.toHaveProperty('problem');
+  });
+
+  it('tells the owner when a start has waited two hours behind a Run that is still going', async () => {
+    let busy = false;
+    const f = unit({ busy: () => busy });
+    const { routine } = await f.service.create({ agentId: 'writer', name: '早报', prompt: '整理', trigger: daily }, scope);
+    f.at('2026-10-29T01:01:00.000Z'); await f.service.pump();
+    busy = true;
+    f.at('2026-10-30T01:01:00.000Z'); await f.service.pump();
+    expect((await f.service.list(scope))[0]).not.toHaveProperty('problem');
+    f.at('2026-10-31T01:01:00.000Z'); await f.service.pump();
+    const late = { kind: 'late', key: `routine:${routine.id}:late:2026-10-30T01:00:00.000Z`, since: '2026-10-30T01:00:00.000Z', missed: 2, runId: 'run_1' };
+    expect((await f.service.list(scope))[0]!.problem).toEqual(late);
+    // The same key while more starts are missed, so a phone hears about it once.
+    f.at('2026-11-01T01:01:00.000Z'); await f.service.pump();
+    expect((await f.service.list(scope))[0]!.problem).toEqual({ ...late, missed: 3 });
+    const { revision } = (await f.service.get(routine.id, scope)).routine;
+    await f.service.update(routine.id, { expectedRevision: revision, status: 'paused' }, scope);
+    expect((await f.service.list(scope))[0]).not.toHaveProperty('problem');
   });
 
   it('starts a due routine once when two workers pump at the same time', async () => {

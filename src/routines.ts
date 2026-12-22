@@ -93,6 +93,12 @@ export class RoutineRateLimitError extends Error {
 }
 
 export const MAX_DELIVERY_ATTEMPTS = 5;
+/** Tries come at once, then 1, 5 and 15 minutes after the delivery arrived, so a short outage does not lose the day. */
+const RETRY_AFTER_MS = [0, 0, 60_000, 5 * 60_000, 15 * 60_000];
+/** A start that waits longer than this behind a working Run is worth telling the owner about. */
+export const ROUTINE_LATE_MS = 2 * 60 * 60_000;
+/** A lost start is told until the next one, or for this long. */
+const START_FAILED_TOLD_MS = 7 * 24 * 60 * 60_000;
 export const WEBHOOK_MAX_AGE_SECONDS = 300;
 export const WEBHOOK_RATE_LIMIT = 60;
 export const WEBHOOK_RATE_WINDOW_MS = 60_000;
@@ -383,7 +389,11 @@ export interface RoutineStart {
 }
 export type RoutineStarter = (start: RoutineStart) => Promise<{ conversationId: string; taskId: string; runId: string }>;
 
-export interface RoutineView extends Omit<Routine, 'webhookSecret'> { webhookConfigured?: boolean }
+/** Why a routine is not doing its work, for the owner. A Run that waits for them is told by itself, not here. */
+export type RoutineProblem =
+  | { kind: 'late'; key: string; since: string; missed: number; runId?: string }
+  | { kind: 'start_failed'; key: string; since: string; error?: string };
+export interface RoutineView extends Omit<Routine, 'webhookSecret'> { webhookConfigured?: boolean; problem?: RoutineProblem }
 export function routineView(routine: Routine): RoutineView {
   const { webhookSecret, ...view } = routine;
   return { ...view, ...(routine.trigger.kind === 'webhook' ? { webhookConfigured: Boolean(webhookSecret) } : {}) };
@@ -442,7 +452,22 @@ export class RoutineService {
   }
 
   async list(scope: Ownership, agentId?: string): Promise<RoutineView[]> {
-    return (await this.store.list(scope)).filter(item => !agentId || item.agentId === agentId).map(routineView);
+    const routines = (await this.store.list(scope)).filter(item => !agentId || item.agentId === agentId);
+    return Promise.all(routines.map(async routine => {
+      const problem = await this.problem(routine, scope);
+      return { ...routineView(routine), ...(problem ? { problem } : {}) };
+    }));
+  }
+
+  private async problem(routine: Routine, scope: Ownership): Promise<RoutineProblem | undefined> {
+    if (routine.status !== 'active') return;
+    const now = Date.parse(this.now());
+    if (routine.pendingDueAt && now - Date.parse(routine.pendingDueAt) > ROUTINE_LATE_MS) {
+      return { kind: 'late', key: `routine:${routine.id}:late:${routine.pendingDueAt}`, since: routine.pendingDueAt, missed: 1 + (routine.pendingMissed ?? 0), ...(routine.lastRunId ? { runId: routine.lastRunId } : {}) };
+    }
+    const last = (await this.store.deliveries(routine.id, scope, 1))[0];
+    if (last?.state !== 'failed' || last.error === ROUTINE_OWNER_SUSPENDED || now - Date.parse(last.receivedAt) > START_FAILED_TOLD_MS) return;
+    return { kind: 'start_failed', key: `routine:${routine.id}:failed:${last.deliveryId}`, since: last.scheduledFor ?? last.receivedAt, ...(last.error ? { error: last.error } : {}) };
   }
 
   async get(id: string, scope: Ownership): Promise<{ routine: RoutineView; deliveries: Array<Omit<RoutineDelivery, 'payload'>> }> {
@@ -568,6 +593,7 @@ export class RoutineService {
     for (const delivery of await this.store.pendingDeliveries(limit)) {
       // A start that just failed in this pass waits for the next one.
       if (tried.has(deliveryKey(delivery.routineId, delivery.deliveryId))) continue;
+      if (Date.parse(this.now()) - Date.parse(delivery.receivedAt) < (RETRY_AFTER_MS[delivery.attempts] ?? 0)) continue;
       try {
         const routine = await this.store.get(delivery.routineId, { owner: delivery.owner, tenantId: delivery.tenantId });
         const result = await this.attempt(routine, delivery);
@@ -652,7 +678,7 @@ export class RoutineService {
     if (delivery.scheduledFor) {
       const late = minutesLate(delivery.scheduledFor, at);
       lines.push('', `例程「${routine.name}」：原定 ${delivery.scheduledFor} 开始，实际 ${at} 开始${late >= 2 ? `，迟到 ${late} 分钟` : ''}。`);
-      if (delivery.missed) lines.push(`服务离线期间错过了 ${delivery.missed} 次，只补这一次。`);
+      if (delivery.missed) lines.push(`这之前错过了 ${delivery.missed} 次，只补这一次。`);
     } else if (delivery.kind === 'manual') {
       lines.push('', `例程「${routine.name}」：主人让它现在做一次。`);
     } else {

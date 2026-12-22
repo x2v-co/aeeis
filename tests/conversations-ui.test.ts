@@ -1183,6 +1183,34 @@ describe('single-entry conversation workbench', () => {
     expect(el('runs').textContent).toContain('整理一份发布风险');
     expect(el('runs').textContent).not.toContain('agent:bot_');
   });
+  it('puts a routine that is not starting in the inbox, and can try a lost start again', async () => {
+    const posts: string[] = [];
+    const base = { agentId: 'aeeis', prompt: '写', executionReview: 'yolo', status: 'active', revision: 1, webhookEnabled: false, trigger: { kind: 'schedule', calendar: { frequency: 'daily', timeZone: 'Asia/Singapore', time: '08:10' } }, nextDueAt: date };
+    const routines: any[] = [
+      { ...base, id: 'routine_lost', name: '情报简报', problem: { kind: 'start_failed', key: 'routine:lost:failed:one', since: date, error: 'registry unreachable' } },
+      { ...base, id: 'routine_late', name: '每日出稿', problem: { kind: 'late', key: 'routine:late:late:one', since: date, missed: 18, runId: 'run_old' } },
+      { ...base, id: 'routine_fine', name: '周报' },
+    ];
+    const h = harness(undefined, { handler(url, request) {
+      if (url === '/api/status') return response({ modelConfigured: true, routinesConfigured: true, runner: 'fixture', mode: 'single-owner-local', principal: 'owner', tenantId: 'local', conversationRouting: true });
+      if (String(url).startsWith('/api/runs/page')) return response({ items: [] });
+      if (request?.method === 'POST' && url === '/api/routines/routine_lost/run') { posts.push(url); delete routines[0].problem; return response({ status: 'started', deliveryId: 'manual:1', runId: 'run_new' }); }
+      if (url === '/api/routines' || url.startsWith('/api/routines?')) return response({ routines });
+      return undefined;
+    } });
+    start(h.fetch); await ready();
+    await vi.waitFor(() => expect(el('attention-toggle').dataset.count).toBe('2'));
+    el('attention-toggle').click();
+    const items = () => [...doc().querySelectorAll<HTMLElement>('#attention-items [data-inbox="routine"]')];
+    const late = items().find(item => item.textContent!.includes('每日出稿'))!, lost = items().find(item => item.textContent!.includes('情报简报'))!;
+    expect(late.textContent).toContain('错过 18 次');
+    expect(late.textContent).toContain('去看看');
+    expect(lost.textContent).toContain('没能开始：registry unreachable');
+    expect(el('routine-list').textContent).toContain('错过 18 次');
+    clickText('现在做一次', lost);
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    await vi.waitFor(() => expect(items()).toHaveLength(1));
+  });
   it('sorts the inbox by the five kinds and opens a failure without retrying it', async () => {
     const view = fixture();
     view.messages = [{ id: 'clarify_1', role: 'user', text: '这句交给谁', createdAt: new Date(Date.now() - 3_600_000).toISOString(), route: { status: 'clarify', reason: 'ambiguous', taskIds: [], candidateTaskIds: ['task_a'], focusEffect: 'keep' } }];

@@ -123,6 +123,23 @@ describe('Run notices without opening the chat', () => {
     expect((await f.notices(started.conversationId)).map(message => message.text)).toEqual(['简报到了：工作日情报简报']);
   });
 
+  it('starts a routine on the next try after the first one could not make its Run', async () => {
+    const f = await fixture();
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const service = new ConversationService(f.store, f.repository, f.threads, undefined, undefined, undefined, undefined, f.index);
+    const start = () => service.startRoutine({ agentId: 'aeeis', text: '写今天的稿', taskTitle: '例程：每日出稿', runOptions: {}, key: 'routine:one:schedule:2026-12-02T00:10:00.000Z', source: { kind: 'routine', routineId: `routine_${randomUUID()}`, deliveryId: 'delivery_1', trigger: 'schedule' } }, scope, true);
+    const followUp = vi.spyOn(f.threads, 'followUp').mockRejectedValueOnce(new Error('registry unreachable')).mockRejectedValueOnce(new Error('registry unreachable'));
+    // Each failed try says why; before, every try after the first only said that nothing was created.
+    await expect(start()).rejects.toThrow('registry unreachable');
+    await expect(start()).rejects.toThrow('registry unreachable');
+    const started = await start();
+    expect((await f.repository.get(started.runId)).goal).toContain('写今天的稿');
+    // A start whose reply was lost is still the same start.
+    expect(await start()).toEqual(started);
+    expect(followUp).toHaveBeenCalledTimes(3);
+    expect(await f.repository.list(scope)).toHaveLength(1);
+  });
+
   it('still starts the work when the thread link fails, and links the thread when the chat opens', async () => {
     const f = await fixture(), entry = await f.create();
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
