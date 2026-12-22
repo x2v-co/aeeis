@@ -1,0 +1,58 @@
+import { Marked } from 'marked';
+import type { MailMessage } from './smtp-mailer.js';
+
+/** What happened to a routine that its owner is told by mail. */
+export type RoutineMailKind = 'report' | 'failed' | 'waiting' | 'start_failed' | 'late';
+export interface RoutineMailInput {
+  to: string;
+  kind: RoutineMailKind;
+  /** Left out of a private routine's mail, like its text. */
+  name?: string | undefined;
+  /** The report, or why it stopped. Never set for a private Run. */
+  text?: string | undefined;
+  /** When the work started (or should have). */
+  at: string;
+  timeZone?: string | undefined;
+  url: string;
+}
+
+/** Mail programs cut long mails off; the page always has the whole report. */
+export const MAX_REPORT_CHARS = 40_000;
+
+const escapeHtml = (text: string) => text.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
+const webLink = (href: string) => /^(https?:\/\/|mailto:)/i.test(href.trim());
+/** A report quotes web pages, so it is untrusted: no raw HTML, no images (they would report the opening), web links only. */
+const markdown = new Marked({ gfm: true, breaks: true, renderer: {
+  html({ text }) { return escapeHtml(text); },
+  image({ text, href }) { return escapeHtml(text || href); },
+  link({ href, tokens }) { const label = this.parser.parseInline(tokens); return webLink(href) ? `<a href="${escapeHtml(href)}">${label}</a>` : label; },
+} });
+export function reportHtml(text: string): string { return markdown.parse(text, { async: false }); }
+
+function day(at: string, timeZone = 'UTC'): string {
+  const format = (zone: string) => new Intl.DateTimeFormat('zh-CN', { timeZone: zone, month: 'long', day: 'numeric' }).format(new Date(at));
+  try { return format(timeZone); } catch { return format('UTC'); }
+}
+const HEADLINES: Record<RoutineMailKind, string> = {
+  report: '写好了', failed: '这次没做成', waiting: '停下来等你', start_failed: '这次没能开始', late: '没有按时开始',
+};
+
+export function routineMail(input: RoutineMailInput): MailMessage {
+  const name = input.name?.replace(/\s+/g, ' ').trim() || '一个例程';
+  const text = input.text?.trim() ?? '';
+  const cut = text.length > MAX_REPORT_CHARS;
+  const body = cut ? `${text.slice(0, MAX_REPORT_CHARS)}…` : text;
+  // A finished report's name and date are the subject: the mail list reads as a list of reports.
+  const subject = input.kind === 'report' && input.name ? `${name} · ${day(input.at, input.timeZone)}` : `${name}${HEADLINES[input.kind]} · ${day(input.at, input.timeZone)}`;
+  const lead = input.kind !== 'report' ? `${name}${HEADLINES[input.kind]}。` : body ? '' : `${name}写好了，正文请在 AEEIS 里看。`;
+  const open = `${cut ? '后面还有，完整内容在这里' : '在 AEEIS 里打开'}：`;
+  const foot = '这封邮件由 AEEIS 自动发出，因为你给这个例程开了「发到邮箱」。不想再收到，在这位 Bot 的「例程」里点「不再发邮件」。';
+  return {
+    to: input.to, subject,
+    text: [lead, body, `${open}\n${input.url}`, `——\n${foot}`].filter(Boolean).join('\n\n'),
+    html: `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:4px 8px;text-align:left}pre{white-space:pre-wrap}</style></head>`
+      + `<body style="margin:0 auto;max-width:680px;padding:16px;font:16px/1.7 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif;overflow-wrap:anywhere">`
+      + `${lead ? `<p>${escapeHtml(lead)}</p>` : ''}${body ? reportHtml(body) : ''}<p>${open}<a href="${escapeHtml(input.url)}">${escapeHtml(input.url)}</a></p>`
+      + `<hr><p style="font-size:13px;color:#666">${foot}</p></body></html>`,
+  };
+}

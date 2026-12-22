@@ -96,6 +96,7 @@ import type { HostWait, MachineView } from '../docker-sandbox.js';
 import { runMetrics } from './run-metrics.js';
 import { previewServerFactory, type PreviewProxy } from '../preview-proxy.js';
 import type { Mailer } from '../mail/smtp-mailer.js';
+import { RoutineMails, type RoutineMailStore } from '../routine-mail.js';
 import { sendInviteMail } from '../mail/invite-mail.js';
 import { MemoryProblem, PersonalMemories, memorySecretKind, rememberedText } from '../personal-memories.js';
 import { CredentialProblem, type CredentialVault } from '../credential-vault.js';
@@ -108,7 +109,7 @@ import { InMemoryTenantMemberStore, MemberProblem, TenantMembers, canNameMembers
 import { privacyPage, type PrivacyPageOptions } from '../privacy-page.js';
 import type { MemberRemovals } from '../member-removal.js';
 
-declare module 'fastify' { interface FastifyInstance { aeeisBoard?: ChannelBoardService; aeeisBoardScan?: () => Promise<boolean>; aeeisBoardRecover?: (scope: Ownership) => Promise<void>; aeeisRunNotice?: (run: AgentRun) => Promise<boolean>; aeeisMemoryRunEnded?: (run: AgentRun) => Promise<void>; aeeisMemoryProposals?: MemoryProposer; aeeisSeedThreadIndex?: () => Promise<number>; aeeisRoutines?: RoutineService; aeeisBots?: BotTeam; aeeisPushMessages?: (scope: Ownership) => Promise<PushMessage[]> } interface FastifyRequest { aeeisPrincipal: Principal | null; aeeisDeviceId?: string; aeeisRawBody?: string; aeeisRequestId: string; aeeisDbTenant?: string; aeeisStartedAt?: bigint } }
+declare module 'fastify' { interface FastifyInstance { aeeisBoard?: ChannelBoardService; aeeisBoardScan?: () => Promise<boolean>; aeeisBoardRecover?: (scope: Ownership) => Promise<void>; aeeisRunNotice?: (run: AgentRun) => Promise<boolean>; aeeisMemoryRunEnded?: (run: AgentRun) => Promise<void>; aeeisMemoryProposals?: MemoryProposer; aeeisSeedThreadIndex?: () => Promise<number>; aeeisRoutines?: RoutineService; aeeisRoutineMails?: RoutineMails; aeeisBots?: BotTeam; aeeisPushMessages?: (scope: Ownership) => Promise<PushMessage[]> } interface FastifyRequest { aeeisPrincipal: Principal | null; aeeisDeviceId?: string; aeeisRawBody?: string; aeeisRequestId: string; aeeisDbTenant?: string; aeeisStartedAt?: bigint } }
 
 interface RunComputer {
   observe(runId: string, live: boolean): Promise<MachineView>;
@@ -120,7 +121,7 @@ interface RunComputer {
   deliverables?(runId: string): Promise<{ savedSite: boolean; sourceArchive: boolean }>;
   savedSiteFile?(runId: string, path: string): Promise<{ body: Buffer; type: string } | undefined>;
 }
-interface Options { /** Sends invite mails (SMTP). Without it the inviting page shows a sentence to pass on instead. */ mailer?: Mailer; runComputer?: RunComputer; previewProxy?: PreviewProxy; taskBoardControls?: TaskBoardStore; conversationStore?: ConversationStore; chatSummaries?: ChatSummaryService; conversationThreads?: ConversationThreadIndex; botDialogues?: BotDialogueStore; threadContextBudgetBytes?: number; localToolDefaults?: string[]; demoMode?: boolean; repository: RunRepository; engine?: AgentEngine; dispatcher?: Dispatcher; token?: string; workerToken?: string; trustedHosts?: string[]; publicHosts?: string[]; trustedOrigins?: string[]; agentEndpointHosts?: string[]; principalTokens?: Record<string, Principal>; principalResolver?: PrincipalResolver; googleSignIn?: GoogleSignIn; authMode?: string; brain?: GovernedBrain; brainStore?: BrainPersistence; brainSemanticIndex?: BrainSemanticIndexMaintenance; rsi?: RsiService; rsiProposalSynthesis?: DurableRsiProposalSynthesis; rsiHarness?: RsiEvaluationHarness; rsiAutomation?: { status(): unknown }; skills?: SkillGovernance; tools?: ToolGateway; runMachines?: (runId: string) => Promise<{ state: 'present'; ready: boolean } | { state: 'released'; ready: false } | undefined>; knowledge?: KnowledgeEmbeddingMaintenance; knowledgeProvider?: KnowledgeProvider; projectSourcesProvider?: ProjectSourceProvider; collaboration?: CollaborationService; collaborationTriggers?: CollaborationTriggerService; projection?: ProjectionOutbox; projectionSink?: ProjectionSink; domain?: AeeisService; taskScheduler?: TaskScheduler; reminders?: ReminderStore; reminderPump?: Pick<ReminderPump, 'advance'>; competitionRunner?: CandidateRunner; competitionEvaluator?: IndependentEvaluator; competitionEvaluatorAgentId?: string; debateRunner?: { run(id: string, scope?: Ownership): Promise<DebateRecord> }; feishuDebateIngress?: FeishuDebateIngress; hermesDebateIngress?: HermesDebateIngress; agentDirectory?: AgentDirectoryPort; grantLedger?: GrantLedger; principalDirectory?: PrincipalDirectory; channelIdentityResolver?: ChannelIdentityResolver; sessionEvents?: SessionEventService; actionPolicies?: ActionPolicyStore; workGrants?: WorkGrantStore; routines?: RoutineStore; feishuLife?: { routes: FeishuLifeRoute[]; encryptKey: string; verificationToken?: string }; deviceSessions?: DeviceSessionRepository; uiEvents?: UiEventCountStore; push?: { store: PushStore; webPublicKey?: string; channels: PushChannel[] }; ownedBots?: OwnedBotStore; openBotUsage?: OpenBotUsageStore; machineTools?: string[]; globalBudget?: { ledger: GlobalBudgetLedger; select: GlobalBudgetSelector }; readinessCheckTimeoutMs?: number; readinessCacheTtlMs?: number; readinessLastGoodGraceMs?: number; readinessToolsGraceMs?: number; readinessToolsTimeoutMs?: number; readinessToolsRefreshMs?: number; readinessToolsLastGoodMs?: number; maxSseConnections?: number; tenantMembers?: TenantMembers; privacy?: PrivacyPageOptions;
+interface Options { /** Which routines mail their reports. Needs `mailer` and Google sign-in, which knows the address. */ routineMail?: RoutineMailStore; /** Sends invite mails (SMTP). Without it the inviting page shows a sentence to pass on instead. */ mailer?: Mailer; runComputer?: RunComputer; previewProxy?: PreviewProxy; taskBoardControls?: TaskBoardStore; conversationStore?: ConversationStore; chatSummaries?: ChatSummaryService; conversationThreads?: ConversationThreadIndex; botDialogues?: BotDialogueStore; threadContextBudgetBytes?: number; localToolDefaults?: string[]; demoMode?: boolean; repository: RunRepository; engine?: AgentEngine; dispatcher?: Dispatcher; token?: string; workerToken?: string; trustedHosts?: string[]; publicHosts?: string[]; trustedOrigins?: string[]; agentEndpointHosts?: string[]; principalTokens?: Record<string, Principal>; principalResolver?: PrincipalResolver; googleSignIn?: GoogleSignIn; authMode?: string; brain?: GovernedBrain; brainStore?: BrainPersistence; brainSemanticIndex?: BrainSemanticIndexMaintenance; rsi?: RsiService; rsiProposalSynthesis?: DurableRsiProposalSynthesis; rsiHarness?: RsiEvaluationHarness; rsiAutomation?: { status(): unknown }; skills?: SkillGovernance; tools?: ToolGateway; runMachines?: (runId: string) => Promise<{ state: 'present'; ready: boolean } | { state: 'released'; ready: false } | undefined>; knowledge?: KnowledgeEmbeddingMaintenance; knowledgeProvider?: KnowledgeProvider; projectSourcesProvider?: ProjectSourceProvider; collaboration?: CollaborationService; collaborationTriggers?: CollaborationTriggerService; projection?: ProjectionOutbox; projectionSink?: ProjectionSink; domain?: AeeisService; taskScheduler?: TaskScheduler; reminders?: ReminderStore; reminderPump?: Pick<ReminderPump, 'advance'>; competitionRunner?: CandidateRunner; competitionEvaluator?: IndependentEvaluator; competitionEvaluatorAgentId?: string; debateRunner?: { run(id: string, scope?: Ownership): Promise<DebateRecord> }; feishuDebateIngress?: FeishuDebateIngress; hermesDebateIngress?: HermesDebateIngress; agentDirectory?: AgentDirectoryPort; grantLedger?: GrantLedger; principalDirectory?: PrincipalDirectory; channelIdentityResolver?: ChannelIdentityResolver; sessionEvents?: SessionEventService; actionPolicies?: ActionPolicyStore; workGrants?: WorkGrantStore; routines?: RoutineStore; feishuLife?: { routes: FeishuLifeRoute[]; encryptKey: string; verificationToken?: string }; deviceSessions?: DeviceSessionRepository; uiEvents?: UiEventCountStore; push?: { store: PushStore; webPublicKey?: string; channels: PushChannel[] }; ownedBots?: OwnedBotStore; openBotUsage?: OpenBotUsageStore; machineTools?: string[]; globalBudget?: { ledger: GlobalBudgetLedger; select: GlobalBudgetSelector }; readinessCheckTimeoutMs?: number; readinessCacheTtlMs?: number; readinessLastGoodGraceMs?: number; readinessToolsGraceMs?: number; readinessToolsTimeoutMs?: number; readinessToolsRefreshMs?: number; readinessToolsLastGoodMs?: number; maxSseConnections?: number; tenantMembers?: TenantMembers; privacy?: PrivacyPageOptions;
   /** Each person's daily model allowance and usage (stage 4b). Without it an in-memory one is used. */
   personQuota?: PersonQuota;
   /** 我的记忆 and each Bot's memory (stage 5a). Without it the memory routes answer 404 and 「记住」 is an ordinary message. */
@@ -326,6 +327,18 @@ export function buildApp(options: Options) {
       },
     })
     : undefined;
+  // A report goes to its owner only, at the address they sign in with; without mail or addresses the page offers nothing.
+  const routineMails = routines && options.routineMail && options.mailer && options.googleSignIn ? new RoutineMails(options.routineMail, routines, {
+    mailer: options.mailer, publicAddress: options.googleSignIn.publicAddress(), address: scope => tenantMembers.mailAddress(scope),
+    run: async (runId, scope) => {
+      try { return await options.repository.get(runId, scope); }
+      catch (error) { if (error instanceof NotFound) return undefined; throw error; }
+    },
+    report: async run => {
+      const scope = { owner: run.owner, tenantId: run.tenantId ?? 'local' }, engine = options.engine;
+      return engine ? earlierAnswer(options.repository, run.id, scope, run.privacy ?? 'internal', (item, access) => engine.authorizeThreadHistory(item, scope, access)) : undefined;
+    },
+  }) : undefined;
   const routineService = () => { if (!routines) throw new Conflict('Routine store is not configured'); return routines; };
   const channelBoard = options.sessionEvents && options.domain
     ? new ChannelBoardService(options.sessionEvents, options.domain, async (conversationId, actorId, tenantId) => {
@@ -2020,7 +2033,8 @@ export function buildApp(options: Options) {
   // Routines: owner-written prompts for one person, started on a schedule or by a signed webhook.
   app.get<{ Querystring: { agentId?: string } }>('/api/routines', async request => {
     const principal = principalOf(request);
-    return { routines: await routineService().list({ owner: principal.id, tenantId: principal.tenantId }, request.query.agentId) };
+    const scope = { owner: principal.id, tenantId: principal.tenantId };
+    return { routines: await routineService().list(scope, request.query.agentId), ...(routineMails ? { mail: await routineMails.status(scope) } : {}) };
   });
   app.post('/api/routines', async (request, reply) => {
     const principal = principalOf(request);
@@ -2039,8 +2053,17 @@ export function buildApp(options: Options) {
   });
   app.delete<{ Params: { id: string } }>('/api/routines/:id', async (request, reply) => {
     const principal = principalOf(request);
-    await routineService().remove(request.params.id, { owner: principal.id, tenantId: principal.tenantId });
+    const scope = { owner: principal.id, tenantId: principal.tenantId };
+    await routineService().remove(request.params.id, scope);
+    await routineMails?.forget(request.params.id, scope);
     return reply.code(204).send();
+  });
+  app.put<{ Params: { id: string } }>('/api/routines/:id/mail', async request => {
+    const { on } = z.object({ on: z.boolean() }).strict().parse(request.body);
+    if (!routineMails) throw new Conflict('这里没有配置发邮件');
+    const principal = principalOf(request), scope = { owner: principal.id, tenantId: principal.tenantId };
+    if (!await routineMails.set(request.params.id, on, scope)) throw new Conflict('这个例程不能发邮件：Webhook 例程不发，没有登录邮箱的人也收不到');
+    return { mail: await routineMails.status(scope) };
   });
   // What the owner thought of a routine's reports; the routine's next Runs are given it. Only Runs that can be rated come back.
   app.get<{ Querystring: { runIds?: string } }>('/api/routine-reports', async request => {
@@ -3432,6 +3455,7 @@ export function buildApp(options: Options) {
     return updated;
   });
   if (routines) app.decorate('aeeisRoutines', routines);
+  if (routineMails) app.decorate('aeeisRoutineMails', routineMails);
   app.decorate('aeeisBoard', channelBoard);
   let boardConversationAfter: string | undefined;
   /** One page of the conversation relation scan; true when it finished a whole pass. */

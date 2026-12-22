@@ -17,6 +17,7 @@ import { InMemorySessionEventRepository, SessionEventService } from '../src/sess
 import { InMemoryOwnedBotStore } from '../src/owned-bots.js';
 import { InMemoryOpenBotUsageStore } from '../src/open-bots.js';
 import { InMemoryRoutineStore } from '../src/routines.js';
+import { InMemoryRoutineMailStore } from '../src/routine-mail.js';
 import { InMemoryReminderStore } from '../src/reminders.js';
 import { InMemoryDeviceSessionRepository } from '../src/device-sessions.js';
 import { InMemoryPushStore } from '../src/push.js';
@@ -107,7 +108,7 @@ async function world(extra: Partial<MemberRemovalOptions> = {}) {
     runs: new InMemoryRunRepository(), conversations: new InMemoryConversationStore(), conversationThreads: new InMemoryConversationThreadIndex(),
     chatSummaries: new InMemoryChatSummaryStore(), botDialogues: new InMemoryBotDialogueStore(), taskBoard: new InMemoryTaskBoardStore(),
     roomMemberships: memberships, sessionEvents: eventRepository, channelNoise: new InMemoryChannelNoiseStore(), domain: domainStore, ownedBots: bots,
-    openBotUsage: new InMemoryOpenBotUsageStore(), routines: new InMemoryRoutineStore(), reminders: new InMemoryReminderStore(), deviceSessions: new InMemoryDeviceSessionRepository(),
+    openBotUsage: new InMemoryOpenBotUsageStore(), routines: new InMemoryRoutineStore(), routineMail: new InMemoryRoutineMailStore(), reminders: new InMemoryReminderStore(), deviceSessions: new InMemoryDeviceSessionRepository(),
     push: new InMemoryPushStore(), uiEvents: new InMemoryUiEventCountStore(), actionPolicies: new InMemoryActionPolicyStore(), workGrants: new InMemoryWorkGrantStore(),
     taskDispatches: new InMemoryTaskDispatchRepository(), projection: new FileProjectionOutbox(join(directory, 'projection')), collaboration: new FileCollaborationRepository(join(directory, 'collaboration')),
     rsiClaims: new InMemoryRsiProposalClaimStore(), globalBudget: new InMemoryGlobalBudgetLedger(), personUsage: new InMemoryPersonUsageStore(), personalMemories: new InMemoryPersonalMemoryStore(),
@@ -147,6 +148,8 @@ async function seed(w: World, who: Who, peers: { group: string; botId: string })
   await s.taskBoard.link({ tenantId: who.tenantId, owner: who.owner, roomId: peers.group, conversationId: id('conv'), taskId: id('task'), sourceId: id('src') });
   await s.channelNoise.put({ tenantId: who.tenantId, owner: who.owner, roomId: id('room') }, { mode: 'lively' });
   (s.openBotUsage as unknown as { rows: unknown[] }).rows.push({ tenantId: who.tenantId, id: id('use'), botId: peers.botId, botOwner: who.owner, requester: 'someone', kind: 'run', month: '2026-12', at: now, tokens: 5 });
+  await s.routineMail.turnOn({ routineId: id('routine'), owner: who.owner, tenantId: who.tenantId, since: at() });
+  await s.routineMail.claim(id('mail'), { routineId: id('routine'), owner: who.owner, tenantId: who.tenantId, since: at() }, at());
   (s.routines as unknown as { routines: Map<string, unknown> }).routines.set(id('routine'), { id: id('routine'), owner: who.owner, tenantId: who.tenantId });
   (s.routines as unknown as { deliveryMap: Map<string, unknown> }).deliveryMap.set(id('delivery'), { routineId: 'r', deliveryId: id('d'), owner: who.owner, tenantId: who.tenantId });
   await s.reminders.create({ title: 'r', message: 'm', dueAt: new Date(Date.now() + 86_400_000).toISOString(), delivery: { channel: 'feishu', destination: 'x' } }, who);

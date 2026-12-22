@@ -3209,6 +3209,38 @@ describe('entry bots and group chats', () => {
     expect(h.posts.filter(post => post.url.endsWith('/messages'))).toHaveLength(0);
   });
 
+  it('mails a routine\'s reports only after the owner agreed to the address, and says when one did not go out', async () => {
+    const daily = { kind: 'schedule', calendar: { frequency: 'daily', timeZone: 'Asia/Singapore', time: '07:50' } };
+    const base = { agentId: 'aeeis', prompt: '写', executionReview: 'yolo', status: 'active', revision: 0 };
+    const routines = [{ ...base, id: 'routine_1', name: '简报', trigger: daily, webhookEnabled: false }, { ...base, id: 'routine_2', name: '外部', trigger: { kind: 'webhook' }, webhookEnabled: true }];
+    let mail: any = { to: 'louis@example.com', on: {} };
+    const puts: any[] = [];
+    const h = harness(fixture(), { handler: (url, request) => {
+      if (url === '/api/status') return response({ modelConfigured: true, routinesConfigured: true, runner: 'fixture', mode: 'single-owner-local', principal: 'owner', tenantId: 'local', conversationRouting: true });
+      if (url === '/api/routines/routine_1/mail' && request?.method === 'PUT') { const body = JSON.parse(request.body); puts.push(body); mail = { ...mail, on: body.on ? { routine_1: { error: '550 mailbox full' } } : {} }; return response({ mail }); }
+      if (url.startsWith('/api/routines?')) return response({ routines, mail });
+      return undefined;
+    } });
+    start(h.fetch);
+    await ready();
+    const row = (id: string) => el('routine-list').querySelector<HTMLElement>(`[data-routine-id="${id}"]`)!;
+    await vi.waitFor(() => expect(row('routine_1').textContent).toContain('发到邮箱'));
+    expect(row('routine_2').textContent).not.toContain('发到邮箱');
+    const confirm = vi.fn(() => false);
+    dom.window.confirm = confirm as never;
+    clickText('发到邮箱', row('routine_1'));
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.stringContaining('louis@example.com')));
+    expect(puts).toEqual([]);
+    confirm.mockReturnValue(true);
+    await vi.waitFor(() => expect(row('routine_1').querySelector<HTMLButtonElement>('[data-routine-mail]')!.disabled).toBe(false));
+    clickText('发到邮箱', row('routine_1'));
+    await vi.waitFor(() => expect(row('routine_1').textContent).toContain('报告会发到 louis@example.com。最近一封没发出去：550 mailbox full'));
+    clickText('不再发邮件', row('routine_1'));
+    await vi.waitFor(() => expect(row('routine_1').textContent).not.toContain('报告会发到'));
+    expect(puts).toEqual([{ on: true }, { on: false }]);
+    expect(confirm).toHaveBeenCalledTimes(2);
+  });
+
   it('schedules a routine on several weekdays with a model-call cap and the default tools, and runs a scheduled routine once on request', async () => {
     const routines: any[] = [];
     const calls: Array<{ url: string; method: string; body?: any }> = [];

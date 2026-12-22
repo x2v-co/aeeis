@@ -85,6 +85,7 @@ import { HttpChannelIdentityResolver, JsonChannelIdentityResolver, type ChannelI
 import { JsonSessionEventRepository, PostgresSessionEventRepository, SessionEventService, type SessionEventRepository } from './session-events.js';
 import { loadFileEnvironment } from './config-secrets.js';
 import { mailerFromEnv } from './mail/smtp-mailer.js';
+import { JsonRoutineMailStore, PostgresRoutineMailStore, type RoutineMailStore } from './routine-mail.js';
 import { prepareDatabaseSecurity } from './database-security.js';
 import { JsonDeviceSessionRepository, PostgresDeviceSessionRepository, type DeviceSessionRepository } from './device-sessions.js';
 import { JsonUiEventCountStore, PostgresUiEventCountStore, type UiEventCountStore } from './ui-event-counts.js';
@@ -319,6 +320,10 @@ const routineStore: RoutineStore = process.env.DATABASE_URL
   ? new PostgresRoutineStore(process.env.DATABASE_URL)
   : new JsonRoutineStore(process.env.AEEIS_ROUTINES_PATH ?? `${process.env.AEEIS_DATA_DIR ?? 'data/runs'}/routines.json`);
 await routineStore.init?.();
+const routineMailStore: RoutineMailStore = process.env.DATABASE_URL
+  ? new PostgresRoutineMailStore(process.env.DATABASE_URL)
+  : new JsonRoutineMailStore(`${process.env.AEEIS_DATA_DIR ?? 'data/runs'}/routine-mail.json`);
+await routineMailStore.init?.();
 const principalDirectoryBackend: PrincipalDirectory | undefined = process.env.AEEIS_PRINCIPAL_DIRECTORY_URL
   ? new HttpPrincipalDirectory(process.env.AEEIS_PRINCIPAL_DIRECTORY_URL, process.env.AEEIS_PRINCIPAL_DIRECTORY_TOKEN, Number(process.env.AEEIS_PRINCIPAL_DIRECTORY_TIMEOUT_MS ?? 5000), process.env.AEEIS_PRINCIPAL_DIRECTORY_ALLOW_INSECURE_HTTP === '1')
   : process.env.AEEIS_PRINCIPAL_DIRECTORY_PATH
@@ -771,7 +776,7 @@ try {
     targets: {
       domain: domainStore, sessionEvents: sessionEventRepository, channelNoise, chatSummaries: chatSummaryStore, taskBoard: taskBoardControls,
       roomMemberships: roomMemberships as JsonRoomMembershipRepository | PostgresRoomMembershipRepository, runs: repository, conversations: conversationStore,
-      conversationThreads, botDialogues, ownedBots, openBotUsage, routines: routineStore, reminders: reminderStore, deviceSessions, push: pushStore,
+      conversationThreads, botDialogues, ownedBots, openBotUsage, routines: routineStore, routineMail: routineMailStore, reminders: reminderStore, deviceSessions, push: pushStore,
       uiEvents, actionPolicies, workGrants, taskDispatches: taskDispatchRepository, collaboration: collaborationRepository, collaborationTriggers: collaborationTriggerStore,
       projection, rsiClaims: rsiProposalClaims, ...(globalBudgetLedger ? { globalBudget: globalBudgetLedger } : {}), personUsage: personUsageStore,
       personalMemories: personalMemoryStore, memoryProposals: memoryProposalQueue, memoryUsage: memoryUsageStore,
@@ -819,6 +824,7 @@ try {
     actionPolicies,
     workGrants,
     routines: routineStore,
+    routineMail: routineMailStore,
     ...(feishuLife ? { feishuLife } : {}),
     ...(process.env.AEEIS_THREAD_CONTEXT_BUDGET_BYTES !== undefined ? { threadContextBudgetBytes: Number(process.env.AEEIS_THREAD_CONTEXT_BUDGET_BYTES) } : {}),
     ...(process.env.AEEIS_MAX_SSE_CONNECTIONS ? { maxSseConnections: Number(process.env.AEEIS_MAX_SSE_CONNECTIONS) } : {}),
@@ -1183,6 +1189,14 @@ try {
     trackBackground(work);
   }, routineIntervalMs) : undefined;
   routinePumpTimer?.unref();
+  // Routine reports by mail, for the routines whose owner asked for it.
+  let routineMailWork: Promise<unknown> | undefined;
+  const routineMailTimer = app.aeeisRoutineMails ? setInterval(() => {
+    if (closing || routineMailWork) return;
+    routineMailWork = app.aeeisRoutineMails!.pump().catch(error => console.error('AEEIS routine mail pump failed', error instanceof Error ? error.message : error)).finally(() => { routineMailWork = undefined; });
+    trackBackground(routineMailWork as Promise<void>);
+  }, 30_000) : undefined;
+  routineMailTimer?.unref();
   // Bots catch up after a restart, finish open handoffs, and hand twice-failed work to someone else.
   const botIntervalMs = Number(process.env.AEEIS_BOT_SWEEP_INTERVAL_MS ?? 30_000);
   if (!Number.isFinite(botIntervalMs) || (botIntervalMs !== 0 && botIntervalMs < 5000)) throw new Error('AEEIS_BOT_SWEEP_INTERVAL_MS must be 0 or at least 5000 milliseconds');
@@ -1272,11 +1286,11 @@ try {
     // persist before the process exits (compose stop_grace_period covers it).
     const drainMs = Number(process.env.AEEIS_SHUTDOWN_DRAIN_MS ?? 240_000);
     if (engine && !(await engine.drain(Number.isFinite(drainMs) && drainMs > 0 ? drainMs : 240_000))) console.error('AEEIS: shutdown drain timed out; in-flight runs will be recovered on boot');
-    clearInterval(sandboxReaper); clearInterval(memberRemovalTimer); clearInterval(projectionPump); clearInterval(digestTimer); clearInterval(boardTimer); clearInterval(noticeTimer); clearInterval(proposalTimer); clearInterval(pushTimer); clearInterval(collaborationTriggerPumpTimer); if (rsiProposalPumpTimer) clearInterval(rsiProposalPumpTimer); if (rsiAutomationTimer) clearInterval(rsiAutomationTimer); if (taskSchedulerPump) clearInterval(taskSchedulerPump); if (reminderPumpTimer) clearInterval(reminderPumpTimer); if (routinePumpTimer) clearInterval(routinePumpTimer); if (botPumpTimer) clearInterval(botPumpTimer); if (knowledgeReindexPump) clearInterval(knowledgeReindexPump);
+    clearInterval(routineMailTimer); clearInterval(sandboxReaper); clearInterval(memberRemovalTimer); clearInterval(projectionPump); clearInterval(digestTimer); clearInterval(boardTimer); clearInterval(noticeTimer); clearInterval(proposalTimer); clearInterval(pushTimer); clearInterval(collaborationTriggerPumpTimer); if (rsiProposalPumpTimer) clearInterval(rsiProposalPumpTimer); if (rsiAutomationTimer) clearInterval(rsiAutomationTimer); if (taskSchedulerPump) clearInterval(taskSchedulerPump); if (reminderPumpTimer) clearInterval(reminderPumpTimer); if (routinePumpTimer) clearInterval(routinePumpTimer); if (botPumpTimer) clearInterval(botPumpTimer); if (knowledgeReindexPump) clearInterval(knowledgeReindexPump);
     // Detach change notifications before draining pumps. A callback already
     // in flight is covered by the pump drains; no callback can start another
     // scan after this point.
-    await unsubscribeRunChanges?.(); await localToolkit?.close(); await app.close(); await app.aeeisBots?.drain(); await Promise.allSettled([...backgroundWork]); await reminderPump.drain(); await rsiProposalPump.drain(); await rsiAutomation?.drain(); await collaborationTriggerPump.drain(); await dispatcher?.close(); await memoryProposalQueue.close?.(); await memoryUsageStore.close?.(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await personalMemoryStore.close?.(); await credentialSetup.close?.(); await memberRemovalStore.close?.(); await memberIndex.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close();
+    await unsubscribeRunChanges?.(); await localToolkit?.close(); await app.close(); await app.aeeisBots?.drain(); await Promise.allSettled([...backgroundWork]); await reminderPump.drain(); await rsiProposalPump.drain(); await rsiAutomation?.drain(); await collaborationTriggerPump.drain(); await dispatcher?.close(); await memoryProposalQueue.close?.(); await memoryUsageStore.close?.(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await personalMemoryStore.close?.(); await credentialSetup.close?.(); await memberRemovalStore.close?.(); await memberIndex.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await routineMailStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close();
   };
   process.once('SIGINT', () => void close()); process.once('SIGTERM', () => void close());
-} catch (error) { await localToolkit?.close(); await dispatcher?.close(); await memoryProposalQueue.close?.(); await memoryUsageStore.close?.(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await personalMemoryStore.close?.(); await credentialSetup.close?.(); await memberIndex.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close(); throw error; }
+} catch (error) { await localToolkit?.close(); await dispatcher?.close(); await memoryProposalQueue.close?.(); await memoryUsageStore.close?.(); await conversationStore.close(); await conversationThreads.close(); await chatSummaryStore.close(); await repository.close(); await domainStore.close(); await sessionEventRepository.close(); await channelNoise.close?.(); await botDialogues.close(); await taskBoardControls.close(); await deviceSessions.close?.(); await uiEvents.close?.(); await tenantMemberStore.close?.(); await personalMemoryStore.close?.(); await credentialSetup.close?.(); await memberIndex.close?.(); await pushStore.close?.(); await taskDispatchRepository.close(); await reminderStore.close(); await brainStore.close(); await skillAuditPool?.end(); await evolutionRepository.close(); await evolutionActivation.close(); await collaborationRepository.close(); await collaborationTriggerStore.close(); await projection.close(); await grantLedger.close(); await globalBudgetLedger?.close(); await agentDirectory.close?.(); await projectSourceCheckpoints.close?.(); await roomMemberships.close(); await ownedBots.close(); await openBotUsage.close?.(); await actionPolicies.close?.(); await workGrants.close?.(); await routineStore.close?.(); await routineMailStore.close?.(); await rsiProposalClaims.close?.(); await runScanCursors.close(); await principalDirectory?.close?.(); await channelIdentityResolver?.close?.(); await databaseSecurity.close(); throw error; }
