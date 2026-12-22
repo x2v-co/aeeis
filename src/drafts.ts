@@ -74,7 +74,8 @@ const COLON_LABEL = new RegExp(`${LINE_START}(?:${LABEL}\\s*(?:[（(][^）)\\n]*
 const NOTE_LABEL = /[ \t]*[（(](?:均为|全部为[^（()）\n]{0,12})?(?:(?:价格)?事实|推断|观点)(?:\s*[＋+、，,/和与]\s*(?:事实|推断|观点))*(?:[，,][^）)\n]*)?[)）]/g;
 const TITLE_LABEL = /^(\s*(?:\*\*)?)(?:标题|小标题|问题式开场)\s*[:：]\s*/gm;
 
-function clean(source: string): string {
+/** Also for a rewritten draft, whose writer may have put a label back. */
+export function tidyDraft(source: string): string {
   let text = source;
   const parts = text.split('\n'), last = parts.reduce((at, line, index) => RULE.test(line) ? index : at, -1);
   if (last >= 0 && REVIEW_ENDING.test(parts.slice(last).join('\n'))) text = parts.slice(0, last).join('\n');
@@ -99,10 +100,10 @@ export function countDrafts(text: string): number { return findSections(text.spl
 export function findDrafts(text: string): Draft[] {
   const lines = text.split('\n');
   return findSections(lines).flatMap(item => {
-    const source = lines.slice(item.start, item.end).join('\n'), body = clean(source);
+    const source = lines.slice(item.start, item.end).join('\n'), body = tidyDraft(source);
     if (!body) return [];
     // An article's title may stand only in its heading; a script's or a post's is a name for the list.
-    const title = item.title && clean(item.title);
+    const title = item.title && tidyDraft(item.title);
     return [{ name: item.name, ...(title ? { title } : {}), text: item.article && title ? `# ${title}\n\n${body}` : body, ...(UNVERIFIED.test(source) ? { unverified: true as const } : {}) }];
   });
 }

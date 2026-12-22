@@ -181,6 +181,7 @@ export interface RemovalTargets {
   openBotUsage?: Partial<PersonPurge>;
   routines?: Partial<PersonPurge>;
   routineMail?: Partial<PersonPurge>;
+  draftChanges?: Partial<PersonPurge>;
   reminders?: Partial<PersonPurge>;
   deviceSessions?: Partial<PersonPurge>;
   push?: Partial<PersonPurge>;
@@ -293,6 +294,7 @@ export function removalSteps(targets: RemovalTargets): RemovalStep[] {
     purge('openBotUsage', 'aeeis_open_bot_usage', 'tenant_id + bot_owner (rows with the person as requester stay)', targets.openBotUsage),
     purge('routines', 'aeeis_routine_deliveries, aeeis_routine_feedback, aeeis_routines', 'tenant_id + owner', targets.routines),
     purge('routineMail', 'aeeis_routine_mail_sent, aeeis_routine_mail', 'tenant_id + owner', targets.routineMail),
+    purge('draftChanges', 'aeeis_draft_changes', 'tenant_id + owner', targets.draftChanges),
     purge('reminders', 'aeeis_reminders', 'tenant_id + owner', targets.reminders),
     purge('deviceSessions', 'aeeis_device_sessions', 'tenant_id + owner', targets.deviceSessions),
     purge('push', 'aeeis_push_subscriptions, aeeis_push_seen', 'tenant_id + owner', targets.push),

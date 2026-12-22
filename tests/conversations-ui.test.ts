@@ -579,7 +579,7 @@ describe('single-entry conversation workbench', () => {
     open.click();
     const box = await vi.waitFor(() => { const found = el('delivery-artifact').querySelector<HTMLElement>('.report-drafts'); expect(found).not.toBeNull(); return found!; });
     expect([...box.querySelectorAll('.report-draft-name')].map(item => item.textContent)).toEqual(['知乎', 'X']);
-    expect([...box.querySelectorAll('.report-draft')].map(item => item.querySelector('.report-draft-caution') !== null)).toEqual([false, true]);
+    expect([...box.querySelectorAll('.report-draft')].map(item => !item.querySelector<HTMLElement>('.report-draft-caution')!.hidden)).toEqual([false, true]);
     // The report itself keeps its labels.
     expect(el('delivery-artifact').querySelector('.delivery-answer')!.textContent).toContain('推断：先拿评测集试');
     const copied: string[] = [];
@@ -593,6 +593,56 @@ describe('single-entry conversation workbench', () => {
     refuse = true; copy(1).click();
     await vi.waitFor(() => expect(box.querySelectorAll('details')[1]!.open).toBe(true));
     expect(copy(1).textContent).toBe('复制');
+  });
+
+  it('has one draft rewritten: the new version is shown and copied, the first one stays', async () => {
+    const view = fixture();
+    view.tasks[0] = { ...view.tasks[0]!, status: 'succeeded', runId, latestRunId: runId } as any;
+    view.messages.push({ id: 'asked', role: 'user', text: '出稿', createdAt: date, route: { status: 'routed', reason: 'new-task', taskIds: ['task_a'], candidateTaskIds: [], focusEffect: 'switch' }, execution: { taskId: 'task_a', runId, state: 'dispatched' },
+      reply: { text: '今天的稿…', artifactId: 'artifact_drafts', truncated: true, drafts: 2 } } as any);
+    const content = '# 出稿包\n\n## 知乎短帖\n\n甲模型同价升级，先拿评测集试。\n\n## X 短帖\n\n乙模型涨价，明天生效，先算一遍成本。';
+    const sent: any[] = [];
+    let refuse = true;
+    const h = harness(view, { handler(url, init) {
+      if (url === `/api/runs/${runId}/draft-changes`) {
+        if (init?.method !== 'POST') return response({ available: true, changes: [{ id: 'change_1', draft: 1, instruction: '短一点', text: '乙模型明天涨价。', createdAt: date }] });
+        sent.push(JSON.parse(String(init.body)));
+        if (refuse) return response({ error: '这次没改出来，原来的都还在，可以再试一次' }, 409);
+        return response({ change: { id: 'change_2', draft: 1, instruction: '加数字', text: '乙模型明天涨价 35%。', added: ['35%'], createdAt: date } }, 201);
+      }
+      if (url === `/api/runs/${runId}`) return response({ id: runId, revision: 1, goal: '出稿', status: 'succeeded', canEdit: true, privacy: 'internal', plans: [], steps: [], events: [], calls: [], context: { sources: [] }, toolReceipts: [], agentReceipts: [],
+        artifacts: [{ id: 'artifact_drafts', taskId: 'node_drafts', title: '出稿包', content, evidenceRefs: [] }] });
+      return undefined;
+    } });
+    start(h.fetch); await ready();
+    (await vi.waitFor(() => { const found = doc().querySelector<HTMLButtonElement>(`[data-reply-drafts="${runId}"]`); expect(found).not.toBeNull(); return found!; })).click();
+    const row = await vi.waitFor(() => { const found = el('delivery-artifact').querySelectorAll<HTMLElement>('.report-draft')[1]; expect(found?.querySelector('form')).toBeTruthy(); return found!; });
+    const versions = () => [...row.querySelectorAll<HTMLButtonElement>('.report-draft-versions button')];
+    const pressed = () => versions().map(item => `${item.textContent}${item.getAttribute('aria-pressed') === 'true' ? '*' : ''}`);
+    expect(pressed()).toEqual(['原稿', '第 1 次改*']);
+    expect(row.querySelector('.report-draft-asked')!.textContent).toBe('你要的是：短一点');
+    const copied: string[] = [];
+    Object.defineProperty(dom.window.navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { copied.push(text); } } });
+    const copy = row.querySelector<HTMLButtonElement>('[data-copy-draft="1"]')!;
+    copy.click(); await vi.waitFor(() => expect(copied).toEqual(['乙模型明天涨价。']));
+    const field = row.querySelector('textarea')!, send = row.querySelector<HTMLButtonElement>('[data-change-draft="1"]')!, status = row.querySelector('[role="status"]')!;
+    send.click();
+    expect([sent, status.textContent]).toEqual([[], '先写想怎么改。']);
+    // A failed try leaves the words to send again.
+    field.value = '加数字'; send.click();
+    await vi.waitFor(() => expect(status.textContent).toContain('没改出来'));
+    expect([field.value, send.disabled, pressed()]).toEqual(['加数字', false, ['原稿', '第 1 次改*']]);
+    refuse = false; send.click();
+    await vi.waitFor(() => expect(pressed()).toEqual(['原稿', '第 1 次改', '第 2 次改*']));
+    expect(sent.at(-1)).toEqual({ draft: 1, instruction: '加数字', base: 'change_1' });
+    expect(field.value).toBe('');
+    expect(row.querySelector('.report-draft-caution')!.textContent).toBe('原报告里没有：35%。发之前先核对。');
+    versions()[0]!.click();
+    await vi.waitFor(() => expect(pressed()).toEqual(['原稿*', '第 1 次改', '第 2 次改']));
+    expect(row.querySelector<HTMLElement>('.report-draft-caution')!.hidden).toBe(true);
+    copy.click(); await vi.waitFor(() => expect(copied.at(-1)).toBe('乙模型涨价，明天生效，先算一遍成本。'));
+    field.value = '重来'; send.click();
+    await vi.waitFor(() => expect(sent.at(-1)).toEqual({ draft: 1, instruction: '重来' }));
   });
 
   it('opens a finished task on its answer, with how it got there behind one button', async () => {
