@@ -465,10 +465,10 @@ function applyApprovalBudgets(run: AgentRun, input: z.infer<typeof approvalBudge
   event(run, 'plan.budgets_updated', { planVersion: input.planVersion, modelBudget: run.modelBudget ?? null, externalBudget: run.externalBudget ?? null, actor: run.owner, source: 'user', provenanceRef: provenance.id });
 }
 const sourcePromptChars = 6_000;
-/** Planning needs structure and samples; executors can retrieve exact details. */
 function sourceBudget(sources: Source[]): number {
   return sourcePromptChars + backgroundChars(sources);
 }
+/** Planning needs structure and samples; executors can retrieve exact details. */
 function plannerSources(sources: Source[]) {
   return presentedMaterials(sources, [], sourceBudget(sources)).map((preview, index) => {
     const source = sources[index]!, format = materialFormat(source);
