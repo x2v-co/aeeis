@@ -21,8 +21,8 @@ export function reportOutline(text: string, budget: number): string {
     outline = lines.map(line => {
       if (line.length <= size) return line;
       // The link tells whether an item was already reported, so it survives the cut.
-      const link = size >= 100 ? /https?:\/\/[^\s<>()\[\]"'，。；、）】]+/.exec(line)?.[0] : undefined;
-      return `${line.slice(0, size).replace(/https?:\/\/\S*$/, '')}…${link ? ` ${link}` : ''}`;
+      const link = size >= 100 ? /(https?:\/\/[^\s<>()\[\]"'，。；、）】]+)(?:[)>]? ?(（只看过摘要）))?/.exec(line) : undefined;
+      return `${line.slice(0, size).replace(/https?:\/\/\S*$/, '')}…${link ? ` ${link[1]}${link[2] ? ` ${link[2]}` : ''}` : ''}`;
     }).join('\n');
     if (outline.length <= budget) return outline;
   }

@@ -1,4 +1,5 @@
 import type { AgentRun, Step } from './contracts.js';
+import { isEarlierReports } from './earlier-reports.js';
 import { runsUnattended } from './input-requests.js';
 
 /** A routine's report is read later and by someone who did not watch it being made, so what it cites must have been
@@ -13,6 +14,7 @@ export const UNOPENED_MARK = '（只看过摘要）';
 const FETCH = 'web-fetch', SEARCH = 'web-search';
 
 const LINK = /https?:\/\/[^\s<>()\[\]{}"'`|*，。；、：！？（）【】「」《》]+/g;
+const MARKED_LINK = new RegExp(`(${LINK.source})[)>]? ?${UNOPENED_MARK}`, 'g');
 const trimmed = (url: string) => url.replace(/[.,;:!?]+$/, '');
 /** The same page written two ways: scheme, www, a trailing slash, a fragment and tracking parameters do not matter. */
 export function pageKey(link: string): string | undefined {
@@ -55,12 +57,22 @@ function opened(steps: readonly Step[]): Set<string> {
   return keys;
 }
 
+/** Links an earlier report of this routine already marked as unopened: repeating one does not make it a page someone read. */
+function markedBefore(sources: AgentRun['context']['sources']): Map<string, { url: string }> {
+  const marked = new Map<string, { url: string }>();
+  for (const source of sources.filter(isEarlierReports)) for (const [, link] of source.content.matchAll(MARKED_LINK)) {
+    const url = trimmed(link!), key = pageKey(url);
+    if (key) marked.set(key, { url });
+  }
+  return marked;
+}
+
 export interface SourceUse { cited: number; opened: number; unopened: Array<{ url: string; title?: string }> }
 /** The links a text cites: how many were opened anywhere in the Run, and which were only seen in search results.
  * A link that came from neither, such as one the owner gave or one found on an opened page, is only counted. */
-export function sourceUse(run: Pick<AgentRun, 'steps'>, content: string): SourceUse {
+export function sourceUse(run: Pick<AgentRun, 'steps' | 'context'>, content: string): SourceUse {
   const cited = new Set((content.match(LINK) ?? []).flatMap(link => pageKey(link) ?? []));
-  const pages = opened(run.steps), summaries = searched(run.steps);
+  const pages = opened(run.steps), summaries = new Map([...markedBefore(run.context.sources), ...searched(run.steps)]);
   return { cited: cited.size, opened: [...cited].filter(key => pages.has(key)).length,
     unopened: [...cited].flatMap(key => pages.has(key) ? [] : summaries.get(key) ?? []) };
 }
