@@ -490,7 +490,8 @@ export interface AgentRun {
   }>;
   planProvenance?: Array<{ id: string; source: 'user'; actor: string; kind: 'feedback' | 'edit' | 'budget'; basePlanVersion: number; planVersion?: number; planHash?: string; feedback?: string; createdAt: string }>;
   /** One durable schema repair per proposed plan, also used after restart. */
-  plannerRepair?: { rawOutput: string; validationError: string };
+  /** `unlinked`: the plan is valid but its last task says nothing about what it needs. Only links are asked for; the rest is kept from here. */
+  plannerRepair?: { rawOutput: string; validationError: string; unlinked?: { draft: PlanDraft; judgment?: { needed: boolean; reason: string } } };
   /** One corrective reviewer retry: redacted zod issues from the rejected review. */
   /** r62: one independent review of output retained after an early stop (timeout/unknown outcome). */
   stopReview?: 'pending' | 'done';
