@@ -21,6 +21,7 @@ describe('shortening a report', () => {
     const outline = reportOutline(long, 4_000);
     expect(outline.length).toBeLessThanOrEqual(4_000);
     for (let index = 1; index <= 12; index++) { expect(outline).toContain(`## 第 ${index} 节`); expect(outline).toMatch(new RegExp(`https://news.example/${index}(?!\\d)`)); }
+    expect(reportOutline(`${'长'.repeat(900)}[甲](https://a.com/1)（只看过摘要）${'长'.repeat(900)}`, 1_000)).toMatch(/… https:\/\/a\.com\/1 （只看过摘要）$/);
     expect(reportOutline('字\n'.repeat(5_000), 1_000).length).toBeLessThanOrEqual(1_000);
   });
   it('never outgrows its room in a prompt', () => {

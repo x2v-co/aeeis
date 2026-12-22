@@ -16,6 +16,7 @@ import { principalAudience, validatePrincipal, type Ownership } from '../securit
 import { approvalBudgetsSchema, approvePlanSchema, editPlanSchema, revisePlanSchema, decisionSchema, projectPulseArtifactSchema, requestSchema, reviewSchema, normalizeModelJson, validatePlan, websiteBuilderArtifactSchema, fillablePdfArtifactSchema } from './contracts.js';
 import { PLAN_PARALLELISM_EVENT, planParallelism } from './plan-parallelism.js';
 import { backgroundChars, earlierReportsGuidance, earlierReportsOf, earlierReportsPlannerGuidance, isRoutineBackground, ownerFeedbackGuidance, ownerFeedbackOf, ownerFeedbackPlannerGuidance } from './earlier-reports.js';
+import { checksSources, markUnopened, openBeforeCitingGuidance, SOURCE_CHECK, sourceCheckGuidance, sourceCheckNeeded, sourceCheckOf, sourceUse } from './source-check.js';
 import { answeredPlanLinks, defaultPlanLinks, missesPlanLinks, planLinksGuidance, planLinksMissing } from './plan-links.js';
 import { automaticReviewCanClear, directApprovalReason, directPlanDraft, planningDecision, planningRefusal } from './planning-shape.js';
 import { actionRef, approveActionSchema, decideAction, normalizeActionPolicy, withActionDecision, type ActionCandidate, type ActionVerdict } from './action-policy.js';
@@ -1352,6 +1353,21 @@ export class AgentEngine {
   readonly maxDerivationDepth: number;
   private readonly maxRecoverableToolFailures = z.coerce.number().int().nonnegative().parse(process.env.AEEIS_MAX_RECOVERABLE_TOOL_FAILURES ?? 3);
   private readonly maxRunRecoverableToolFailures = z.coerce.number().int().nonnegative().parse(process.env.AEEIS_MAX_RUN_RECOVERABLE_TOOL_FAILURES ?? 8);
+  /** A finished answer that cites pages seen only in search results goes back once, so the step opens them first. Asked only
+   * where pages open without anyone's approval, and only within calls the step and the rest of the Run do not need. */
+  private askToOpenSources(current: AgentRun, live: Step, decision: { title: string; content: string }, maxNodeIterations: number): boolean {
+    const fetch = current.approvedTools?.find(tool => tool.id === 'web-fetch');
+    if (!fetch || decideAction(current.actionPolicy, current.origin, current.executionReview, { kind: 'tool', id: fetch.id, version: fetch.version, capabilities: fetch.capabilities }, { untrusted: externalTextReceived(current) }).decision !== 'allow') return false;
+    // The call after the last page must still be an ordinary one, not the step's forced last call.
+    const inStep = maxNodeIterations - 2 - nodeModelCalls(current, live.taskId).length;
+    const others = current.steps.filter(step => step.taskId !== live.taskId && step.status !== 'succeeded').length;
+    const inRun = current.maxModelCalls - current.calls.length - 5 - 5 * others;
+    const check = sourceCheckNeeded(current, live, decision, Math.min(inStep, inRun));
+    if (!check) return false;
+    live.observations.push({ tool: SOURCE_CHECK, argument: `${check.links.length} links`, result: check });
+    event(current, 'artifact.source_check_requested', { taskId: live.taskId, links: check.links.map(link => link.url.slice(0, 300)) });
+    return true;
+  }
   /** Counts the failure just recorded. Past the allowance the task gets no more tools: its next call must finish with what it
    * has and say what is missing (a partial result), so that a few bad calls do not throw away a whole Run. An allowance
    * of 0 turns recovery off: the first failure ends the Run. */
@@ -3057,7 +3073,8 @@ export class AgentEngine {
     if (!run.resumeModelCallId && !recovery && (step.finalCallId || nodeCalls.length >= limits.maxNodeIterations + (step.timeoutRetried ? 1 : 0) + (step.incompleteRetried ? 1 : 0))) throw new Error('Node final finish call exhausted; retry requires replanning');
     // r79 md: a runtime Unknown: suffix (e.g. added while the Run sat in needs_input/paused) is not dependency content.
     const dependencies = (run.workingMemory ? workingDependencies(run, node) : run.artifacts.filter(a => node.dependsOn.includes(a.taskId))).map(a => ({ ...a, content: stripRuntimeUnknown(a.content) }));
-    const promptObservations = run.workingMemory ? workingObservations(run, node) : step.observations;
+    const sourceCheck = sourceCheckOf(step);
+    const promptObservations = run.workingMemory ? workingObservations(run, node) : step.observations.filter(observation => observation.tool !== SOURCE_CHECK);
     const terminal = !plan.nodes.some(candidate => candidate.dependsOn.includes(node.id));
     const expectedArtifactType = terminal ? run.builtinSkill === 'fillable-pdf/1' ? 'fillable-pdf/1' : usesProjectPulse(run) ? 'project-pulse/1' : usesWebsiteBuilder(run) ? 'website-builder/1' : undefined : undefined;
     // IDs/titles alone are not source evidence. Present bounded, explicitly
@@ -3106,6 +3123,8 @@ export class AgentEngine {
         + (!reason && !recovery && goalInvitesQuestions(run.goal) ? askFirstExecutorGuidance : '')
         + (!recovery && !step.finishRepair && earlierReportsOf(run) ? earlierReportsGuidance : '')
         + (!recovery && !step.finishRepair && ownerFeedbackOf(run) ? ownerFeedbackGuidance : '')
+        + (!reason && !recovery && !step.finishRepair && checksSources(run) ? sourceCheck ? sourceCheckGuidance : openBeforeCitingGuidance : '')
+        + (reason && sourceCheck && !recovery ? '\nsourceCheck.draft is your own finished answer. Return it complete, corrected only where the pages you opened contradict it.' : '')
         + (step.incompleteRetried ? incompleteRetryGuidance(step.incompleteRetried.finishReason) : '')
         + (reason ? '\nFINAL CALL: The execution/evidence allowance is exhausted. Tools, capabilities, delegations and questions are disallowed. Return only a finish decision now using evidence already received. Produce a useful partial answer, explicitly state limited evidence and what remains unverified. Follow the expected artifact schema, using unknowns only for source gaps and limitations for runtime limits. Do not claim exhaustive coverage.' : (legacy ? '\nSource continuations are optional: read only pages relevant to the task within executionBudget. Prefer the supplied full-data CSV statistics over scanning every row. Finish once you have sufficient evidence.' : '\nSource continuations are optional: read only pages relevant to the task within executionBudget. Prefer sources.csvQuery and the supplied full-data CSV statistics over scanning every row. Finish once you have sufficient evidence.'));
     const executorSystem = systemForLimit(proposedLimitReason) + evidenceWritingGuidance + sourceFidelityGuidance + earlierResultsGuidance
@@ -3117,7 +3136,9 @@ export class AgentEngine {
         // Later tasks must receive the write manifest too, even when the task
         // that filled the PDF produced only a plain-text dependency artifact.
         ...(run.pdfOutputs?.length ? { pdfOutputs: run.pdfOutputs.filter(output => observed.has(output.ref)).map(pdfOutputForModel) } : {}),
-        ...(expectedArtifactType ? { expectedArtifactType } : {}), ...(step.finishRepair ? { finishRepair: step.finishRepair } : {}), ...(recovery ? { outputRecovery: redactRunData(recovery) } : {}) };
+        ...(expectedArtifactType ? { expectedArtifactType } : {}), ...(step.finishRepair ? { finishRepair: step.finishRepair } : {}), ...(recovery ? { outputRecovery: redactRunData(recovery) } : {}),
+        // After a refused or limited pass the draft is still the best answer there is to finish from.
+        ...(sourceCheck && !recovery && !step.finishRepair ? { sourceCheck } : {}) };
     const budgetForLimit = (reason: string | undefined, iterations: number) => ({ limits, nodeReads: sourceReadUsage([step]), runReads: runSourceReadUsage(run), remainingModelCalls: Math.min(run.maxModelCalls - run.calls.length, recovery ? recoveryAllowance - recoveryCalls : Math.max(0, limits.maxNodeIterations - iterations)), finalOnly: Boolean(reason) || recovery?.toolsAllowed === false, ...(reason ? { reason } : {}) });
     const executorInput = boundedExecutorInput(executorSystem, { clock: runClock(run), ...input,
       executionBudget: budgetForLimit(proposedLimitReason, nodeCalls.length),
@@ -3558,6 +3579,8 @@ export class AgentEngine {
           delete current.pendingDelegation;
           this.limitAfterFailures(current, live, 'External Agent delegation was refused by the owner action policy');
         }
+      } else if (!limitReason && !recovery && !pendingRepair && !expectedArtifactType && this.askToOpenSources(current, live, decision, limits.maxNodeIterations)) {
+        return;
       } else {
         let contentCheck = { result: 'rejected' as 'ok' | 'fixed' | 'rejected', problems: [] as string[], movedUnknowns: 0, cappedUnknowns: 0, derivedInferences: 0, autoLabeledInferences: 0 };
         let evidenceCheck = { result: 'rejected' as 'ok' | 'fixed' | 'rejected', invalidRefs: [] as string[], missingEvidence: false, droppedClaims: 0, mappedRefs: 0, removedRefs: 0, observedCount: observed.size };
@@ -3795,6 +3818,11 @@ export class AgentEngine {
             if (structured.preview && !matchingReceipts.some(receipt => receipt.capabilitiesUsed.includes('execute'))) throw new Error('Website Builder preview requires an authorized execute-capable Tool Receipt');
             if (structured.artifacts.length > 0 && !matchingReceipts.some(receipt => receipt.capabilitiesUsed.includes('write') || receipt.capabilitiesUsed.includes('execute'))) throw new Error('Website Builder artifacts require an authorized write or execute-capable Tool Receipt');
             if (!matchingReceipts.length && !dependencyEvidence) throw new Error('Website Builder changed files, preview or artifacts require an authorized Tool Receipt or dependency artifact');
+          }
+          if (checksSources(current) && !structured) {
+            const use = sourceUse(current, finishDecision.content);
+            finishDecision.content = markUnopened(finishDecision.content, use.unopened);
+            if (use.cited) event(current, 'artifact.sources_checked', { taskId: node.id, cited: use.cited, opened: use.opened, summaryOnly: use.unopened.length, asked: Boolean(sourceCheckOf(live)) });
           }
           const evidenceRefs = [...new Set([...finishDecision.evidenceRefs, ...structuredEvidenceRefs])];
           const finalLimit = recoveryExhausted ? live.limitReason : limitReason ?? live.limitReason;
@@ -5110,14 +5138,17 @@ function createLimitedNodeArtifact(run: AgentRun, taskId: string, callId: string
   const limitations = [step.limitReason ?? 'Execution allowance exhausted', `Final synthesis failed: ${failure}`];
   let remaining = 24_000;
   const excerpts = step.observations.flatMap(observation => {
-    if (observation.tool.endsWith('.duplicate') || remaining <= 0) return [];
+    if (observation.tool.endsWith('.duplicate') || observation.tool === SOURCE_CHECK || remaining <= 0) return [];
     // Keep titles, URLs and excerpts verbatim as received, with explicit bounds.
     const text = JSON.stringify(canonicalize(observation.result));
     const excerpt = text.slice(0, Math.min(remaining, 6000));
     remaining -= excerpt.length;
     return [`${observation.tool} (${observation.argument}):\n${excerpt}${excerpt.length < text.length ? '\n[Observation excerpt truncated; full result retained in the Run.]' : ''}`];
   });
-  const content = `Partial answer — limited evidence: ${limitations.join('; ')}.\n\nFinal synthesis was unavailable. The following are untrusted observations retained for follow-up; their claims have not been independently verified.\n\n${excerpts.join('\n\n') || 'No tool observations were completed.'}\n\nEvidence references: ${evidenceRefs.join(', ') || 'none'}`;
+  // The step had a finished answer and was only opening its sources: that answer stands, with the links marked.
+  const draft = sourceCheckOf(step)?.draft;
+  const content = draft ? `Partial answer — limited evidence: ${limitations.join('; ').replace(/\s+/g, ' ')}.\n\n${markUnopened(draft.content, sourceUse(run, draft.content).unopened)}`
+    : `Partial answer — limited evidence: ${limitations.join('; ')}.\n\nFinal synthesis was unavailable. The following are untrusted observations retained for follow-up; their claims have not been independently verified.\n\n${excerpts.join('\n\n') || 'No tool observations were completed.'}\n\nEvidence references: ${evidenceRefs.join(', ') || 'none'}`;
   const finish = { type: 'finish', title: node.title, content, evidenceRefs };
   const artifact = { id: id('artifact'), taskId, title: node.title, content, evidenceRefs, partial: true, limitations, hash: digest(finish), createdAt: now() };
   run.artifacts = run.artifacts.filter(artifact => artifact.taskId !== taskId);
