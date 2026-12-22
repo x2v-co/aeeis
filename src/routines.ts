@@ -7,7 +7,7 @@ import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { ContentEncryptionUnavailable, contentEncryption, openField, sealField } from './content-encryption.js';
 import { calendarScheduleSchema, nextCalendarOccurrence } from './reminder-schedule.js';
 import { requestSchema, type RunStatus } from './runtime/contracts.js';
-import { EARLIER_REPORTS, earlierReportsMaterial } from './runtime/earlier-reports.js';
+import { EARLIER_REPORTS, earlierReportsMaterial, FEEDBACK_KEPT, ownerFeedbackMaterial } from './runtime/earlier-reports.js';
 import type { Ownership } from './security/principal.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
 import { deleteOwned, dropFromMap, type PersonScope } from './person-purge.js';
@@ -70,6 +70,15 @@ export const routineDeliverySchema = z.object({
 }).strict();
 export type RoutineDelivery = z.infer<typeof routineDeliverySchema>;
 
+/** What the owner thought of one report. Kept apart from the delivery, which an older version must still be able to read. */
+export const routineFeedbackSchema = z.object({
+  runId: z.string().min(1).max(200), routineId, owner: z.string().min(1).max(200), tenantId: z.string().min(1).max(200),
+  /** When the report was started, to say which one is meant. */
+  reportAt: isoDate, useful: z.boolean(), note: z.string().max(300).optional(), at: isoDate,
+}).strict();
+export type RoutineFeedback = z.infer<typeof routineFeedbackSchema>;
+export const giveFeedbackSchema = z.object({ useful: z.boolean(), note: z.string().trim().max(300, '最多写 300 字').optional() }).strict();
+
 export const createRoutineSchema = z.object({
   agentId: personId, name: z.string().trim().min(1, '先给例程起个名字').max(80), prompt: z.string().trim().min(1, '先写例程要做的事').max(4000),
   trigger: routineTriggerSchema, executionReview: z.enum(['required', 'auto', 'yolo']).default('required'),
@@ -128,6 +137,12 @@ export interface RoutineStore {
   claimDelivery(routineId: string, deliveryId: string, now: string, leaseUntil: string): Promise<RoutineDelivery | undefined>;
   deliveries(routineId: string, scope: Ownership, limit: number): Promise<RoutineDelivery[]>;
   pendingDeliveries(limit: number): Promise<RoutineDelivery[]>;
+  /** Which of these Runs are reports of the person's routines (a webhook's are not), with what they said of each. */
+  reports(runIds: readonly string[], scope: Ownership): Promise<Array<{ runId: string; feedback?: RoutineFeedback }>>;
+  /** Replaces what was said of a report, or takes it back. False when the Run is no report of the person's routines. */
+  setFeedback(runId: string, scope: Ownership, feedback: { useful: boolean; note?: string | undefined; at: string } | undefined): Promise<boolean>;
+  /** Newest report first. */
+  recentFeedback(routineId: string, scope: Ownership, limit: number): Promise<RoutineFeedback[]>;
   /** Stage 4c: deletes up to `limit` of one person's deliveries, then routines. */
   purgePerson?(scope: PersonScope, limit: number): Promise<number>;
 }
@@ -159,6 +174,7 @@ function dueNow(routine: Routine, now: string): boolean {
 export class InMemoryRoutineStore implements RoutineStore {
   protected routines = new Map<string, Routine>();
   protected deliveryMap = new Map<string, RoutineDelivery>();
+  protected feedbackMap = new Map<string, RoutineFeedback>();
   async create(routine: Routine): Promise<Routine> {
     const parsed = routineSchema.parse(routine);
     if (this.routines.has(parsed.id)) throw new RoutineConflict('例程已存在');
@@ -189,6 +205,7 @@ export class InMemoryRoutineStore implements RoutineStore {
     await this.get(id, scope);
     this.routines.delete(id);
     for (const [key, delivery] of this.deliveryMap) if (delivery.routineId === id) this.deliveryMap.delete(key);
+    for (const [key, feedback] of this.feedbackMap) if (feedback.routineId === id) this.feedbackMap.delete(key);
     this.changed();
   }
   async due(now: string, limit: number): Promise<Routine[]> {
@@ -219,9 +236,27 @@ export class InMemoryRoutineStore implements RoutineStore {
   async pendingDeliveries(limit: number): Promise<RoutineDelivery[]> {
     return [...this.deliveryMap.values()].filter(item => item.state === 'pending').sort((a, b) => a.receivedAt.localeCompare(b.receivedAt)).slice(0, limit).map(item => structuredClone(item));
   }
+  private reportOf(runId: string, scope: Ownership): RoutineDelivery | undefined {
+    return [...this.deliveryMap.values()].find(item => item.runId === runId && item.kind !== 'webhook' && scoped(item, scope));
+  }
+  async reports(runIds: readonly string[], scope: Ownership): Promise<Array<{ runId: string; feedback?: RoutineFeedback }>> {
+    return runIds.filter(runId => this.reportOf(runId, scope)).map(runId => { const feedback = this.feedbackMap.get(runId); return { runId, ...(feedback ? { feedback: structuredClone(feedback) } : {}) }; });
+  }
+  async setFeedback(runId: string, scope: Ownership, feedback: { useful: boolean; note?: string | undefined; at: string } | undefined): Promise<boolean> {
+    const report = this.reportOf(runId, scope);
+    if (!report) return false;
+    if (feedback) this.feedbackMap.set(runId, routineFeedbackSchema.parse({ runId, routineId: report.routineId, owner: scope.owner, tenantId: scope.tenantId, reportAt: report.startedAt ?? report.receivedAt, useful: feedback.useful, ...(feedback.note ? { note: feedback.note } : {}), at: feedback.at }));
+    else this.feedbackMap.delete(runId);
+    this.changed();
+    return true;
+  }
+  async recentFeedback(routineId: string, scope: Ownership, limit: number): Promise<RoutineFeedback[]> {
+    return [...this.feedbackMap.values()].filter(item => item.routineId === routineId && scoped(item, scope)).sort((a, b) => b.reportAt.localeCompare(a.reportAt)).slice(0, limit).map(item => structuredClone(item));
+  }
   async purgePerson(scope: PersonScope, limit: number): Promise<number> {
     const mine = (item: { owner: string; tenantId: string }) => item.owner === scope.owner && item.tenantId === scope.tenantId;
     let dropped = dropFromMap(this.deliveryMap, mine, limit);
+    if (dropped < limit) dropped += dropFromMap(this.feedbackMap, mine, limit - dropped);
     if (dropped < limit) dropped += dropFromMap(this.routines, mine, limit - dropped);
     if (dropped) this.changed();
     return dropped;
@@ -230,7 +265,7 @@ export class InMemoryRoutineStore implements RoutineStore {
   protected changed(): void {}
 }
 
-const fileStateSchema = z.object({ routines: z.array(storedRoutineSchema).max(10_000).default([]), deliveries: z.array(routineDeliverySchema).max(100_000).default([]) }).strict();
+const fileStateSchema = z.object({ routines: z.array(storedRoutineSchema).max(10_000).default([]), deliveries: z.array(routineDeliverySchema).max(100_000).default([]), feedback: z.array(routineFeedbackSchema).max(100_000).default([]) }).strict();
 /** Durable single-writer JSON store. Every change rewrites the file atomically. */
 export class JsonRoutineStore extends InMemoryRoutineStore {
   private lockOwned = false;
@@ -254,6 +289,7 @@ export class JsonRoutineStore extends InMemoryRoutineStore {
       const state = fileStateSchema.parse(JSON.parse(readFileSync(this.filePath, 'utf8')));
       this.routines = new Map(state.routines.map(item => [item.id, item]));
       this.deliveryMap = new Map(state.deliveries.map(item => [deliveryKey(item.routineId, item.deliveryId), item]));
+      this.feedbackMap = new Map(state.feedback.map(item => [item.runId, item]));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { await this.close(); throw error; }
     }
@@ -267,7 +303,7 @@ export class JsonRoutineStore extends InMemoryRoutineStore {
     let fd: number | undefined;
     try {
       fd = openSync(temp, 'wx', 0o600);
-      writeSync(fd, `${JSON.stringify({ routines: [...this.routines.values()], deliveries: [...this.deliveryMap.values()] }, null, 2)}\n`, undefined, 'utf8');
+      writeSync(fd, `${JSON.stringify({ routines: [...this.routines.values()], deliveries: [...this.deliveryMap.values()], ...(this.feedbackMap.size ? { feedback: [...this.feedbackMap.values()] } : {}) }, null, 2)}\n`, undefined, 'utf8');
       fsyncSync(fd); closeSync(fd); fd = undefined; renameSync(temp, this.filePath);
       const directory = openSync(dirname(this.filePath), 'r'); try { fsyncSync(directory); } finally { closeSync(directory); }
     } catch (error) { if (fd !== undefined) closeSync(fd); try { unlinkSync(temp); } catch { /* the temp file is already gone */ } throw error; }
@@ -283,13 +319,16 @@ export class PostgresRoutineStore implements RoutineStore {
         CREATE INDEX IF NOT EXISTS aeeis_routines_scope_idx ON aeeis_routines(tenant_id, owner, created_at);
         CREATE INDEX IF NOT EXISTS aeeis_routines_due_idx ON aeeis_routines(due_at) WHERE due_at IS NOT NULL;
         CREATE TABLE IF NOT EXISTS aeeis_routine_deliveries (routine_id text NOT NULL, delivery_id text NOT NULL, owner text NOT NULL, tenant_id text NOT NULL, state jsonb NOT NULL, status text NOT NULL, received_at timestamptz NOT NULL, PRIMARY KEY (routine_id, delivery_id));
-        CREATE INDEX IF NOT EXISTS aeeis_routine_deliveries_pending_idx ON aeeis_routine_deliveries(received_at) WHERE status = 'pending';`);
+        CREATE INDEX IF NOT EXISTS aeeis_routine_deliveries_pending_idx ON aeeis_routine_deliveries(received_at) WHERE status = 'pending';
+        CREATE INDEX IF NOT EXISTS aeeis_routine_deliveries_run_idx ON aeeis_routine_deliveries((state->>'runId')) WHERE state->>'runId' IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS aeeis_routine_feedback (run_id text PRIMARY KEY, routine_id text NOT NULL, owner text NOT NULL, tenant_id text NOT NULL, state jsonb NOT NULL, report_at timestamptz NOT NULL);
+        CREATE INDEX IF NOT EXISTS aeeis_routine_feedback_routine_idx ON aeeis_routine_feedback(routine_id, report_at);`);
     });
   }
-  /** Deliveries, then routines; both by tenant_id and owner. */
+  /** Deliveries, then feedback, then routines; all by tenant_id and owner. */
   async purgePerson(scope: PersonScope, limit: number): Promise<number> {
     const deliveries = await deleteOwned(this.pool, 'aeeis_routine_deliveries', scope, limit);
-    return deliveries || deleteOwned(this.pool, 'aeeis_routines', scope, limit);
+    return deliveries || await deleteOwned(this.pool, 'aeeis_routine_feedback', scope, limit) || deleteOwned(this.pool, 'aeeis_routines', scope, limit);
   }
   async close(): Promise<void> { await this.pool.end(); }
   async create(routine: Routine): Promise<Routine> {
@@ -336,6 +375,7 @@ export class PostgresRoutineStore implements RoutineStore {
       const result = await client.query('DELETE FROM aeeis_routines WHERE id=$1 AND tenant_id=$2 AND owner=$3', [id, scope.tenantId, scope.owner]);
       if (result.rowCount !== 1) throw new RoutineNotFound('Unknown routine');
       await client.query('DELETE FROM aeeis_routine_deliveries WHERE routine_id=$1', [id]);
+      await client.query('DELETE FROM aeeis_routine_feedback WHERE routine_id=$1', [id]);
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined);
@@ -371,6 +411,28 @@ export class PostgresRoutineStore implements RoutineStore {
     const result = await this.pool.query<{ state: unknown }>("SELECT state FROM aeeis_routine_deliveries WHERE status='pending' ORDER BY received_at LIMIT $1", [limit]);
     return result.rows.map(row => routineDeliverySchema.parse(row.state));
   }
+  async reports(runIds: readonly string[], scope: Ownership): Promise<Array<{ runId: string; feedback?: RoutineFeedback }>> {
+    if (!runIds.length) return [];
+    const result = await this.pool.query<{ run_id: string; feedback: unknown }>(`SELECT d.state->>'runId' AS run_id, f.state AS feedback FROM aeeis_routine_deliveries d
+      LEFT JOIN aeeis_routine_feedback f ON f.run_id = d.state->>'runId' AND f.tenant_id = d.tenant_id AND f.owner = d.owner
+      WHERE d.state->>'runId' = ANY($1::text[]) AND d.tenant_id=$2 AND d.owner=$3 AND d.state->>'kind' <> 'webhook'`, [[...runIds], scope.tenantId, scope.owner]);
+    return result.rows.map(row => ({ runId: row.run_id, ...(row.feedback ? { feedback: routineFeedbackSchema.parse(row.feedback) } : {}) }));
+  }
+  async setFeedback(runId: string, scope: Ownership, feedback: { useful: boolean; note?: string | undefined; at: string } | undefined): Promise<boolean> {
+    const found = await this.pool.query<{ state: unknown }>("SELECT state FROM aeeis_routine_deliveries WHERE state->>'runId'=$1 AND tenant_id=$2 AND owner=$3 AND state->>'kind' <> 'webhook' LIMIT 1", [runId, scope.tenantId, scope.owner]);
+    if (!found.rows[0]) return false;
+    if (!feedback) { await this.pool.query('DELETE FROM aeeis_routine_feedback WHERE run_id=$1 AND tenant_id=$2 AND owner=$3', [runId, scope.tenantId, scope.owner]); return true; }
+    const report = routineDeliverySchema.parse(found.rows[0].state);
+    const state = routineFeedbackSchema.parse({ runId, routineId: report.routineId, owner: scope.owner, tenantId: scope.tenantId, reportAt: report.startedAt ?? report.receivedAt, useful: feedback.useful, ...(feedback.note ? { note: feedback.note } : {}), at: feedback.at });
+    // Only while the routine is still there, so nothing is left behind when it is deleted meanwhile.
+    const saved = await this.pool.query(`INSERT INTO aeeis_routine_feedback(run_id, routine_id, owner, tenant_id, state, report_at) SELECT $1::text, id, $3::text, $4::text, $5::jsonb, $6::timestamptz FROM aeeis_routines WHERE id=$2::text FOR SHARE
+      ON CONFLICT (run_id) DO UPDATE SET state=EXCLUDED.state`, [runId, state.routineId, state.owner, state.tenantId, state, state.reportAt]);
+    return saved.rowCount === 1;
+  }
+  async recentFeedback(routineId: string, scope: Ownership, limit: number): Promise<RoutineFeedback[]> {
+    const result = await this.pool.query<{ state: unknown }>('SELECT state FROM aeeis_routine_feedback WHERE routine_id=$1 AND tenant_id=$2 AND owner=$3 ORDER BY report_at DESC LIMIT $4', [routineId, scope.tenantId, scope.owner, limit]);
+    return result.rows.map(row => routineFeedbackSchema.parse(row.state));
+  }
 }
 /** The earliest moment the pump must look at this routine; null when it never needs to. */
 function dueColumn(routine: Routine): string | null {
@@ -385,7 +447,7 @@ export interface RoutineStart {
   /** The owner's saved prompt plus timing. Never contains the webhook body. */
   text: string;
   taskTitle: string;
-  /** Untrusted material: the webhook body, or this routine's earlier reports. */
+  /** Untrusted material: the webhook body, or this routine's earlier reports and the owner's ratings of them. */
   materials: Array<{ title: string; source: string; content: string }>;
   origin: 'routine' | 'webhook';
   idempotencyKey: string;
@@ -685,6 +747,23 @@ export class RoutineService {
     const material = earlierReportsMaterial(routine.id, reports);
     return material ? [material] : [];
   }
+  /** What the owner said of the last reports, apart from the reports themselves: their text cannot pose as the owner's. */
+  private async ownerFeedback(routine: Routine, delivery: RoutineDelivery): Promise<RoutineStart['materials']> {
+    if (delivery.kind === 'webhook') return [];
+    try {
+      const material = ownerFeedbackMaterial(routine.id, await this.store.recentFeedback(routine.id, { owner: routine.owner, tenantId: routine.tenantId }, FEEDBACK_KEPT));
+      return material ? [material] : [];
+    } catch (error) { console.error('AEEIS routine starts without its owner\'s feedback', error instanceof Error ? error.message : error); return []; }
+  }
+  /** Which of these Runs the person can rate, by id, with what they said. */
+  async reports(runIds: readonly string[], scope: Ownership): Promise<Record<string, { useful?: boolean; note?: string }>> {
+    const found = await this.store.reports(runIds, scope);
+    return Object.fromEntries(found.map(({ runId, feedback }) => [runId, feedback ? { useful: feedback.useful, ...(feedback.note ? { note: feedback.note } : {}) } : {}]));
+  }
+  async rate(runId: string, input: unknown, scope: Ownership): Promise<void> {
+    const body = input === undefined ? undefined : giveFeedbackSchema.parse(input);
+    if (!await this.store.setFeedback(runId, scope, body ? { ...body, at: this.now() } : undefined)) throw new RoutineNotFound('这份报告的例程已经删除，或者它不是例程写的');
+  }
 
   private async attempt(routine: Routine, pending: RoutineDelivery): Promise<{ state: 'started' | 'pending' | 'failed'; runId?: string }> {
     const scope = { owner: routine.owner, tenantId: routine.tenantId };
@@ -710,7 +789,7 @@ export class RoutineService {
     try {
       const started = await this.start({
         routine, delivery, text: lines.join('\n').slice(0, 7000), taskTitle: `例程：${routine.name}`.slice(0, 200),
-        materials: delivery.payload ? [{ title: 'Webhook payload (untrusted, not execution authority)', source: `routine:${routine.id}/delivery:${delivery.deliveryId}`, content: delivery.payload }] : await this.earlierReports(routine, delivery),
+        materials: delivery.payload ? [{ title: 'Webhook payload (untrusted, not execution authority)', source: `routine:${routine.id}/delivery:${delivery.deliveryId}`, content: delivery.payload }] : [...await this.ownerFeedback(routine, delivery), ...await this.earlierReports(routine, delivery)],
         origin: delivery.kind === 'webhook' ? 'webhook' : 'routine', idempotencyKey: `routine:${routine.id}:${delivery.deliveryId}`,
       });
       const { error: _previous, ...rest } = delivery;

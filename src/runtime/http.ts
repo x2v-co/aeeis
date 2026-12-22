@@ -2042,6 +2042,24 @@ export function buildApp(options: Options) {
     await routineService().remove(request.params.id, { owner: principal.id, tenantId: principal.tenantId });
     return reply.code(204).send();
   });
+  // What the owner thought of a routine's reports; the routine's next Runs are given it. Only Runs that can be rated come back.
+  app.get<{ Querystring: { runIds?: string } }>('/api/routine-reports', async request => {
+    const principal = principalOf(request);
+    const runIds = z.array(z.string().min(1).max(200)).max(100).parse([...new Set((request.query.runIds ?? '').split(',').filter(Boolean))]);
+    return { reports: routines ? await routines.reports(runIds, { owner: principal.id, tenantId: principal.tenantId }) : {} };
+  });
+  app.put<{ Params: { runId: string } }>('/api/routine-reports/:runId/feedback', async (request, reply) => {
+    const principal = principalOf(request), scope = { owner: principal.id, tenantId: principal.tenantId };
+    const run = await options.repository.get(request.params.runId, scope);
+    if (run.status !== 'succeeded') throw new Conflict('这份报告还没有写完');
+    await routineService().rate(run.id, request.body ?? {}, scope);
+    return reply.code(204).send();
+  });
+  app.delete<{ Params: { runId: string } }>('/api/routine-reports/:runId/feedback', async (request, reply) => {
+    const principal = principalOf(request);
+    await routineService().rate(request.params.runId, undefined, { owner: principal.id, tenantId: principal.tenantId });
+    return reply.code(204).send();
+  });
   app.post<{ Params: { id: string } }>('/api/routines/:id/run', async request => {
     const principal = principalOf(request);
     return routineService().runNow(request.params.id, { owner: principal.id, tenantId: principal.tenantId });
