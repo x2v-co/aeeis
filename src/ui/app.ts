@@ -418,7 +418,7 @@ function eventLabel(type: string): string {
     'external.usage.recorded': '外部用量已记录', 'external.usage_recorded': '外部用量已记录', 'external.budget_stopped': '外部预算已停止',
     'model.usage_recorded': '模型用量已记录',
     'input.requested': '等待补充信息', 'input.received': '已收到补充信息', 'review.requested': '开始独立审核', 'review.completed': '审核完成',
-    'plan.repair_requested': '计划格式修复中', 'plan.revision_requested': '已请求修改计划', 'run.paused': '运行已暂停', 'run.resumed': '运行已继续', 'run.taken_over': '人已接管', 'takeover.tool': '人在 Bot 的工作区里做了一步', 'run.handed_back': '人已交还，Bot 接着做',
+    'plan.repair_requested': '计划修正中', 'plan.links_added': '已补上计划任务之间的先后关系', 'plan.revision_requested': '已请求修改计划', 'run.paused': '运行已暂停', 'run.resumed': '运行已继续', 'run.taken_over': '人已接管', 'takeover.tool': '人在 Bot 的工作区里做了一步', 'run.handed_back': '人已交还，Bot 接着做',
     'run.retry_requested': '已请求重试', 'run.reconciled': '状态已对齐', 'run.interrupted': '运行中断', 'run.cancel.workflow_failed': '取消后台任务失败',
     'run.cancelled_reconcile_requested': '已请求核查取消前的调用', 'run.cancelled_reconcile_failed': '取消前的调用核查失败', 'artifact.created': '产物已生成',
     'model.unknown': '模型结果待核查', 'model.reconciled': '模型结果已核查', 'model.validation_failed': '模型输出校验失败', 'model.budget_stopped': '模型预算已停止',
