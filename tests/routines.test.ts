@@ -12,7 +12,8 @@ import { buildApp } from '../src/runtime/http.js';
 import { decideAction } from '../src/runtime/action-policy.js';
 import type { ModelAdapter } from '../src/runtime/model.js';
 import { InMemoryChannelIdentityResolver } from '../src/security/channel-identity.js';
-import { InMemoryRoutineStore, JsonRoutineStore, MAX_DELIVERY_ATTEMPTS, WEBHOOK_RATE_LIMIT, RoutineService, signRoutineWebhook, type RoutineStart } from '../src/routines.js';
+import { InMemoryRoutineStore, JsonRoutineStore, MAX_DELIVERY_ATTEMPTS, WEBHOOK_RATE_LIMIT, RoutineService, signRoutineWebhook, type RoutineStart, routineRunWorking } from '../src/routines.js';
+import type { RunStatus } from '../src/runtime/contracts.js';
 
 const scope = { owner: 'alice', tenantId: 'team-a' };
 const cleanup: Array<() => Promise<void>> = [];
@@ -106,6 +107,25 @@ describe('scheduled routines', () => {
     // 10-31 was skipped while 10-30 waited; the late start says so.
     expect(f.starts[1]!.text).toContain('错过了 1 次，只补这一次');
     expect((await f.service.get(routine.id, scope)).routine).not.toHaveProperty('pendingMissed');
+  });
+
+  it('writes nothing while a start keeps waiting', async () => {
+    let busy = false;
+    const f = unit({ busy: () => busy });
+    const { routine } = await f.service.create({ agentId: 'writer', name: '早报', prompt: '整理今天的待办', trigger: daily }, scope);
+    f.at('2026-10-29T01:01:00.000Z'); await f.service.pump();
+    busy = true;
+    f.at('2026-10-30T01:01:00.000Z'); await f.service.pump();
+    const revision = (await f.service.get(routine.id, scope)).routine.revision;
+    expect(await f.service.pump()).toMatchObject({ deferred: 1 });
+    expect((await f.service.get(routine.id, scope)).routine.revision).toBe(revision);
+    f.at('2026-10-31T01:01:00.000Z'); await f.service.pump();
+    expect((await f.service.get(routine.id, scope)).routine).toMatchObject({ pendingDueAt: '2026-10-30T01:00:00.000Z', pendingMissed: 1 });
+  });
+
+  it('waits only for a Run that is working, not for one that waits for its owner', () => {
+    const statuses: RunStatus[] = ['queued', 'planning', 'needs_approval', 'running', 'needs_input', 'waiting_external', 'paused', 'reviewing', 'succeeded', 'failed', 'cancelled', 'unknown'];
+    expect(statuses.filter(routineRunWorking)).toEqual(['queued', 'planning', 'running', 'waiting_external', 'reviewing']);
   });
 
   it('does not start while paused and does not owe the paused time', async () => {

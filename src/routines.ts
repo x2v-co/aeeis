@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { ContentEncryptionUnavailable, contentEncryption, openField, sealField } from './content-encryption.js';
 import { calendarScheduleSchema, nextCalendarOccurrence } from './reminder-schedule.js';
-import { requestSchema } from './runtime/contracts.js';
+import { requestSchema, type RunStatus } from './runtime/contracts.js';
 import type { Ownership } from './security/principal.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
 import { deleteOwned, dropFromMap, type PersonScope } from './person-purge.js';
@@ -402,12 +402,20 @@ function newSecret(): string { return randomBytes(32).toString('base64url'); }
 
 export interface RoutineServiceOptions {
   now?: () => string;
-  /** True while the Run still has work ahead. A missing Run counts as finished. */
+  /** True while the Run is working (see routineRunWorking). A missing Run counts as finished. */
   runActive: (runId: string, scope: Ownership) => Promise<boolean>;
   /** Default disabled; production wiring reads AEEIS_ROUTINE_WEBHOOKS_ENABLED. */
   webhooksEnabled?: boolean;
   /** Whether the routine's owner may start anything now (stage 4b). A suspended owner's routines do not fire. */
   ownerActive?: (scope: Ownership) => Promise<boolean>;
+}
+
+/**
+ * Whether a Run in this status keeps its routine's next start waiting. Only work that is going on does. A Run that waits
+ * for its owner (a question, an approval, a pause, a result to check) may wait for weeks, and stays there to be answered.
+ */
+export function routineRunWorking(status: RunStatus): boolean {
+  return ['queued', 'planning', 'running', 'reviewing', 'waiting_external'].includes(status);
 }
 
 /** What a delivery records when its owner is suspended. */
@@ -606,6 +614,8 @@ export class RoutineService {
       if (!owed) return changed;
       if (suspended) { delete current.pendingDueAt; delete current.pendingMissed; return true; }
       if (busy || current.lastRunId !== due.lastRunId) {
+        // This runs on every pass while the Run works: write only when something moved.
+        if (current.pendingDueAt === owed && (current.pendingMissed ?? 0) === skipped) return changed;
         current.pendingDueAt = owed;
         if (skipped) current.pendingMissed = skipped;
         return true;

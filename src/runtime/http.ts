@@ -69,7 +69,7 @@ import { FeishuSignatureError, parseEnvelope, type FeishuDebateIngress } from '.
 import { FeishuChannelIngress, type FeishuLifeRoute } from '../channel-ingress.js';
 import { BotTeam, SIDE_THREAD } from '../bot-team.js';
 import { ChannelMemories } from '../channel-memory.js';
-import { RoutineConflict, RoutineNotFound, RoutineRateLimitError, RoutineService, RoutineSignatureError, type RoutineStore } from '../routines.js';
+import { RoutineConflict, RoutineNotFound, RoutineRateLimitError, RoutineService, RoutineSignatureError, routineRunWorking, type RoutineStore } from '../routines.js';
 import type { HermesDebateIngress } from '../hermes-debate-ingress.js';
 import { collaborationTriggerEventSchema, collaborationTriggerReconcileSchema, CollaborationTriggerNotFound, type CollaborationTriggerService } from '../collaboration-triggers.js';
 import { improvementSignalsForRun } from '../rsi-proposal-pump.js';
@@ -314,7 +314,7 @@ export function buildApp(options: Options) {
       webhooksEnabled: process.env.AEEIS_ROUTINE_WEBHOOKS_ENABLED === '1',
       ownerActive: memberActive,
       runActive: async (runId, scope) => {
-        try { return !['succeeded', 'failed', 'cancelled'].includes((await options.repository.get(runId, scope)).status); }
+        try { return routineRunWorking((await options.repository.get(runId, scope)).status); }
         catch (error) { if (error instanceof NotFound) return false; throw error; }
       },
     })

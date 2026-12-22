@@ -52,12 +52,19 @@ export function goalInvitesQuestions(goal: string): boolean {
   return /先问|问我|问一下我|向我确认|跟我确认|和我确认|与我确认|先确认|缺什么|需要哪些信息|\bask me\b|\bcheck with me\b|\bconfirm with me\b|\bask (?:first|before)\b/i.test(goal);
 }
 
+/** Started by a routine's schedule, its webhook or 「现在做一次」: nobody is expected to be there to answer. */
+export function runsUnattended(run: Pick<AgentRun, 'origin'>): boolean { return run.origin === 'routine' || run.origin === 'webhook'; }
+
 /** r79 chifeng: a general deliverable with no sources, tools or Agents (e.g. a travel guide) proceeds on labelled
  * assumptions instead of stopping at needs_input. Live-data goals, built-in skills, bound tasks and goals that ask to
- * be asked keep the question. At most two questions per task are deferred. */
+ * be asked keep the question; a routine's Run keeps it only for the last three reasons. At most two questions per task are deferred. */
 export function shouldDeferQuestion(run: AgentRun, step: Step, question?: string, missing?: string[]): boolean {
   const { hasSources, hasCapabilities } = inputAvailability(run);
-  if (hasSources || hasCapabilities || run.builtinSkill || run.taskExecution) return false;
+  if (run.builtinSkill || run.taskExecution) return false;
+  // Two routines stopped for weeks on a question nobody saw. Whatever is asked, a routine's Run goes on with what it
+  // has and says what is missing, unless its own text asks to be asked first.
+  if (runsUnattended(run)) return !goalInvitesQuestions(run.goal) && step.observations.filter(observation => observation.tool === 'question.deferred').length < 2;
+  if (hasSources || hasCapabilities) return false;
   if (needsExternalLiveData(run.goal) || unsupportedWeatherNotice(run) || goalInvitesQuestions(run.goal)) return false;
   // Only a preference questionnaire for a goal that already names the deliverable and its constraints (chifeng: place,
   // length, month, travellers; 6 asked details). A vague goal ("写一段介绍") or a request for material keeps waiting.
