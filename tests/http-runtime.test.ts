@@ -90,6 +90,13 @@ describe('AEEIS HTTP boundary', () => {
       for (const token of ['bob', 'outsider']) {
         expect((await app.inject({ url, headers: { authorization: `Bearer ${token}` } })).statusCode).toBe(404);
       }
+      // A partial answer downloads as the answer first, with what was not verified after it; the Run keeps the full text.
+      const raw = 'Partial answer — limited evidence: 湿度没核实.\n\n北京 22℃ [toolkit-receipt:6b29fa498ff9f7b25e89ed42]。\n\nUnknown:\n- Remaining work: unverified or omitted items listed below.\n- 湿度没核实';
+      const partialId = `run_${randomUUID()}`, original = await repo.get(id);
+      await repo.create({ ...original, id: partialId, partial: true, artifacts: [{ ...original.artifacts[0]!, content: raw }] });
+      const cleaned = await app.inject({ url: `/api/runs/${partialId}/artifacts/artifact_1/download`, headers: { authorization: 'Bearer alice' } });
+      expect(cleaned.body).toBe('北京 22℃。\n\n---\n\n## 没核实的内容\n\n- 湿度没核实\n');
+      expect((await repo.get(partialId)).artifacts[0]!.content).toBe(raw);
       expect((await app.inject({ url: `/api/runs/${id}/artifacts/missing/download`, headers: { authorization: 'Bearer alice' } })).statusCode).toBe(404);
     } finally { await app.close(); await repo.close(); }
   });

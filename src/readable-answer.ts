@@ -23,15 +23,27 @@ function leadingSummaryEnd(text: string): number | undefined {
   }
   return;
 }
-const EVIDENCE_GROUP = /[ \t]*[\[【](?:\s*(?:receipt|executor|source|artifact|model|ctx|context|wm_slice|evidence)_[A-Za-z0-9_-]+\s*[,，;；、]?)+\s*[\]】]/g;
+const EVIDENCE_KIND = '(?:receipt|executor|source|artifact|model|ctx|context|wm_slice|evidence)_';
+/** One evidence ID: AEEIS's own, a tool provider's receipt, or an earlier Run's output. */
+const EVIDENCE_ID = `(?:${EVIDENCE_KIND}[A-Za-z0-9_-]+|toolkit-receipt:[A-Za-z0-9_-]+|history:run_[A-Za-z0-9_:#-]+)`;
+/** The same where ordinary words could stand too, such as （source_code）: only an ID with its hex part counts. */
+const EVIDENCE_HEX_ID = `(?:${EVIDENCE_KIND}[0-9a-f]{8}[A-Za-z0-9_-]*|toolkit-receipt:[0-9a-f]{8}[A-Za-z0-9_-]*|history:run_[0-9a-f]{8}[A-Za-z0-9_:#-]*)`;
+const listOf = (id: string) => `${id}(?:[\\s,，;；、]+${id})*[\\s,，;；、]*`;
+const EVIDENCE_BRACKET = `[\\[【]\\s*${listOf(EVIDENCE_ID)}[\\]】]`;
+/** "结论见 [ID] 与 [ID]" would lose its object, so the words point to the details; 意见, 常见 and the like are other words. */
+const EVIDENCE_SEEN = new RegExp(`(?<![意常可罕少偏预再听看])见[ \\t]*${EVIDENCE_BRACKET}(?:[ \\t]*(?:与|和|及|、|，|,)?[ \\t]*${EVIDENCE_BRACKET})*`, 'g');
+/** A line that is only a list of IDs, such as "证据：receipt_…、source_…。" */
+const EVIDENCE_LINE = new RegExp(`^[ \\t]*(?:[-*] )?(?:\\*\\*)?(?:证据|来源|回执|依据|Evidence|Sources?)(?:引用|references?)?(?:\\*\\*)?[ \\t]*[:：](?:\\*\\*)?[ \\t]*${listOf(EVIDENCE_HEX_ID)}(?:[。.][ \\t]*)?$`, 'gim');
+const EVIDENCE_GROUP = new RegExp(`[ \\t]*(?:${EVIDENCE_BRACKET}|[（(]\\s*(?:(?:见|证据|来源|回执)[:：]?\\s*)?${listOf(EVIDENCE_HEX_ID)}[)）])`, 'g');
+const withoutEvidenceIds = (text: string) => text.replace(EVIDENCE_LINE, '').replace(EVIDENCE_SEEN, '见详情').replace(EVIDENCE_GROUP, '');
 const TOKENED_LINK = /https?:\/\/[^\s<>()\[\]"'，。]*[?&](?:_token|token|access_token|sig|signature)=[^\s<>()\[\]"'，。]*/gi;
 
 /** Drops the runtime's partial-answer caveats around the model's answer. When nothing but the caveat is left
  * (the model never wrote an answer), the text is kept as it is, so the gap is not hidden. */
 function withoutCaveats(text: string): { text: string; caveat: boolean } {
   let out = text.replace(RUNTIME_UNKNOWN_SUFFIX, '');
-  const prefix = LIMITED_EVIDENCE_PREFIX.exec(out);
-  if (prefix && !/^Final synthesis was unavailable/.test(out.slice(prefix[0].length))) out = out.slice(prefix[0].length);
+  // A model that revises its answer can copy the line, so it may stand there more than once.
+  for (let prefix = LIMITED_EVIDENCE_PREFIX.exec(out); prefix && !/^Final synthesis was unavailable/.test(out.slice(prefix[0].length)); prefix = LIMITED_EVIDENCE_PREFIX.exec(out)) out = out.slice(prefix[0].length);
   out = out.trim();
   return out && out !== text.trim() ? { text: out, caveat: true } : { text, caveat: false };
 }
@@ -116,8 +128,21 @@ export function readableAnswer(raw: string): { text: string; caveat: boolean } {
     // The block's own failed, skipped or unconfirmed items are what the caveat is for, like the runtime's.
     caveat ||= prose?.open ?? false;
   }
-  out = out.replace(EVIDENCE_GROUP, '').replace(TOKENED_LINK, '（预览链接见详情）').replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
+  out = withoutEvidenceIds(out).replace(TOKENED_LINK, '（预览链接见详情）').replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
   return { text: out || text.replace(TOKENED_LINK, '（预览链接见详情）').trim(), caveat };
+}
+
+/** The file a person downloads: the answer first, then what was left unverified, each point once. The Run keeps the full
+ * text with its evidence IDs. A text with nothing to clean is returned exactly as it is. */
+export function readableDocument(raw: string): string {
+  const { text } = readableAnswer(raw);
+  if (text === raw.trim()) return raw;
+  const suffix = RUNTIME_UNKNOWN_SUFFIX.exec(raw.trim())?.[0] ?? '';
+  const notes = suffix.split('\n').filter(line => line.startsWith('- ') && line !== '- Remaining work: unverified or omitted items listed below.')
+    .map(line => withoutEvidenceIds(line.slice(2)).replace(TOKENED_LINK, '（链接见详情）').trim()).filter(Boolean);
+  // A failed step's note keeps its own list.
+  if (!notes.length || text.includes(suffix.trim())) return `${text}\n`;
+  return `${text}\n\n---\n\n## 没核实的内容\n\n${[...new Set(notes)].map(note => `- ${note}`).join('\n')}\n`;
 }
 
 /** A step that ended without an answer gets a runtime note in its place: no output after a timeout, repair or recovery

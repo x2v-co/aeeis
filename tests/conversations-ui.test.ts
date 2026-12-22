@@ -1835,7 +1835,7 @@ describe('entry bots and group chats', () => {
       if (url === '/api/conversations/conv_research') return response(research);
       if (url === '/api/runs/run_q') return response({ id: 'run_q', revision: 1, goal: '确认发版时间', status: 'succeeded', canEdit: true, privacy: 'internal', plans: [], steps: [], events: [], calls: [],
         context: { sources: [{ id: 'source_1', title: '发版清单', content: '周三晚上发。', source: 'local', hash: 'h' }] },
-        artifacts: [{ id: 'artifact_q', title: '发版时间', content: '定在周三。', evidenceRefs: ['source_1', 'outside_ref'] }] });
+        artifacts: [{ id: 'artifact_q', title: '发版时间', content: 'Partial answer — limited evidence: 只看了清单.\n\n定在周三。[toolkit-receipt:6b29fa498ff9f7b25e89ed42]', evidenceRefs: ['source_1', 'outside_ref'] }] });
       if (url === '/api/rooms/room_team/metrics?days=7') return response({ tasks: { created: 3, done: 1 }, indicators: [
         { key: 'first_reply', unit: 'ms', value: 12_000, samples: 4, ok: true },
         { key: 'blocked_time', unit: 'ms', value: 5 * 3_600_000, samples: 1, ok: false },
@@ -1857,6 +1857,7 @@ describe('entry bots and group chats', () => {
     await vi.waitFor(() => expect(doc().querySelector('#group-transcript [data-read-artifact="run_q"]')).not.toBeNull());
     doc().querySelector<HTMLButtonElement>('#group-transcript [data-read-artifact="run_q"]')!.click();
     await vi.waitFor(() => expect(el('channel-artifact-body').textContent).toContain('定在周三。'));
+    expect(el('channel-artifact-body').textContent).not.toMatch(/Partial answer|toolkit-receipt/);
     expect(h.uiEvents).toContainEqual({ name: 'ui.artifact.view', roomId: 'room_team' });
     const toggle = el('channel-artifact-body').querySelector<HTMLButtonElement>('[data-evidence-toggle]')!;
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
