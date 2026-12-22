@@ -4,8 +4,9 @@ import type { PlanComparison } from '../runtime/graphs.js';
 import { planningDecision, planningRefusal } from '../runtime/planning-shape.js';
 import { conversationTaskOrder, type ConversationMessageSource } from '../conversations.js';
 import { answerArtifact, readableAnswer } from '../readable-answer.js';
+import { findDrafts, type Draft } from '../drafts.js';
 import { planReview } from './plan-review.js';
-import { artifactDownloadLink, releaseArtifactDownloads, renderArtifactMarkdown } from './artifact-markdown.js';
+import { artifactDownloadLink, plainText, releaseArtifactDownloads, renderArtifactMarkdown } from './artifact-markdown.js';
 import { isFillablePdfArtifact, renderFillablePdf } from './fillable-pdf.js';
 /** Mirrors src/runtime/run-credentials.ts: an approval for a saved login carries `credential:<id>`. */
 const CREDENTIAL_REF_PREFIX = 'credential:';
@@ -122,7 +123,7 @@ type ProjectPulseArtifact = {
   unknowns: ProjectPulseItem[];
 };
 interface ConversationTaskView { /** The group it was handed over or proposed in: its Runs use that group's credentials (§7.2). */ roomId?: string; column?: string; autoColumn?: string; id: string; threadId: string; title: string; createdAt?: string; latestRunId?: string; runId?: string; pendingMessageId?: string; priority?: number; status: string; memory?: { originals: number; activeSummaries: number }; pendingApproval?: { planVersion: number; planHash: string; summary: string }; pendingQuestion?: { text: string }; takenOver?: { at: string }; pendingAction?: { kind: 'tool' | 'agent'; ref: string; reason: string; idempotencyKey: string; step?: string }; pendingHumanStep?: HumanStepView; putDown?: true; handoff?: TaskHandoffView; machine?: { state: 'absent' | 'present' | 'released' | 'unknown'; ready: boolean }; execution?: { steps: Array<{ title: string; state: 'done' | 'current' | 'waiting' }>; evidence?: string[] }; failure?: string }
-interface ConversationReply { text: string; artifactId: string; truncated?: true; partial?: true; pullRequest?: { number: number; url: string } }
+interface ConversationReply { text: string; artifactId: string; truncated?: true; partial?: true; drafts?: number; pullRequest?: { number: number; url: string } }
 interface TaskHandoffView { offerId: string; from: string; to: string; toName: string; note?: string; state: 'suggested' | 'negotiating' | 'accepted' | 'declined' | 'blocked'; at: string; reason?: string; receiver?: { conversationId: string; taskId: string } }
 /** One line for a task's handoff to another Bot, in the owner's words. */
 function handoffLine(handoff: TaskHandoffView): string {
@@ -7096,6 +7097,37 @@ function reportRating(runId: string, place: 'chat' | 'run'): HTMLElement {
   if (reportRatings.has(runId)) drawRating(runId); else readRatings(runId);
   return box;
 }
+/** Drafts the reader has opened, kept across redraws of the page. */
+const openDrafts = new Set<string>();
+/** Formatting for editors that take it (公众号, 知乎), plain text for those that do not (X). */
+async function copyDraft(content: HTMLElement): Promise<void> {
+  const text = plainText(content);
+  if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) { await navigator.clipboard.writeText(text); return; }
+  await navigator.clipboard.write([new ClipboardItem({ 'text/html': new Blob([content.innerHTML], { type: 'text/html' }), 'text/plain': new Blob([text], { type: 'text/plain' }) })]);
+}
+/** The posts and scripts in a report, each with its own copy button. What is shown when one is opened is what is copied. */
+function reportDrafts(runId: string, drafts: Draft[]): HTMLElement {
+  const box = element('section', '', 'report-drafts');
+  box.setAttribute('aria-label', '稿件');
+  box.append(element('strong', `稿件 · ${drafts.length}`), element('small', '去掉了「事实」「推断」这类给你看的标注，点开可以先看。'));
+  drafts.forEach((draft, index) => {
+    const key = `${runId}:${index}`, content = renderArtifactMarkdown(draft.text), row = element('div', '', 'report-draft'), fold = element('details');
+    const summary = element('summary');
+    summary.append(element('span', draft.name, 'report-draft-name'), element('small', [draft.title, `${plainText(content).replace(/\s/g, '').length} 字`].filter(Boolean).join(' · ')));
+    fold.open = openDrafts.has(key);
+    fold.addEventListener('toggle', () => { if (fold.open) openDrafts.add(key); else openDrafts.delete(key); });
+    fold.append(summary, content);
+    if (draft.unverified) row.append(element('small', '里面有没核实的内容，发之前先核对。', 'report-draft-caution'));
+    const copy = button('复制', async () => {
+      try { await copyDraft(content); copy.textContent = '已复制'; }
+      catch { fold.open = true; message('浏览器没让复制。稿件已经打开，请手动选中。'); }
+    });
+    copy.type = 'button'; copy.dataset.copyDraft = String(index); copy.setAttribute('aria-label', `复制${draft.name}`);
+    row.prepend(fold, copy);
+    box.append(row);
+  });
+  return box;
+}
 /** A finished task's answer, said by the Bot in the transcript. The whole result, evidence and steps stay in the workbench. */
 function conversationBotReply(answer: ConversationReply, runId: string, title: string): HTMLElement {
   const person = lifePersonId();
@@ -7114,7 +7146,16 @@ function conversationBotReply(answer: ConversationReply, runId: string, title: s
   // The reply is the answer only. How it was made, its evidence and anything left unverified open from here.
   const open = button(answer.partial ? (answer.truncated ? '有些没核实 · 看完整结果 ↗' : '有些没核实 · 详情 ↗') : answer.truncated ? '看完整结果 ↗' : '过程与证据 ↗', async () => openConversationRun(runId));
   open.type = 'button'; open.dataset.replyOpen = runId;
-  actions.append(copy, open);
+  actions.append(copy);
+  if (answer.drafts) {
+    const drafts = button(`${answer.drafts} 篇稿件，逐篇复制 ↗`, async () => {
+      await openConversationRun(runId);
+      document.querySelector('#run-workspace .report-drafts')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    drafts.type = 'button'; drafts.dataset.replyDrafts = runId;
+    actions.append(drafts);
+  }
+  actions.append(open);
   reply.append(actions);
   return reply;
 }
@@ -12264,6 +12305,8 @@ function renderDeliveryArtifact(run: RunView): void {
   if (!readOnlyShare) actions.append(artifactDownloadLink(run.id, artifact, { getToken, onError: message }));
   actions.append(open);
   box.insertBefore(actions, answer);
+  const drafts = readOnlyShare || run.status !== 'succeeded' ? [] : findDrafts(readable.text);
+  if (drafts.length) box.insertBefore(reportDrafts(run.id, drafts), answer);
   if (!readOnlyShare && run.origin === 'routine' && run.status === 'succeeded') answer.after(reportRating(run.id, 'run'));
 }
 

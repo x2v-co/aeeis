@@ -562,6 +562,39 @@ describe('single-entry conversation workbench', () => {
     expect(row('later')!.querySelector('.message-reply-to')!.textContent).toBe('回复：hello');
   });
 
+  it('offers each draft of a report by itself: counted in the chat, copied from the report', async () => {
+    const view = fixture();
+    view.tasks[0] = { ...view.tasks[0]!, status: 'succeeded', runId, latestRunId: runId } as any;
+    view.messages.push({ id: 'asked', role: 'user', text: '出稿', createdAt: date, route: { status: 'routed', reason: 'new-task', taskIds: ['task_a'], candidateTaskIds: [], focusEffect: 'switch' }, execution: { taskId: 'task_a', runId, state: 'dispatched' },
+      reply: { text: '今天的稿…', artifactId: 'artifact_drafts', truncated: true, drafts: 2 } } as any);
+    const content = '# 出稿包\n\n## 知乎短帖\n\n**标题：同价升级改了什么**\n\n推断：先拿评测集试，见[公告](https://example.com/a)。\n\n## X 短帖\n\n乙模型涨价，【未核实】明天生效。 [receipt_abc]\n\n## 核验清单\n- 链接都点过';
+    const h = harness(view, { handler(url) {
+      if (url === `/api/runs/${runId}`) return response({ id: runId, revision: 1, goal: '出稿', status: 'succeeded', canEdit: true, privacy: 'internal', plans: [], steps: [], events: [], calls: [], context: { sources: [] }, toolReceipts: [], agentReceipts: [],
+        artifacts: [{ id: 'artifact_drafts', taskId: 'node_drafts', title: '出稿包', content, evidenceRefs: ['receipt_abc'] }] });
+      return undefined;
+    } });
+    start(h.fetch); await ready();
+    const open = await vi.waitFor(() => { const found = doc().querySelector<HTMLButtonElement>(`[data-reply-drafts="${runId}"]`); expect(found).not.toBeNull(); return found!; });
+    expect(open.textContent).toBe('2 篇稿件，逐篇复制 ↗');
+    open.click();
+    const box = await vi.waitFor(() => { const found = el('delivery-artifact').querySelector<HTMLElement>('.report-drafts'); expect(found).not.toBeNull(); return found!; });
+    expect([...box.querySelectorAll('.report-draft-name')].map(item => item.textContent)).toEqual(['知乎', 'X']);
+    expect([...box.querySelectorAll('.report-draft')].map(item => item.querySelector('.report-draft-caution') !== null)).toEqual([false, true]);
+    // The report itself keeps its labels.
+    expect(el('delivery-artifact').querySelector('.delivery-answer')!.textContent).toContain('推断：先拿评测集试');
+    const copied: string[] = [];
+    let refuse = false;
+    Object.defineProperty(dom.window.navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { if (refuse) throw new Error('refused'); copied.push(text); } } });
+    const copy = (index: number) => box.querySelector<HTMLButtonElement>(`[data-copy-draft="${index}"]`)!;
+    copy(0).click();
+    await vi.waitFor(() => expect(copy(0).textContent).toBe('已复制'));
+    expect(copied).toEqual(['同价升级改了什么\n\n先拿评测集试，见公告 https://example.com/a。']);
+    // A browser that refuses still leaves the text to select.
+    refuse = true; copy(1).click();
+    await vi.waitFor(() => expect(box.querySelectorAll('details')[1]!.open).toBe(true));
+    expect(copy(1).textContent).toBe('复制');
+  });
+
   it('opens a finished task on its answer, with how it got there behind one button', async () => {
     const view = fixture();
     view.tasks[0] = { ...view.tasks[0]!, status: 'succeeded', runId, latestRunId: runId } as any;
