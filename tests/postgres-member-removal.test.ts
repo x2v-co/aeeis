@@ -31,6 +31,7 @@ import { PostgresPushStore } from '../src/push.js';
 import { PostgresReminderStore } from '../src/reminders.js';
 import { PostgresRoomMembershipRepository } from '../src/room-membership.js';
 import { PostgresRoutineStore } from '../src/routines.js';
+import { PostgresDraftChangeStore } from '../src/draft-changes.js';
 import { PostgresRoutineMailStore } from '../src/routine-mail.js';
 import { PostgresRsiProposalClaimStore } from '../src/rsi-proposal-claims.js';
 import { PostgresRunRepository } from '../src/runtime/repository.js';
@@ -65,7 +66,7 @@ async function stores(url: string) {
     runs: new PostgresRunRepository(url), conversations: new PostgresConversationStore(url), conversationThreads: new PostgresConversationThreadIndex(url),
     chatSummaries: new PostgresChatSummaryStore(url), botDialogues: new PostgresBotDialogueStore(url), taskBoard: new PostgresTaskBoardStore(url),
     roomMemberships: new PostgresRoomMembershipRepository(url), sessionEvents: new PostgresSessionEventRepository(url), channelNoise: new PostgresChannelNoiseStore(url),
-    domain: new PostgresAeeisStore(url), ownedBots: new PostgresOwnedBotStore(url), openBotUsage: new PostgresOpenBotUsageStore(url), routines: new PostgresRoutineStore(url), routineMail: new PostgresRoutineMailStore(url),
+    domain: new PostgresAeeisStore(url), ownedBots: new PostgresOwnedBotStore(url), openBotUsage: new PostgresOpenBotUsageStore(url), routines: new PostgresRoutineStore(url), routineMail: new PostgresRoutineMailStore(url), draftChanges: new PostgresDraftChangeStore(url),
     reminders: new PostgresReminderStore(url), deviceSessions: new PostgresDeviceSessionRepository(url), push: new PostgresPushStore(url), uiEvents: new PostgresUiEventCountStore(url),
     actionPolicies: new PostgresActionPolicyStore(url), workGrants: new PostgresWorkGrantStore(url), taskDispatches: new PostgresTaskDispatchRepository(url),
     collaboration: new PostgresCollaborationRepository(url), collaborationTriggers: new PostgresCollaborationTriggerStore(url), projection: new PostgresProjectionOutbox(url),

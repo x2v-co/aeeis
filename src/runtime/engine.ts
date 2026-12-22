@@ -1433,9 +1433,18 @@ export class AgentEngine {
     });
   }
 
+  /** One rewrite of a report's draft. A long article needs far more room than a chat reply. */
+  async rewriteDraft(request: Pick<ModelRequest, 'system' | 'input'> & { idempotencyKey: string; privacy: AgentRun['privacy'] }, scope: Ownership): Promise<unknown> {
+    return this.budgetedOwnerCall(`aeeis:draft-change:${request.idempotencyKey}`, scope, { act: '改稿', thing: '新的一版' }, async adapter => {
+      const response = await adapter.complete({ system: request.system, input: request.input, idempotencyKey: request.idempotencyKey, allowTextOutput: true, disableRetries: true, timeoutMs: 180_000,
+        maxTokens: Math.min(12_000, adapter.requestDefaults?.().maxTokens ?? 12_000) });
+      return { value: response.value, ...(response.usage ? { usage: response.usage } : {}) };
+    }, request.privacy);
+  }
+
   /** Reserve the global budget, make one owner-level model call, settle what it reported. */
-  private async budgetedOwnerCall<T>(budgetKey: string, scope: Ownership, words: { act: string; thing: string }, call: (adapter: ModelAdapter) => Promise<{ value: T; usage?: ModelResponse['usage'] }>): Promise<T> {
-    const resolution = this.defaultModel ? { adapter: this.defaultModel } : this.resolver ? await this.resolver.resolve({ capability: 'agent', privacy: 'internal' }) : undefined;
+  private async budgetedOwnerCall<T>(budgetKey: string, scope: Ownership, words: { act: string; thing: string }, call: (adapter: ModelAdapter) => Promise<{ value: T; usage?: ModelResponse['usage'] }>, privacy: AgentRun['privacy'] = 'internal'): Promise<T> {
+    const resolution = this.defaultModel ? { adapter: this.defaultModel } : this.resolver ? await this.resolver.resolve({ capability: 'agent', privacy }) : undefined;
     const adapter = resolution?.adapter;
     if (!adapter) throw new Conflict('模型尚未就绪');
     await this.reservePerson(scope, budgetKey);

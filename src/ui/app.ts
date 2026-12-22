@@ -7097,36 +7097,93 @@ function reportRating(runId: string, place: 'chat' | 'run'): HTMLElement {
   if (reportRatings.has(runId)) drawRating(runId); else readRatings(runId);
   return box;
 }
-/** Drafts the reader has opened, kept across redraws of the page. */
-const openDrafts = new Set<string>();
 /** Formatting for editors that take it (公众号, 知乎), plain text for those that do not (X). */
 async function copyDraft(content: HTMLElement): Promise<void> {
   const text = plainText(content);
   if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) { await navigator.clipboard.writeText(text); return; }
   await navigator.clipboard.write([new ClipboardItem({ 'text/html': new Blob([content.innerHTML], { type: 'text/html' }), 'text/plain': new Blob([text], { type: 'text/plain' }) })]);
 }
-/** The posts and scripts in a report, each with its own copy button. What is shown when one is opened is what is copied. */
-function reportDrafts(runId: string, drafts: Draft[]): HTMLElement {
+interface DraftChangeView { id: string; draft: number; instruction: string; text: string; added?: string[]; createdAt: string }
+/** One box per report, kept across redraws of the page with what is open, shown or half typed in it. */
+const draftBoxes = new Map<string, { box: HTMLElement; source: string }>();
+let draftOwner: string | null = null;
+let draftFocus: HTMLElement | undefined;
+/** The posts and scripts in a report, each with its own copy button. What is shown when one is opened is what is copied.
+ * The owner can have one rewritten: the new version is shown and copied, and the report's own stays one press away. */
+function reportDrafts(runId: string, drafts: Draft[], canChange: boolean): HTMLElement {
+  if (draftOwner !== getToken()) { draftOwner = getToken(); draftBoxes.clear(); }
+  const source = JSON.stringify([drafts, canChange]), kept = draftBoxes.get(runId);
+  if (kept?.source === source) {
+    // As with a rating: a redraw takes the box out of the page for a moment; whoever is writing goes on writing.
+    if (draftFocus && kept.box.contains(draftFocus)) { const field = draftFocus; queueMicrotask(() => { if (field.isConnected && document.activeElement === document.body) field.focus(); }); }
+    return kept.box;
+  }
   const box = element('section', '', 'report-drafts');
   box.setAttribute('aria-label', '稿件');
   box.append(element('strong', `稿件 · ${drafts.length}`), element('small', '去掉了「事实」「推断」这类给你看的标注，点开可以先看。'));
-  drafts.forEach((draft, index) => {
-    const key = `${runId}:${index}`, content = renderArtifactMarkdown(draft.text), row = element('div', '', 'report-draft'), fold = element('details');
-    const summary = element('summary');
-    summary.append(element('span', draft.name, 'report-draft-name'), element('small', [draft.title, `${plainText(content).replace(/\s/g, '').length} 字`].filter(Boolean).join(' · ')));
-    fold.open = openDrafts.has(key);
-    fold.addEventListener('toggle', () => { if (fold.open) openDrafts.add(key); else openDrafts.delete(key); });
-    fold.append(summary, content);
-    if (draft.unverified) row.append(element('small', '里面有没核实的内容，发之前先核对。', 'report-draft-caution'));
-    const copy = button('复制', async () => {
-      try { await copyDraft(content); copy.textContent = '已复制'; }
-      catch { fold.open = true; message('浏览器没让复制。稿件已经打开，请手动选中。'); }
-    });
-    copy.type = 'button'; copy.dataset.copyDraft = String(index); copy.setAttribute('aria-label', `复制${draft.name}`);
-    row.prepend(fold, copy);
-    box.append(row);
-  });
+  const rows = drafts.map((draft, index) => draftRow(runId, draft, index));
+  box.append(...rows.map(item => item.row));
+  draftBoxes.set(runId, { box, source });
+  if (canChange) void api<{ available: boolean; changes: DraftChangeView[] }>(`/runs/${encodeURIComponent(runId)}/draft-changes`)
+    .then(({ available, changes }) => { if (available) rows.forEach((item, index) => item.allowChanges(changes.filter(change => change.draft === index))); })
+    // The drafts can still be read and copied; the next time the page is drawn it asks again.
+    .catch(() => { if (draftBoxes.get(runId)?.box === box) draftBoxes.delete(runId); });
   return box;
+}
+function draftRow(runId: string, draft: Draft, index: number): { row: HTMLElement; allowChanges(changes: DraftChangeView[]): void } {
+  const row = element('div', '', 'report-draft'), fold = element('details'), summary = element('summary');
+  const about = element('small'), body = element('div'), versions = element('div', '', 'report-draft-versions'), asked = element('small', '', 'report-draft-asked');
+  const caution = element('small', '', 'report-draft-caution');
+  let changes: DraftChangeView[] = [], shown: DraftChangeView | undefined, content: HTMLElement = body;
+  summary.append(element('span', draft.name, 'report-draft-name'), about);
+  versions.setAttribute('role', 'group'); versions.setAttribute('aria-label', `${draft.name}的版本`);
+  const copy = button('复制', async () => {
+    try { await copyDraft(content); copy.textContent = '已复制'; }
+    catch { fold.open = true; message('浏览器没让复制。稿件已经打开，请手动选中。'); }
+  });
+  copy.type = 'button'; copy.dataset.copyDraft = String(index); copy.setAttribute('aria-label', `复制${draft.name}`);
+  const show = (change: DraftChangeView | undefined) => {
+    shown = change;
+    content = renderArtifactMarkdown(change?.text ?? draft.text);
+    body.replaceChildren(content);
+    about.textContent = [draft.title, `${plainText(content).replace(/\s/g, '').length} 字`, change ? `第 ${changes.indexOf(change) + 1} 次改` : ''].filter(Boolean).join(' · ');
+    copy.textContent = '复制';
+    const cautions = [change?.added?.length ? `原报告里没有：${change.added.join('、')}。` : '', draft.unverified ? '里面有没核实的内容。' : ''].filter(Boolean);
+    caution.textContent = cautions.length ? `${cautions.join('')}发之前先核对。` : '';
+    caution.hidden = !cautions.length;
+    versions.hidden = !changes.length;
+    asked.textContent = change ? `你要的是：${change.instruction}` : ''; asked.hidden = !change;
+    versions.replaceChildren(...[undefined, ...changes].map((item, at) => {
+      const pick = button(at ? `第 ${at} 次改` : '原稿', async () => { show(item); versions.querySelectorAll('button')[at]?.focus(); });
+      pick.type = 'button'; pick.setAttribute('aria-pressed', String(item === shown));
+      return pick;
+    }));
+  };
+  fold.append(summary, versions, asked, body);
+  row.append(fold, copy, caution);
+  show(undefined);
+  return { row, allowChanges(saved) {
+    changes = saved;
+    show(changes.at(-1));
+    const form = element('form', '', 'report-draft-change'), field = element('textarea'), send = element('button', '改这一篇'), status = element('small');
+    field.rows = 2; field.maxLength = 500; field.placeholder = '想怎么改？比如：短一点，开头先说结论'; field.setAttribute('aria-label', `想怎么改${draft.name}`);
+    field.addEventListener('focus', () => { draftFocus = field; });
+    field.addEventListener('blur', () => { if (field.isConnected && draftFocus === field) draftFocus = undefined; });
+    send.type = 'submit'; send.dataset.changeDraft = String(index); status.setAttribute('role', 'status');
+    form.append(field, send, status);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const instruction = field.value.trim();
+      if (send.disabled) return;
+      if (!instruction) { status.textContent = '先写想怎么改。'; field.focus(); return; }
+      const base = shown?.id;
+      send.disabled = true; field.readOnly = true; status.textContent = '正在改，要等一会儿。原来的会留着。';
+      void api<{ change: DraftChangeView }>(`/runs/${encodeURIComponent(runId)}/draft-changes`, { draft: index, instruction, ...(base ? { base } : {}) }, 'POST')
+        .then(({ change }) => { changes = [...changes, change]; show(change); field.value = ''; status.textContent = '改好了，上面是新的一版。'; }, error => { status.textContent = errorMessage(error); })
+        .finally(() => { send.disabled = false; field.readOnly = false; });
+    });
+    fold.append(form);
+  } };
 }
 /** A finished task's answer, said by the Bot in the transcript. The whole result, evidence and steps stay in the workbench. */
 function conversationBotReply(answer: ConversationReply, runId: string, title: string): HTMLElement {
@@ -12306,7 +12363,7 @@ function renderDeliveryArtifact(run: RunView): void {
   actions.append(open);
   box.insertBefore(actions, answer);
   const drafts = readOnlyShare || run.status !== 'succeeded' ? [] : findDrafts(readable.text);
-  if (drafts.length) box.insertBefore(reportDrafts(run.id, drafts), answer);
+  if (drafts.length) box.insertBefore(reportDrafts(run.id, drafts, run.canEdit === true), answer);
   if (!readOnlyShare && run.origin === 'routine' && run.status === 'succeeded') answer.after(reportRating(run.id, 'run'));
 }
 
