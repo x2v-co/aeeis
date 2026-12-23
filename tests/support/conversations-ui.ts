@@ -24,6 +24,15 @@ afterEach(() => {
   // so without this each test's closed window (about 15 MB) stays in memory until the heap runs out.
   vi.clearAllMocks();
 });
+/** Answers the page's own question (src/ui/ask.ts) and returns what it asked. */
+export async function answerAsk(yes = true, text?: string): Promise<string> {
+  const box = await vi.waitFor(() => { const found = dom.window.document.querySelector<HTMLElement>('.ask'); expect(found, 'a question on the page').not.toBeNull(); return found!; });
+  const asked = box.querySelector('.ask-question')!.textContent!;
+  if (text !== undefined) box.querySelector<HTMLInputElement>('.ask-field')!.value = text;
+  box.querySelector<HTMLButtonElement>(`[data-ask-answer="${yes ? 'yes' : 'no'}"]`)!.click();
+  await vi.waitFor(() => expect(box.isConnected).toBe(false));
+  return asked;
+}
 export const response = (data: unknown, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(data), json: async () => data });
 export const date = '2026-10-21T10:00:00Z';
 export const scope = JSON.stringify(['single-owner-local', 'local', 'owner']);

@@ -772,12 +772,13 @@ describe('workbench takeover', () => {
     const doc = dom.window.document;
     const control = (text: string) => [...doc.querySelectorAll<HTMLButtonElement>('#controls button')].find(button => button.textContent === text);
     await vi.waitFor(() => expect(control('接管')).toBeTruthy());
-    dom.window.confirm = () => false;
+    const answer = async (kind: 'yes' | 'no') => { await vi.waitFor(() => expect(doc.querySelector('.ask')).not.toBeNull()); doc.querySelector<HTMLButtonElement>(`[data-ask-answer="${kind}"]`)!.click(); };
     control('接管')!.click();
+    await answer('no');
     await new Promise(resolve => setTimeout(resolve, 50));
     expect(posts).toHaveLength(0);
-    dom.window.confirm = () => true;
     control('接管')!.click();
+    await answer('yes');
     await vi.waitFor(() => expect(doc.getElementById('handback-note')).not.toBeNull());
     expect(posts[0]).toEqual({ url: `/api/runs/${run.id}/takeover`, body: {} });
     expect(control('继续')).toBeUndefined();

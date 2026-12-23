@@ -1967,3 +1967,14 @@ body.gb.conversation-mode #conversation-messages:not(:empty):not([hidden]) { min
 .live-viewer-unfinished { border: 1px solid var(--border, #e2e8f0); border-left: 3px solid #d97706; border-radius: 6px; padding: 10px 12px; }
 .live-viewer-unfinished[hidden] { display: none; }
 .live-viewer-unfinished p { margin: 0 0 8px; }
+
+/* The page's own questions (src/ui/ask.ts). Under the sign-in gate, over everything else a question can come from. */
+.ask { position: fixed; inset: 0; z-index: 990; display: grid; place-items: center; padding: 16px; background: rgba(23, 23, 23, .32); }
+.ask-panel { box-sizing: border-box; width: min(100%, 440px); max-height: 100%; overflow: auto; display: grid; gap: 14px; margin: 0; padding: 20px; border: 0; border-radius: 16px; background: var(--surface, #fff); box-shadow: 0 16px 50px rgba(23, 23, 23, .16); outline: none; }
+.ask-question { margin: 0; color: var(--ink, #171717); font-size: 15px; font-weight: 400; line-height: 1.6; white-space: pre-line; overflow-wrap: anywhere; }
+/* 16px keeps a phone from zooming in on the box. */
+.ask-field { box-sizing: border-box; width: 100%; margin: 0; font-size: 16px; }
+.ask-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.ask-actions button { width: auto; min-width: 88px; min-height: 40px; margin: 0; }
+.ask-actions button:focus { outline: 2px solid var(--blue, #2563eb); outline-offset: 2px; }
+.ask-actions .ask-danger, .ask-actions .ask-danger:hover { border-color: var(--red, #c62828); background: var(--red, #c62828); color: #fff; }
