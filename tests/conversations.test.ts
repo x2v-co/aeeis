@@ -419,6 +419,9 @@ describe('single-entry conversation routing', () => {
     expect(task(refused.runId).failure).toContain('InvalidSubscription');
     expect(task(refused.runId).failure).toContain('续订或更换密钥');
     expect(task(other.runId)).not.toHaveProperty('failure');
+    const rejected = await f.addTask(entry.id, '出稿', 'execute');
+    await f.repository.mutate(rejected.runId, run => { run.status = 'failed'; run.origin = 'routine'; run.review = { verdict: 'needs_revision', summary: '还差内容', issues: [] }; run.artifacts.push({ id: 'artifact_1', title: '稿子', content: '没改好的稿子', hash: 'a'.repeat(64), evidenceRefs: [] } as never); });
+    expect((await f.fresh(entry.id)).tasks.find((item: any) => item.runId === rejected.runId).failure).toContain('复核没通过');
     expect(JSON.stringify(seen)).not.toContain('SECRET DETAIL');
   });
   it('shows the latest succeeded delivery on this person and keeps it out of the next Run', async () => {

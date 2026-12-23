@@ -9,6 +9,7 @@ import { MailError, type Mailer } from './mail/smtp-mailer.js';
 import { routineMail, type RoutineMailKind } from './mail/report-mail.js';
 import { deleteOwned, type PersonScope } from './person-purge.js';
 import { ROUTINE_OWNER_SUSPENDED, RoutineNotFound, type RoutineService, type RoutineView } from './routines.js';
+import { rejectedReport, rejectionReasons } from './rejected-report.js';
 import { redactRunData } from './runtime/run-debug.js';
 import type { AgentRun } from './runtime/contracts.js';
 import type { Ownership } from './security/principal.js';
@@ -174,11 +175,11 @@ export interface RoutineMailOptions {
   address: (scope: Ownership) => Promise<string | undefined>;
   /** Undefined when the Run is gone. */
   run: (runId: string, scope: Ownership) => Promise<AgentRun | undefined>;
-  /** The finished report as its owner reads it, or undefined when there is none to send. */
+  /** The report as its owner reads it, finished or turned down by its review, or undefined when there is none to send. */
   report: (run: AgentRun) => Promise<string | undefined>;
   now?: () => string;
 }
-interface Letter { key: string; kind: RoutineMailKind; at: string; path: string; text?: () => Promise<string | undefined>; private?: boolean }
+interface Letter { key: string; kind: RoutineMailKind; at: string; path: string; text?: () => Promise<string | undefined>; /** Why the review turned the report down. */ reasons?: string[]; private?: boolean }
 
 export class RoutineMails {
   private readonly now: () => string;
@@ -225,7 +226,7 @@ export class RoutineMails {
         const text = hidden ? undefined : await letter.text?.().catch((error: unknown) => { console.error('AEEIS routine mail goes out without its text', letter.key, error instanceof Error ? error.message : error); return undefined; });
         await this.options.mailer.send(routineMail({
           to, kind: letter.kind, at: letter.at, url: `${this.options.publicAddress}${letter.path}`,
-          ...(hidden ? {} : { name: routine.name }), ...(text ? { text } : {}),
+          ...(hidden ? {} : { name: routine.name }), ...(text ? { text, ...(letter.reasons ? { reasons: letter.reasons } : {}) } : {}),
           ...(routine.trigger.kind === 'schedule' ? { timeZone: routine.trigger.calendar.timeZone } : {}),
         }));
         await this.store.settle(letter.key, scope, { sentAt: this.now() });
@@ -254,7 +255,10 @@ export class RoutineMails {
       const base = { at, path: `/runs/${run.id}`, private: run.privacy === 'private' };
       const plain = (text: string | undefined) => async () => text ? redactRunData({ text, sourceValue: run }, { capFields: false }).text.slice(0, 1000) : undefined;
       if (run.status === 'succeeded') letters.push({ ...base, key: `run:${run.id}:report`, kind: 'report', text: () => this.options.report(run) });
-      else if (run.status === 'failed') letters.push({ ...base, key: `run:${run.id}:failed`, kind: 'failed', text: plain(run.error) });
+      else if (rejectedReport(run)) {
+        const reasons = rejectionReasons(run.review!).map(reason => redactRunData({ text: reason, sourceValue: run }, { capFields: false }).text);
+        letters.push({ ...base, key: `run:${run.id}:failed`, kind: 'rejected', reasons, text: () => this.options.report(run) });
+      } else if (run.status === 'failed') letters.push({ ...base, key: `run:${run.id}:failed`, kind: 'failed', text: plain(run.error) });
       else if ((run.status === 'needs_input' || run.status === 'needs_approval') && now - Date.parse(run.updatedAt) >= WAITING_AFTER_MS) {
         const question = run.status === 'needs_input' ? run.question?.text ?? run.humanStep?.reason : '计划等你批准后才会执行。';
         // A Run may stop twice, on different questions.

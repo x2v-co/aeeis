@@ -1,5 +1,6 @@
 import { runBoardBoundary } from '../task-board-controls.js';
 import { answerArtifact, readableAnswer } from '../readable-answer.js';
+import { rejectedReport } from '../rejected-report.js';
 import { countDrafts } from '../drafts.js';
 export { readableReply } from '../readable-answer.js';
 import { randomUUID } from 'node:crypto';
@@ -308,7 +309,7 @@ const taskRunProjection: RunProjection<TaskRunView> = { name: 'conversation-task
     id: run.id, revision: run.revision, status: run.status, updatedAt: run.updatedAt, boundary: runBoardBoundary(run),
     putDownEndSeq: run.events.reduce((last, item) => PUT_DOWN_ENDS.has(item.type) ? Math.max(last, item.seq) : last, 0),
     memory: taskMemory(run), approval: pendingApproval(run), question: pendingQuestion(run), action: pendingAction(run), humanStep: pendingHumanStep(run),
-    ...(run.takeover && run.status === 'paused' ? { takenOver: { at: run.takeover.at } } : {}), execution: executionView(run), failure: refused ? modelAccountNotice(refused) : undefined,
+    ...(run.takeover && run.status === 'paused' ? { takenOver: { at: run.takeover.at } } : {}), execution: executionView(run), failure: refused ? modelAccountNotice(refused) : rejectedReport(run) ? '写了，但复核没通过。稿子和原因在任务页里，用之前自己核对。' : undefined,
     ...(run.status === 'succeeded' ? { delivery: { ...(summary ? { planSummary: summary } : {}), ...(artifactTitles.length ? { artifactTitles } : {}) } } : {}), reply: runReply(run),
   };
 } };

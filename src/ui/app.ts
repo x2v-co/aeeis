@@ -4,6 +4,7 @@ import type { PlanComparison } from '../runtime/graphs.js';
 import { planningDecision, planningRefusal } from '../runtime/planning-shape.js';
 import { conversationTaskOrder, type ConversationMessageSource } from '../conversations.js';
 import { answerArtifact, readableAnswer } from '../readable-answer.js';
+import { rejectedReport, rejectionReasons } from '../rejected-report.js';
 import { findDrafts, type Draft } from '../drafts.js';
 import { askText, askYes } from './ask.js';
 import { planReview } from './plan-review.js';
@@ -216,6 +217,8 @@ const TOKEN_KEY = 'aeeis.token';
 /** Set while the saved token was dropped as unusable: the 401 that follows must not replace that explanation. */
 let badTokenNotice = false;
 document.body.classList.toggle('shared-run', readOnlyShare);
+/** A plain link opens the workbench over the Run. One to a report its review turned down shows the reasons and the text instead, once. */
+let linkedRunLoaded = false;
 let currentId = linkedRunId ?? (readOnlyShare || linkedThreadId ? '' : localStorage.getItem('aeeis.run') ?? '');
 let entryEpoch = 0;
 document.body.classList.toggle('thread-page', Boolean(linkedThreadId));
@@ -10162,6 +10165,10 @@ async function refresh(background = false): Promise<void> {
   current = { ...run, graphs };
   if (keepGroup) return;
   if (!currentRunOpen) setCurrentRunOpen(true);
+  if (run.id === linkedRunId && !linkedRunLoaded) {
+    linkedRunLoaded = true;
+    if (rejectedReport(run)) { setRunDetailsMode(false); setComputerOpen(false); }
+  }
   render(current); renderExplanation(explanation);
 }
 
@@ -11954,7 +11961,8 @@ function render(run: RunView): void {
   syncAnswerFirst(run);
   const validationEvent = [...run.events].reverse().find(event => event.type === 'run.failed' && event.data?.validation?.issues?.length);
   const validationText = validationEvent?.data?.validation?.issues?.slice(0, 3).map(issue => `${issue.path ?? '$'}：${issue.message ?? '格式不符合要求'}`).join('；');
-  $('run-error').textContent = run.error ? `${run.error}${validationText ? ` · ${validationText}` : ''}` : '';
+  // A report its review turned down says why above its text, in place of the runtime's own line.
+  $('run-error').textContent = rejectedReport(run) ? '' : run.error ? `${run.error}${validationText ? ` · ${validationText}` : ''}` : '';
   const traffic = run.evolutionTraffic ?? [];
   $('evolution-traffic').textContent = traffic.length
     ? `RSI traffic：${traffic.map(item => `${item.target}=${item.selected ? item.candidateId : 'base'} (${item.percentage / 100}% · bucket ${item.bucket})`).join('；')}`
@@ -12291,7 +12299,7 @@ function memoryWritebackForm(run: RunView, artifact: RunView['artifacts'][number
 // A finished task opens on its answer, the way a person replies. How it got there (progress, the computer, usage,
 // metrics, the raw output and its evidence) opens from one button, for this task only.
 let processOpenFor = '';
-function answerFirst(run: RunView): boolean { return run.status === 'succeeded' && run.artifacts.length > 0; }
+function answerFirst(run: RunView): boolean { return (run.status === 'succeeded' && run.artifacts.length > 0) || Boolean(rejectedReport(run)); }
 function syncAnswerFirst(run: RunView): void {
   const detail = $('detail');
   const open = processOpenFor === run.id;
@@ -12392,8 +12400,16 @@ function renderDeliveryArtifact(run: RunView): void {
   if (!readOnlyShare) actions.append(artifactDownloadLink(run.id, artifact, { getToken, onError: message }));
   actions.append(open);
   box.insertBefore(actions, answer);
-  const drafts = readOnlyShare || run.status !== 'succeeded' ? [] : findDrafts(readable.text);
-  if (drafts.length) box.insertBefore(reportDrafts(run.id, drafts, run.canEdit === true), answer);
+  const rejected = rejectedReport(run);
+  if (rejected) {
+    const warning = element('div', '', 'report-rejected'), reasons = element('ul');
+    warning.setAttribute('role', 'note');
+    reasons.append(...rejectionReasons(run.review!).map(reason => element('li', reason)));
+    warning.append(element('strong', '复核没通过'), element('p', '下面是没改好的稿子：先看原因，用之前自己核对。'), reasons);
+    box.insertBefore(warning, actions);
+  }
+  const drafts = readOnlyShare || (run.status !== 'succeeded' && !rejected) ? [] : findDrafts(readable.text);
+  if (drafts.length) box.insertBefore(reportDrafts(run.id, drafts, run.canEdit === true && !rejected), answer);
   if (!readOnlyShare && run.origin === 'routine' && run.status === 'succeeded') answer.after(reportRating(run.id, 'run'));
 }
 

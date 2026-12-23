@@ -8,6 +8,7 @@ import { formatMessage, MailError, type MailMessage } from '../src/mail/smtp-mai
 import { InMemoryRoutineMailStore, JsonRoutineMailStore, MAX_MAIL_ATTEMPTS, PostgresRoutineMailStore, RoutineMails, type RoutineMailStore } from '../src/routine-mail.js';
 import { InMemoryRoutineStore, RoutineService } from '../src/routines.js';
 import { AgentEngine } from '../src/runtime/engine.js';
+import { earlierAnswer } from '../src/runtime/thread-history.js';
 import type { ModelAdapter } from '../src/runtime/model.js';
 import { FileConversationStore } from '../src/adapters/conversation-store.js';
 import { fakeGoogle } from './support/fake-google.js';
@@ -49,6 +50,20 @@ describe('the mail', () => {
     expect(mail.text).toContain(`有用：${url}#useful\n没用：${url}#useless\n2 篇稿件，逐篇复制：${url}#drafts`);
     expect(routineMail({ ...mailInput, text: '今天没有大事。' }).text).not.toContain('#drafts');
     for (const other of [routineMail({ ...mailInput, name: undefined }), routineMail({ ...mailInput, kind: 'failed', text: '模型没有回答' })]) expect(other.text + other.html).not.toMatch(/#useful|#drafts/);
+  });
+  it('puts why the review turned a report down before its text, and asks for no rating', () => {
+    const text = '# 出稿包\n\n## 知乎短帖\n\n先拿自己的评测集试一遍再切。', reasons = ['只有 1 条能用 <img src=x>', '没有日期'];
+    const mail = routineMail({ ...mailInput, kind: 'rejected', text, reasons });
+    expect(mail.subject).toBe('简报复核没通过 · 12月23日');
+    const order = ['简报写了，但复核没通过。', '- 只有 1 条能用', '- 没有日期', '# 出稿包', '#drafts'].map(part => mail.text.indexOf(part));
+    expect(order).toEqual([...order].sort((a, b) => a - b)); expect(order[0]).toBe(0);
+    expect(mail.html.indexOf('复核没通过的原因')).toBeLessThan(mail.html.indexOf('<h1>出稿包'));
+    expect(mail.html).toContain('<li>只有 1 条能用 &lt;img src=x&gt;</li>');
+    expect(mail.text + mail.html).not.toMatch(/#useful|#useless|这份报告有用吗/);
+    // Without the text its reasons are not told either: a private routine, or one that may not be read any more.
+    const bare = routineMail({ ...mailInput, kind: 'rejected', name: undefined, reasons });
+    expect(bare.text).toContain('一个例程写了，但复核没通过。正文和原因请在 AEEIS 里看。');
+    expect(bare.text + bare.html).not.toContain('没有日期');
   });
   it('cuts a very long report and names no private one', () => {
     const long = routineMail({ ...mailInput, text: '长'.repeat(MAX_REPORT_CHARS + 5) });
@@ -108,6 +123,25 @@ describe('sending', () => {
     expect(f.sent[1]!.text).toContain('模型没有回答');
     await f.routines.runNow(f.routine.id, scope); f.run('run_2', 'cancelled');
     expect(await f.mails.pump()).toBe(0);
+  });
+  it('sends the report its review turned down, once, but not work the review never saw', async () => {
+    const f = await setup(); await f.mails.set(f.routine.id, true, scope);
+    const review = { verdict: 'needs_revision' as const, summary: '还差内容', issues: ['上轮问题 1 未修复：只有 1 条有 receipt_ff83e863-9f92-4200-b31b-86a86c65300b 支持'] };
+    const artifacts = [{ id: 'artifact_1', title: '出稿包', content: '稿子', hash: 'a'.repeat(64), evidenceRefs: [] }] as unknown as AgentRun['artifacts'];
+    await f.routines.runNow(f.routine.id, scope); f.run('run_1', 'failed', { origin: 'routine', artifacts, review });
+    expect(await f.mails.pump()).toBe(1);
+    expect(f.sent[0]!.subject).toContain('复核没通过');
+    expect(f.sent[0]!.text).toContain('- 只有 1 条有来源记录支持');
+    expect(f.sent[0]!.text).toContain('报告 run_1');
+    expect(await f.mails.pump()).toBe(0);
+    await f.routines.runNow(f.routine.id, scope); f.run('run_2', 'failed', { origin: 'routine', artifacts, error: '模型没有回答' });
+    await f.mails.pump();
+    expect(f.sent[1]!.subject).toContain('这次没做成');
+    expect(f.sent[1]!.text).not.toContain('报告 run_2');
+    // Private: neither the text nor what the review said about it.
+    await f.routines.runNow(f.routine.id, scope); f.run('run_3', 'failed', { origin: 'routine', artifacts, review, privacy: 'private' });
+    await f.mails.pump();
+    expect(JSON.stringify(f.sent[2])).not.toMatch(/简报|报告 run_3|来源记录/);
   });
   it('tells of a start that failed every try', async () => {
     const f = await setup(); await f.mails.set(f.routine.id, true, scope);
@@ -248,6 +282,17 @@ it('lets a signed-in owner turn it on, and mails the finished report through the
   expect(await app.aeeisRoutineMails!.pump()).toBe(1);
   expect(sent[0]).toMatchObject({ to: 'owner@x2v.co', text: expect.stringContaining('有新价格。') });
   expect(sent[0]!.text).toContain(`${signIn.publicAddress()}/runs/${run.id}`);
+  // One its review turned down reaches its owner too, but no later Run builds on it.
+  const rejected = await engine.create({ goal: '写今天的简报', origin: 'routine' }, 'owner', 'x2v');
+  await repository.mutate(rejected.id, draft => { draft.status = 'failed'; draft.error = 'Independent review requires revision.'; draft.review = { verdict: 'needs_revision', summary: '还差内容', issues: ['只找到 1 条'] };
+    draft.artifacts.push({ id: 'artifact_2', title: '简报', content: '# 明日\n\n没改好的稿子。', hash: 'b'.repeat(64), evidenceRefs: [] } as never); });
+  await routines.addDelivery({ schemaVersion: 'routine-delivery/1', routineId: id, deliveryId: 'schedule:2', owner: 'owner', tenantId: 'x2v', kind: 'schedule', receivedAt: new Date().toISOString(), startedAt: new Date().toISOString(), state: 'started', attempts: 1, runId: rejected.id });
+  expect(await app.aeeisRoutineMails!.pump()).toBe(1);
+  expect(sent[1]!.text).toMatch(/复核没通过[\s\S]*只找到 1 条[\s\S]*没改好的稿子。/);
+  expect(sent[1]!.text).not.toContain('Independent review');
+  const mine = { owner: 'owner', tenantId: 'x2v' };
+  expect(await earlierAnswer(repository, run.id, mine, 'internal', async () => {})).toContain('有新价格。');
+  expect(await earlierAnswer(repository, rejected.id, mine, 'internal', async () => {})).toBeUndefined();
   expect((await call(bob, 'GET', '/routines')).json().mail).toEqual({ to: 'bob@x2v.co', on: {} });
   expect((await call(owner, 'DELETE', `/routines/${id}`)).statusCode).toBe(204);
   expect((await call(owner, 'GET', '/routines')).json().mail.on).toEqual({});
