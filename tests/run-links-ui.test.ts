@@ -370,13 +370,25 @@ describe('run link workbench', () => {
       expect((f.doc.activeElement as HTMLElement).className).toBe('report-drafts');
       expect(f.sent).toEqual([]);
     });
-    it('opens a plain link to a rejected report on the report, not on the workbench over it', async () => {
-      const f = await open('', {}, { status: 'failed', error: 'Independent review requires revision.', review: { verdict: 'needs_revision', summary: '还差内容', issues: ['只有 1 条能用'] } });
-      await vi.waitFor(() => expect(f.doc.querySelector('#delivery-artifact .report-rejected')).toBeTruthy());
+    it.each<[string, Partial<AgentRun>]>([
+      ['a finished', {}],
+      ['a rejected', { status: 'failed', error: 'Independent review requires revision.', review: { verdict: 'needs_revision', summary: '还差内容', issues: ['只有 1 条能用'] } }],
+    ])('opens a plain link to %s report on the report, not on the workbench over it', async (_name, more) => {
+      const f = await open('', {}, more);
+      await vi.waitFor(() => expect(f.doc.querySelector('#delivery-artifact .delivery-answer')).toBeTruthy());
+      expect(Boolean(f.doc.querySelector('.report-rejected'))).toBe(more.status === 'failed');
       expect(f.doc.getElementById('gb-computer')!.hidden).toBe(true);
       expect(f.doc.body.classList.contains('run-details-mode')).toBe(false);
       // Opened again by hand, it stays open.
       f.doc.getElementById('run-details-toggle')!.click();
+      expect(f.doc.getElementById('gb-computer')!.hidden).toBe(false);
+    });
+    it.each<[string, Partial<AgentRun>]>([
+      ['other work', { origin: 'user' }],
+      ['a routine Run without a report', { status: 'failed', error: '模型没有回答', review: undefined } as unknown as Partial<AgentRun>],
+    ])('still opens a link to %s on the workbench', async (_name, more) => {
+      const f = await open('', {}, more);
+      await vi.waitFor(() => expect(f.doc.querySelector('#delivery-artifact')!.childElementCount).toBeGreaterThan(0));
       expect(f.doc.getElementById('gb-computer')!.hidden).toBe(false);
     });
     it('leads a report its review turned down with the reasons, and lets its drafts be copied but not rated or changed', async () => {
