@@ -206,6 +206,8 @@ interface RunExplanation {
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 const shareToken = window.location.pathname.match(/^\/share\/([A-Za-z0-9_-]{43})\/?$/)?.[1];
 const linkedRunId = window.location.pathname.match(/^\/runs\/(run_[a-f0-9-]{36})\/?$/)?.[1];
+/** The buttons in a report's mail link to a part of its page. */
+let linkedReportPart = linkedRunId ? /^#(drafts|useful|useless)$/.exec(window.location.hash)?.[1] : undefined;
 const linkedThreadId = window.location.pathname.match(/^\/threads\/(thread_[a-f0-9-]{36})\/?$/)?.[1];
 const readOnlyShare = Boolean(shareToken);
 // Declared before anything at load can call api() or message(), which read them.
@@ -7052,6 +7054,7 @@ function drawRating(runId: string): void {
     if (document.activeElement !== field && field.dataset.edited !== 'true') field.value = rating.note ?? '';
     box.querySelector('[role="status"]')!.textContent = rating.useful === undefined ? '' : rating.note ? '记下了，下次会照这句话来。' : '记下了，下次会参考。';
   }
+  if (runId === linkedRunId) openLinkedReportPart();
 }
 function reportRating(runId: string, place: 'chat' | 'run'): HTMLElement {
   if (ratingOwner !== getToken()) { ratingOwner = getToken(); reportRatings.clear(); ratingBoxes.clear(); }
@@ -7096,6 +7099,26 @@ function reportRating(runId: string, place: 'chat' | 'run'): HTMLElement {
   ratingBoxes.set(key, box);
   if (reportRatings.has(runId)) drawRating(runId); else readRatings(runId);
   return box;
+}
+/** Goes where a mail's button pointed, once that part is on the page. A rating still takes one press here: opening a link saves nothing. */
+function openLinkedReportPart(): void {
+  if (!linkedReportPart || !linkedRunId) return;
+  const wanted = linkedReportPart;
+  if (wanted === 'drafts') {
+    const box = document.querySelector<HTMLElement>('#delivery-artifact .report-drafts');
+    if (!box) return;
+    box.tabIndex = -1; box.focus({ preventScroll: true });
+    box.scrollIntoView({ block: 'start' });
+  } else {
+    const box = ratingBoxes.get(`run:${linkedRunId}`), rating = reportRatings.get(linkedRunId);
+    if (!box?.isConnected || !rating) return;
+    const choice = box.querySelector<HTMLButtonElement>(`[data-rate="${wanted}"]`)!;
+    // Already chosen: a press would take it back, so nothing is asked.
+    if (rating.useful !== (wanted === 'useful')) { box.querySelector('[role="status"]')!.textContent = `再按一下「${choice.textContent}」就记下。`; choice.focus({ preventScroll: true }); }
+    box.scrollIntoView({ block: 'center' });
+  }
+  linkedReportPart = undefined;
+  window.history.replaceState(null, '', window.location.pathname + window.location.search);
 }
 /** Formatting for editors that take it (公众号, 知乎), plain text for those that do not (X). */
 async function copyDraft(content: HTMLElement): Promise<void> {
@@ -12695,6 +12718,7 @@ async function initialize(): Promise<void> {
     await refresh(); message('');
     await openLinkedRoom();
     openLinkedSettings();
+    openLinkedReportPart();
     const pendingBot = localStorage.getItem(PENDING_BOT);
     if (pendingBot) {
       localStorage.removeItem(PENDING_BOT);
@@ -12725,7 +12749,9 @@ async function initialize(): Promise<void> {
     message(errorMessage(e));
   }
 }
-if (linkedRunId || linkedThreadId || readOnlyShare) { setCurrentRunOpen(true); setRunDetailsMode(true); }
+// Someone sent to the drafts or the rating needs the report itself, which the workbench would cover on a phone.
+if (linkedReportPart) { setCurrentRunOpen(true); setRunDetailsMode(false); setComputerOpen(false); }
+else if (linkedRunId || linkedThreadId || readOnlyShare) { setCurrentRunOpen(true); setRunDetailsMode(true); }
 ($('thread-more') as HTMLButtonElement).addEventListener('click', event => {
   if (threadNextAfter === undefined) return;
   const control = event.currentTarget as HTMLButtonElement; control.disabled = true;
