@@ -18,7 +18,12 @@ beforeAll(async () => {
   source = (await build({ entryPoints: ['src/ui/app.ts'], bundle: true, format: 'iife', target: 'es2022', write: false })).outputFiles![0]!.text;
   [html, css] = await Promise.all([readFile('public/index.html', 'utf8'), readFile('public/style.css', 'utf8')]);
 });
-afterEach(() => dom?.window.close());
+afterEach(() => {
+  dom?.window.close();
+  // Vitest holds every vi.fn() until the worker ends, and a recorded fetch call holds objects of its page,
+  // so without this each test's closed window (about 15 MB) stays in memory until the heap runs out.
+  vi.clearAllMocks();
+});
 export const response = (data: unknown, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(data), json: async () => data });
 export const date = '2026-10-21T10:00:00Z';
 export const scope = JSON.stringify(['single-owner-local', 'local', 'owner']);
