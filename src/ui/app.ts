@@ -217,7 +217,7 @@ const TOKEN_KEY = 'aeeis.token';
 /** Set while the saved token was dropped as unusable: the 401 that follows must not replace that explanation. */
 let badTokenNotice = false;
 document.body.classList.toggle('shared-run', readOnlyShare);
-/** A plain link opens the workbench over the Run. One to a report its review turned down shows the reasons and the text instead, once. */
+/** A plain link opens the workbench over the Run. One to a routine's report, such as the link in its mail, shows the report instead, once. */
 let linkedRunLoaded = false;
 let currentId = linkedRunId ?? (readOnlyShare || linkedThreadId ? '' : localStorage.getItem('aeeis.run') ?? '');
 let entryEpoch = 0;
@@ -10167,7 +10167,7 @@ async function refresh(background = false): Promise<void> {
   if (!currentRunOpen) setCurrentRunOpen(true);
   if (run.id === linkedRunId && !linkedRunLoaded) {
     linkedRunLoaded = true;
-    if (rejectedReport(run)) { setRunDetailsMode(false); setComputerOpen(false); }
+    if (run.origin === 'routine' && answerFirst(run)) { setRunDetailsMode(false); setComputerOpen(false); }
   }
   render(current); renderExplanation(explanation);
 }
