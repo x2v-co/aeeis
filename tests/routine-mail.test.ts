@@ -42,6 +42,14 @@ describe('the mail', () => {
     expect(html).toContain('&lt;script&gt;');
     expect(html).toContain('像素');
   });
+  it('ends a report with buttons to rate it and to its drafts, and leaves them out when there is no report to read', () => {
+    const url = mailInput.url;
+    const mail = routineMail({ ...mailInput, text: '# 出稿包\n\n## 知乎短帖\n\n先拿自己的评测集试一遍再切。\n\n## X 短帖\n\n先按新价格重算一遍成本。' });
+    expect([...mail.html.matchAll(/<a href="([^"]+)" style[^>]*>([^<]+)</g)].map(item => [item[2], item[1]])).toEqual([['有用', `${url}#useful`], ['没用', `${url}#useless`], ['2 篇稿件，逐篇复制', `${url}#drafts`]]);
+    expect(mail.text).toContain(`有用：${url}#useful\n没用：${url}#useless\n2 篇稿件，逐篇复制：${url}#drafts`);
+    expect(routineMail({ ...mailInput, text: '今天没有大事。' }).text).not.toContain('#drafts');
+    for (const other of [routineMail({ ...mailInput, name: undefined }), routineMail({ ...mailInput, kind: 'failed', text: '模型没有回答' })]) expect(other.text + other.html).not.toMatch(/#useful|#drafts/);
+  });
   it('cuts a very long report and names no private one', () => {
     const long = routineMail({ ...mailInput, text: '长'.repeat(MAX_REPORT_CHARS + 5) });
     expect(long.text).toContain('后面还有，完整内容在这里');

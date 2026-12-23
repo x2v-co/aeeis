@@ -326,6 +326,51 @@ describe('run link workbench', () => {
     dom.window.document.getElementById('copy-run-link')!.click();
     await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith(`http://localhost/runs/${run.id}`));
   });
+  describe('from a report mail', () => {
+    async function open(part: string, rating: { useful?: boolean } = {}) {
+      const run = { ...fixture(), status: 'succeeded', origin: 'routine', canEdit: true } as AgentRun;
+      run.artifacts[0]!.content = '# 出稿包\n\n## 知乎短帖\n\n先拿自己的评测集试一遍再切。\n\n## X 短帖\n\n先按新价格重算一遍成本。';
+      const sent: Array<[string, unknown]> = [], scrolled: string[] = [];
+      start(`/runs/${run.id}#${part}`, vi.fn(async (url: string, options: any) => {
+        if (url.startsWith('/api/routine-reports?')) return response({ reports: { [run.id]: rating } });
+        if (url.endsWith('/feedback')) { sent.push([options.method, options.body && JSON.parse(options.body)]); return { ok: true, status: 204, text: async () => '' }; }
+        if (url.endsWith('/draft-changes')) return response({ available: false, changes: [] });
+        if (url.endsWith('/graphs')) return response(sharedRunView(run).graphs);
+        if (url.endsWith('/explanation')) return response(sharedRunView(run).explanation);
+        if (url === '/api/status') return response({ modelConfigured: false, runner: 'unconfigured', mode: 'single-owner-local' });
+        if (url === `/api/runs/${run.id}`) return response(run);
+        if (url.includes('/page?')) return response({ items: [], goals: [] });
+        return response([]);
+      }), undefined, window => { window.HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) { scrolled.push(this.className); }; });
+      const doc = dom.window.document;
+      return { run, sent, scrolled, doc, box: () => doc.querySelector<HTMLElement>('#delivery-artifact .report-rating')! };
+    }
+    it('saves nothing until the rating is pressed on the page', async () => {
+      const f = await open('useless');
+      await vi.waitFor(() => expect(f.scrolled).toContain('report-rating'));
+      expect(f.box().querySelector('[role="status"]')!.textContent).toBe('再按一下「没用」就记下。');
+      expect((f.doc.activeElement as HTMLElement).dataset.rate).toBe('useless');
+      expect(f.sent).toEqual([]);
+      // The report is in view, not the workbench over it, and the address is the plain one again.
+      expect(f.doc.getElementById('gb-computer')!.hidden).toBe(true);
+      expect(dom.window.location.href).toBe(`http://localhost/runs/${f.run.id}`);
+      (f.doc.activeElement as HTMLElement).click();
+      await vi.waitFor(() => expect(f.sent).toEqual([['PUT', { useful: false }]]));
+      await vi.waitFor(() => expect(f.box().querySelector('[role="status"]')!.textContent).toContain('记下了'));
+    });
+    it('does not ask again for a rating already given', async () => {
+      const f = await open('useful', { useful: true });
+      await vi.waitFor(() => expect(f.scrolled).toContain('report-rating'));
+      expect(f.box().querySelector('[role="status"]')!.textContent).toContain('记下了');
+      expect((f.doc.activeElement as HTMLElement).dataset.rate).toBeUndefined();
+    });
+    it('opens at the drafts', async () => {
+      const f = await open('drafts');
+      await vi.waitFor(() => expect(f.scrolled).toContain('report-drafts'));
+      expect((f.doc.activeElement as HTMLElement).className).toBe('report-drafts');
+      expect(f.sent).toEqual([]);
+    });
+  });
   it('keeps a copyable URL visible when clipboard access is unavailable', async () => {
     const run = fixture(), token = 'a'.repeat(43);
     start(`/share/${token}`, vi.fn(async () => response(sharedRunView(run))));
