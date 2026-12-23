@@ -327,8 +327,8 @@ describe('run link workbench', () => {
     await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith(`http://localhost/runs/${run.id}`));
   });
   describe('from a report mail', () => {
-    async function open(part: string, rating: { useful?: boolean } = {}) {
-      const run = { ...fixture(), status: 'succeeded', origin: 'routine', canEdit: true } as AgentRun;
+    async function open(part: string, rating: { useful?: boolean } = {}, more: Partial<AgentRun> = {}) {
+      const run = { ...fixture(), status: 'succeeded', origin: 'routine', canEdit: true, ...more } as AgentRun;
       run.artifacts[0]!.content = '# 出稿包\n\n## 知乎短帖\n\n先拿自己的评测集试一遍再切。\n\n## X 短帖\n\n先按新价格重算一遍成本。';
       const sent: Array<[string, unknown]> = [], scrolled: string[] = [];
       start(`/runs/${run.id}#${part}`, vi.fn(async (url: string, options: any) => {
@@ -369,6 +369,29 @@ describe('run link workbench', () => {
       await vi.waitFor(() => expect(f.scrolled).toContain('report-drafts'));
       expect((f.doc.activeElement as HTMLElement).className).toBe('report-drafts');
       expect(f.sent).toEqual([]);
+    });
+    it('opens a plain link to a rejected report on the report, not on the workbench over it', async () => {
+      const f = await open('', {}, { status: 'failed', error: 'Independent review requires revision.', review: { verdict: 'needs_revision', summary: '还差内容', issues: ['只有 1 条能用'] } });
+      await vi.waitFor(() => expect(f.doc.querySelector('#delivery-artifact .report-rejected')).toBeTruthy());
+      expect(f.doc.getElementById('gb-computer')!.hidden).toBe(true);
+      expect(f.doc.body.classList.contains('run-details-mode')).toBe(false);
+      // Opened again by hand, it stays open.
+      f.doc.getElementById('run-details-toggle')!.click();
+      expect(f.doc.getElementById('gb-computer')!.hidden).toBe(false);
+    });
+    it('leads a report its review turned down with the reasons, and lets its drafts be copied but not rated or changed', async () => {
+      const f = await open('drafts', {}, { status: 'failed', error: 'Independent review requires revision.', review: { verdict: 'needs_revision', summary: '还差内容', issues: ['上轮问题 1 未修复：只有 1 条能用 <b>'] } });
+      await vi.waitFor(() => expect(f.scrolled).toContain('report-drafts'));
+      const box = f.doc.getElementById('delivery-artifact')!, warning = box.querySelector('.report-rejected')!, drafts = box.querySelector('.report-drafts')!;
+      expect(warning.textContent).toContain('复核没通过');
+      expect([...warning.querySelectorAll('li')].map(item => item.textContent)).toEqual(['只有 1 条能用 <b>']);
+      expect(warning.compareDocumentPosition(drafts) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(warning.compareDocumentPosition(box.querySelector('.delivery-answer')!) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(drafts.querySelectorAll('[data-copy-draft]')).toHaveLength(2);
+      expect(box.querySelector('[data-change-draft], .report-rating')).toBeNull();
+      expect(f.doc.getElementById('run-error')!.textContent).toBe('');
+      expect(f.doc.getElementById('detail')!.dataset.answerFirst).toBe('true');
+      expect([...f.doc.querySelectorAll('#controls button')].map(item => item.textContent)).toContain('重试失败步骤');
     });
   });
   it('keeps a copyable URL visible when clipboard access is unavailable', async () => {

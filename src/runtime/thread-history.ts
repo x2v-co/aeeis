@@ -4,6 +4,7 @@ import type { RunRepository } from './repository.js';
 import type { Ownership } from '../security/principal.js';
 import { isOwnedBy, principalAudience } from '../security/principal.js';
 import { answerArtifact, isStandInAnswer, readableDocument } from '../readable-answer.js';
+import { rejectedReport } from '../rejected-report.js';
 import { ThreadConflict } from './threads.js';
 import { capDebugField, redactRunData } from './run-debug.js';
 import { MAX_RENDERED_THREAD_HISTORY_CHARS, renderThreadHistoryInput } from './thread-context.js';
@@ -152,10 +153,10 @@ function isolatedEvidence(run: AgentRun): Set<string> {
 /** What a finished Run answered, for a later Run of the same person that is not on its thread. The same rules as thread
  * history: owner, privacy, access to the goals behind it, no withheld output, no secrets. Undefined when there is no answer
  * that may be passed on; a Run that may not be read throws. */
-export async function earlierAnswer(repository: RunRepository, runId: string, scope: Ownership, privacy: AgentRun['privacy'], authorize: (run: AgentRun, access: ThreadHistoryAccess[]) => Promise<void>): Promise<string | undefined> {
+export async function earlierAnswer(repository: RunRepository, runId: string, scope: Ownership, privacy: AgentRun['privacy'], authorize: (run: AgentRun, access: ThreadHistoryAccess[]) => Promise<void>, options: { /** Also a report its review turned down: for its owner to read, never for a later Run to build on. */ rejected?: boolean } = {}): Promise<string | undefined> {
   const run = await repository.get(runId, scope);
   if (!isOwnedBy(run, scope)) throw new ThreadConflict('An earlier report must belong to the same owner and tenant');
-  if (run.status !== 'succeeded') return undefined;
+  if (run.status !== 'succeeded' && !(options.rejected && rejectedReport(run))) return undefined;
   historyClassification(run, scope, privacy);
   await authorize(run, await threadHistoryAccessProvenance(repository, run, scope));
   const answer = answerArtifact(run.artifacts);

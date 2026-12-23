@@ -1773,6 +1773,10 @@ body.gb.conversation-mode #conversation-status:empty, body.gb.conversation-mode 
 .report-rating button[aria-pressed="true"] { border-color: var(--ink); color: var(--ink); font-weight: 600; }
 .report-rating form { display: flex; flex: 1 1 100%; gap: 6px; margin: 0; max-width: 520px; }
 .report-rating input { flex: 1; min-width: 0; min-height: 28px; margin: 0; padding: 2px 8px; font-size: 13px; }
+.report-rejected { margin: 0 0 16px; padding: 10px 14px; border-left: 4px solid var(--amber, #8a5a12); background: var(--surface, #fafafa); font-size: 14px; line-height: 1.6; }
+.report-rejected p { margin: 2px 0 0; }
+.report-rejected ul { margin: 6px 0 0; padding-left: 1.2em; }
+.report-rejected li { overflow-wrap: anywhere; }
 .report-drafts { display: grid; gap: 6px; margin: 0 0 16px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
 .report-drafts > small, .report-draft small { color: var(--muted); font-size: 12px; }
 .report-draft { position: relative; padding-top: 6px; border-top: 1px solid var(--line); }
