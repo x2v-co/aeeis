@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { projectChannelBoard, taskActionLine, type BoardConversationView } from '../src/channel-task-action.js';
-import { response, date, scope, runId, ownedBot, fixture, runFixture, harness, intervals, start, doc, el, fill, submit, clickText, sendReady, ready, messagePosts, dom, css } from './support/conversations-ui.js';
+import { answerAsk, response, date, scope, runId, ownedBot, fixture, runFixture, harness, intervals, start, doc, el, fill, submit, clickText, sendReady, ready, messagePosts, dom, css } from './support/conversations-ui.js';
 
 describe('single-entry conversation workbench', () => {
   it('routes the old quick composer through the selected OwnedBot conversation', async () => {
@@ -1665,14 +1665,12 @@ describe('single-entry conversation workbench', () => {
     const row = () => doc().querySelector<HTMLElement>('[data-task-id="task_a"]')!;
     expect(row().querySelector('[data-run-cancel]')).not.toBeNull();
     expect(doc().querySelector('[data-task-id="task_b"] [data-run-cancel]')).toBeNull();
-    const asked: string[] = [];
-    dom.window.confirm = (text?: string) => { asked.push(text ?? ''); return false; };
     row().querySelector<HTMLButtonElement>('[data-run-cancel]')!.click();
+    expect(await answerAsk(false)).toContain('发布方案');
     await new Promise(resolve => setTimeout(resolve, 50));
-    expect(asked[0]).toContain('发布方案');
     expect(h.posts.some(post => post.url.endsWith('/cancel'))).toBe(false);
-    dom.window.confirm = () => true;
     row().querySelector<HTMLButtonElement>('[data-run-cancel]')!.click();
+    await answerAsk();
     await vi.waitFor(() => expect(row().querySelector('[data-run-cancel]')).toBeNull());
     expect(h.posts.find(post => post.url === `/api/runs/${waitingId}/cancel`)?.body).toEqual({ reason: '在任务列表里选择了“取消任务”' });
     expect(el('conversation-status').textContent).toContain('已取消「发布方案」');
@@ -1935,12 +1933,12 @@ describe('entry bots and group chats', () => {
     expect(card('evo_one')!.textContent).toContain('新开的 Run 不用这个版本');
     expect(card('evo_one')!.querySelector('[data-upgrade-action]')).toBeNull();
     card('evo_two')!.querySelector<HTMLTextAreaElement>('textarea[data-upgrade-reason]')!.value = '回答变长了';
-    dom.window.confirm = () => false;
     card('evo_two')!.querySelector<HTMLButtonElement>('[data-upgrade-action="rollback"]')!.click();
+    await answerAsk(false);
     await new Promise(resolve => setTimeout(resolve, 50));
     expect(h.posts.some(post => post.url.endsWith('/rollback'))).toBe(false);
-    dom.window.confirm = () => true;
     card('evo_two')!.querySelector<HTMLButtonElement>('[data-upgrade-action="rollback"]')!.click();
+    await answerAsk();
     await vi.waitFor(() => expect(h.posts.find(post => post.url === '/api/evolution/candidates/evo_two/rollback')?.body).toEqual({ reason: '回答变长了' }));
   });
   it('counts what only the browser sees, opens cited evidence in place, and shows the channel\'s indicators in the digest', async () => {
@@ -2216,8 +2214,8 @@ describe('entry bots and group chats', () => {
     el('group-reuse').click();
     expect(el('group-count-live').textContent).toContain('2 / 10');
     expect(el('group-candidates').textContent ?? '').toContain('阿核二');
-    dom.window.confirm = () => true;
     el('bot-profile-remove').click();
+    await answerAsk();
     await vi.waitFor(() => expect(el('chats').textContent).not.toContain('阿核'));
     const deletion = h.fetch.mock.calls.find(call => String(call[0]).startsWith('/api/bots/') && call[1]?.method === 'DELETE');
     expect(deletion?.[1].headers['content-type']).toBeUndefined();
@@ -2452,15 +2450,12 @@ describe('entry bots and group chats', () => {
     const groupRow = [...doc().querySelectorAll<HTMLButtonElement>('#chats .group-row')].find(button => button.textContent?.includes('发布协作'));
     groupRow?.click();
     await vi.waitFor(() => expect(el('entry-presence').textContent).toBe('群聊'));
-    const asked: string[] = [];
-    dom.window.confirm = (text?: string) => { asked.push(text ?? ''); return false; };
     el('chat-archive').click();
-    await Promise.resolve();
-    expect(asked[0]).toContain('归档群聊「发布协作」');
+    expect(await answerAsk(false)).toContain('归档群聊「发布协作」');
     expect(el('group-panel').hidden).toBe(false);
     expect(calls.some(call => call.method === 'PATCH')).toBe(false);
-    dom.window.confirm = () => true;
     el('chat-archive').click();
+    await answerAsk();
     await vi.waitFor(() => expect(el('group-panel').hidden).toBe(true));
     expect(el('chats').textContent ?? '').not.toContain('发布协作');
     expect(el('conversation-focus').textContent).toContain('发布方案');
@@ -3309,19 +3304,20 @@ describe('entry bots and group chats', () => {
     const row = (id: string) => el('routine-list').querySelector<HTMLElement>(`[data-routine-id="${id}"]`)!;
     await vi.waitFor(() => expect(row('routine_1').textContent).toContain('发到邮箱'));
     expect(row('routine_2').textContent).not.toContain('发到邮箱');
-    const confirm = vi.fn(() => false);
-    dom.window.confirm = confirm as never;
+    // A browser that never shows its own pop-ups and answers no: the page asks for itself.
+    const native = vi.fn(() => false);
+    dom.window.confirm = native as never;
     clickText('发到邮箱', row('routine_1'));
-    await vi.waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.stringContaining('louis@example.com')));
+    expect(await answerAsk(false)).toContain('louis@example.com');
     expect(puts).toEqual([]);
-    confirm.mockReturnValue(true);
     await vi.waitFor(() => expect(row('routine_1').querySelector<HTMLButtonElement>('[data-routine-mail]')!.disabled).toBe(false));
     clickText('发到邮箱', row('routine_1'));
+    await answerAsk();
     await vi.waitFor(() => expect(row('routine_1').textContent).toContain('报告会发到 louis@example.com。最近一封没发出去：550 mailbox full'));
     clickText('不再发邮件', row('routine_1'));
     await vi.waitFor(() => expect(row('routine_1').textContent).not.toContain('报告会发到'));
     expect(puts).toEqual([{ on: true }, { on: false }]);
-    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(native).not.toHaveBeenCalled();
   });
 
   it('schedules a routine on several weekdays with a model-call cap and the default tools, and runs a scheduled routine once on request', async () => {
@@ -3531,8 +3527,8 @@ describe('entry bots and group chats', () => {
     await vi.waitFor(() => expect([...doc().querySelectorAll<HTMLButtonElement>('#chats .group-row')].some(button => button.textContent?.includes('发布协作'))).toBe(true));
     [...doc().querySelectorAll<HTMLButtonElement>('#chats .group-row')].find(button => button.textContent?.includes('发布协作'))!.click();
     await vi.waitFor(() => expect(el('entry-presence').textContent).toBe('群聊'));
-    dom.window.confirm = () => true;
     el('chat-archive').click();
+    await answerAsk();
     await vi.waitFor(() => expect(room.status).toBe('archived'));
     await vi.waitFor(() => expect(h.posts.some(post => post.url === '/api/conversations' && post.body?.agentId === 'aeeis')).toBe(true));
     await vi.waitFor(() => expect(dom.window.localStorage.getItem('aeeis.bot')).toBe('aeeis'));
@@ -5154,7 +5150,7 @@ it('uses the authoritative Board column, sends versioned keyboard moves and refr
     if (url === '/api/rooms/room_controls/board-controls') { const body = JSON.parse(request.body); column = body.toColumn; version++; return response({ board: serverBoard() }); }
     return undefined;
   } });
-  start(h.fetch,{ setup: win => { win.prompt = () => '等待设计确认'; } }); await ready();
+  start(h.fetch); await ready();
   await vi.waitFor(() => expect([...doc().querySelectorAll<HTMLButtonElement>('#chats .group-row')].some(button => button.textContent?.includes('可整理任务'))).toBe(true));
   [...doc().querySelectorAll<HTMLButtonElement>('#chats .group-row')].find(button => button.textContent?.includes('可整理任务'))!.click();
   await vi.waitFor(() => expect(el('group-transcript').textContent).toContain('联动任务'));

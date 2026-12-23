@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { response, date, harness, start, doc, el, dom, ownedBot, intervals } from './support/conversations-ui.js';
+import { answerAsk, response, date, harness, start, doc, el, dom, ownedBot, intervals } from './support/conversations-ui.js';
 
 /**
  * Stage 6a-3b (credential vault §10): Settings → 密码与登录 lists my saved logins without ever showing a password, and
@@ -15,7 +15,7 @@ const login = (over: Record<string, unknown> = {}) => ({
 });
 
 interface Call { method: string; url: string; body?: any }
-function open(options: { page?: unknown; confirm?: () => boolean; answer?: (call: Call) => unknown; bots?: Promise<unknown> } = {}) {
+function open(options: { page?: unknown; answer?: (call: Call) => unknown; bots?: Promise<unknown> } = {}) {
   const calls: Call[] = [];
   let listed = [login()];
   const h = harness(undefined, { owned: true, handler: (url: string, init: any) => {
@@ -43,7 +43,7 @@ function open(options: { page?: unknown; confirm?: () => boolean; answer?: (call
     if (call.method === 'PUT') return response(login(call.body.label ? { label: call.body.label } : {}));
     return undefined;
   } });
-  start(h.fetch, { local: { 'aeeis.settings-tab': 'logins' }, setup: window => { window.confirm = vi.fn(options.confirm ?? (() => true)); } });
+  start(h.fetch, { local: { 'aeeis.settings-tab': 'logins' } });
   return { calls, h };
 }
 const panel = () => el('credentials-panel');
@@ -114,19 +114,19 @@ describe('Settings → 密码与登录', () => {
     const form = panel().querySelector<HTMLFormElement>('.credential-add form')!;
     set(form, 'label', 'Linear'); set(form, 'origins', 'https://linear.app/team'); set(form, 'username', 'bot'); set(form, 'password', ` ${SECRET}`);
     send(form);
+    expect(await answerAsk()).toContain('空格');
     await vi.waitFor(() => expect(calls.filter(call => call.method === 'POST')).toHaveLength(2));
-    expect(dom.window.confirm).toHaveBeenCalledTimes(1);
     expect(refused).toBe(1);
     expect(calls.filter(call => call.method === 'POST')[1]!.body).toMatchObject({ origins: ['https://linear.app'], password: ` ${SECRET}`, confirmEdgeSpaces: true });
   });
 
   it('stops at the spaces question when it is turned down', async () => {
-    const { calls } = open({ confirm: () => false, answer: call => call.method === 'POST' ? response({ error: '密码开头或结尾有空格', code: 'edge_spaces' }, 400) : undefined });
+    const { calls } = open({ answer: call => call.method === 'POST' ? response({ error: '密码开头或结尾有空格', code: 'edge_spaces' }, 400) : undefined });
     await listed();
     const form = panel().querySelector<HTMLFormElement>('.credential-add form')!;
     set(form, 'label', 'Linear'); set(form, 'origins', 'linear.app'); set(form, 'username', 'bot'); set(form, 'password', `${SECRET} `);
     send(form);
-    await vi.waitFor(() => expect(dom.window.confirm).toHaveBeenCalledTimes(1));
+    await answerAsk(false);
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(calls.filter(call => call.method === 'POST')).toHaveLength(1);
     expect(status()).toBe('');
@@ -240,12 +240,13 @@ describe('Settings → 密码与登录', () => {
     await vi.waitFor(() => expect(panel().querySelector(`.credential-add input[type="checkbox"][value="${ownedBot.id}"]`)).not.toBeNull());
     button('改').click();
     expect(row().querySelector(`form input[type="checkbox"][value="${ownedBot.id}"]`)).not.toBeNull();
-    // Removing the Bot from the roster goes through removeOwnedBot, which asks first (confirm answers yes here).
-    // Remove it the way the roster does: open its chat, then 移除 on its profile (confirm answers yes here).
+    // Removing the Bot from the roster goes through removeOwnedBot, which asks first.
+    // Remove it the way the roster does: open its chat, then 移除 on its profile.
     await vi.waitFor(() => expect([...el('chats').querySelectorAll('button')].some(item => item.textContent?.includes(ownedBot.name))).toBe(true));
     [...el('chats').querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent?.includes(ownedBot.name))!.click();
     await vi.waitFor(() => expect(dom.window.localStorage.getItem('aeeis.bot')).toBe(ownedBot.id));
     el<HTMLButtonElement>('bot-profile-remove').click();
+    await answerAsk();
     await vi.waitFor(() => expect(h.fetch.mock.calls.some(call => call[0] === `/api/bots/${ownedBot.id}` && call[1]?.method === 'DELETE')).toBe(true));
     await vi.waitFor(() => expect(row().querySelector(`form input[type="checkbox"][value="${ownedBot.id}"]`)).toBeNull());
     expect(panel().querySelector(`.credential-add input[type="checkbox"][value="${ownedBot.id}"]`)).toBeNull();
@@ -269,6 +270,7 @@ describe('Settings → 密码与登录', () => {
     } });
     await listed();
     button('删除').click();
+    await answerAsk();
     await vi.waitFor(() => expect(panel().textContent).toContain('读不到密码与登录'));
     expect(panel().textContent).toContain('删了「GitHub 工作号」');
   });
@@ -374,13 +376,13 @@ describe('Settings → 密码与登录', () => {
   });
 
   it('deletes only after the confirm', async () => {
-    let yes = false;
-    const { calls } = open({ confirm: () => yes });
+    const { calls } = open();
     await listed();
     button('删除').click();
+    await answerAsk(false);
     expect(calls.some(call => call.method === 'DELETE')).toBe(false);
-    yes = true;
     button('删除').click();
+    await answerAsk();
     await vi.waitFor(() => expect(status()).toContain('删了「GitHub 工作号」'));
     expect(calls.find(call => call.method === 'DELETE')!.url).toBe(`/api/credentials/${ID}`);
   });

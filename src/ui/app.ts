@@ -5,6 +5,7 @@ import { planningDecision, planningRefusal } from '../runtime/planning-shape.js'
 import { conversationTaskOrder, type ConversationMessageSource } from '../conversations.js';
 import { answerArtifact, readableAnswer } from '../readable-answer.js';
 import { findDrafts, type Draft } from '../drafts.js';
+import { askText, askYes } from './ask.js';
 import { planReview } from './plan-review.js';
 import { artifactDownloadLink, plainText, releaseArtifactDownloads, renderArtifactMarkdown } from './artifact-markdown.js';
 import { isFillablePdfArtifact, renderFillablePdf } from './fillable-pdf.js';
@@ -1455,7 +1456,7 @@ async function undoRemoval(member: MemberView): Promise<void> {
 }
 async function setMemberStatus(member: MemberView, status: 'active' | 'suspended'): Promise<void> {
   const note = $('member-note');
-  if (status === 'suspended' && !window.confirm(`停用 ${member.name}？\n\n这个人马上进不来；正在跑和等批准的 Run 会取消，Bot 电脑会释放；这个人开放给别人的 Bot 变成只读，这个人的群只能阅读。数据都留着，随时可以恢复。`)) return;
+  if (status === 'suspended' && !await askYes(`停用 ${member.name}？\n\n这个人马上进不来；正在跑和等批准的 Run 会取消，Bot 电脑会释放；这个人开放给别人的 Bot 变成只读，这个人的群只能阅读。数据都留着，随时可以恢复。`, { ok: '停用', danger: true })) return;
   try {
     const result = await api<{ member: MemberView; cancelledRuns: number; releasedMachines: number }>(`/members/${encodeURIComponent(member.principalId)}/status`, { status }, 'PUT');
     memberViews = memberViews.map(item => item.principalId === result.member.principalId ? result.member : item);
@@ -1621,13 +1622,13 @@ function memoryProposalCard(memory: PersonalMemoryView, done: (work: () => Promi
   };
   if (recorded) {
     action('撤回', async () => {
-      const reason = window.prompt('撤回的原因（会留在历史里）', '不需要记')?.trim();
+      const reason = (await askText('撤回的原因（会留在历史里）', '不需要记'))?.trim();
       if (reason) await done(() => api(`/memories/${encodeURIComponent(memory.id)}/retract`, { reason }, 'POST'), '撤回了，以后的 Run 不再带上。');
     });
   } else {
     action('确认', () => done(() => api(`/memories/${encodeURIComponent(memory.id)}/confirm`, {}, 'POST'), '记下了。下一个 Run 开始带上。'), false);
     action('改了再确认', async () => {
-      const text = window.prompt('改成（确认后记下）', memory.text)?.trim();
+      const text = (await askText('改成（确认后记下）', memory.text, { lines: true }))?.trim();
       if (text) await done(() => api(`/memories/${encodeURIComponent(memory.id)}/confirm`, text === memory.text ? {} : { text }, 'POST'), '改好记下了。下一个 Run 开始带上。');
     });
     action('不要', () => done(() => api(`/memories/${encodeURIComponent(memory.id)}/dismiss`, {}, 'POST'), '好，不记。同样的话以后不再提。'));
@@ -1764,15 +1765,15 @@ function renderMemoryPanel(host: HTMLElement, scopeRef?: string): void {
       item.append(title, element('small', memorySourceLine(memory)));
       const actions = element('div', '', 'member-actions');
       const edit = element('button', '改', 'quiet-button') as HTMLButtonElement; edit.type = 'button';
-      edit.addEventListener('click', () => {
-        const next = window.prompt('改成（旧版本会留在历史里，不再带进 Run）', memory.text)?.trim();
+      edit.addEventListener('click', async () => {
+        const next = (await askText('改成（旧版本会留在历史里，不再带进 Run）', memory.text, { lines: true }))?.trim();
         if (next && next !== memory.text) void run(() => api(`/memories/${encodeURIComponent(memory.id)}`, { text: next }, 'PUT'), '改好了，旧版本留在历史里。');
       });
       const pinned = element('button', memory.priority === 'pinned' ? '取消置顶' : '置顶', 'quiet-button') as HTMLButtonElement; pinned.type = 'button';
       pinned.addEventListener('click', () => { void run(() => api(`/memories/${encodeURIComponent(memory.id)}`, { pinned: memory.priority !== 'pinned' }, 'PUT'), memory.priority === 'pinned' ? '取消置顶了。' : '置顶了：预算不够时先带它。'); });
       const retract = element('button', '撤回', 'quiet-button') as HTMLButtonElement; retract.type = 'button';
-      retract.addEventListener('click', () => {
-        const reason = window.prompt('撤回的原因（会留在历史里）', '')?.trim();
+      retract.addEventListener('click', async () => {
+        const reason = (await askText('撤回的原因（会留在历史里）', ''))?.trim();
         if (reason) void run(() => api(`/memories/${encodeURIComponent(memory.id)}/retract`, { reason }, 'POST'), '撤回了，以后的 Run 不再带上。');
       });
       const extra: HTMLButtonElement[] = [];
@@ -1786,8 +1787,8 @@ function renderMemoryPanel(host: HTMLElement, scopeRef?: string): void {
         const open = memory.audience === 'open';
         const share = element('button', open ? '开放时不用' : '开放时也可用', 'quiet-button') as HTMLButtonElement; share.type = 'button';
         share.title = open ? '别人和这个 Bot 聊天时不再带上这条' : '别人和这个 Bot 聊天时也带上这条';
-        share.addEventListener('click', () => {
-          if (!open && !window.confirm('开放给别人时，和它聊天的人可能从回答里看到这条。确定开放时也带上它吗？')) return;
+        share.addEventListener('click', async () => {
+          if (!open && !await askYes('开放给别人时，和它聊天的人可能从回答里看到这条。确定开放时也带上它吗？')) return;
           void run(() => api(`/memories/${encodeURIComponent(memory.id)}`, { open: !open }, 'PUT'), open ? '好，别人和它聊天时不再带上这条，下一次回话就生效。' : '好，别人和它聊天时也会带上这条。');
         });
         extra.push(share);
@@ -1986,7 +1987,7 @@ async function withEdgeSpaceCheck<T>(send: (confirmEdgeSpaces: boolean) => Promi
   try { return await send(false); }
   catch (error) {
     if (!(error instanceof ApiError) || error.code !== 'edge_spaces') throw error;
-    if (!window.confirm('密码开头或结尾有空格。很多网站的密码不会这样，多半是复制时带上的。确定就是这样吗？')) return undefined;
+    if (!await askYes('密码开头或结尾有空格。很多网站的密码不会这样，多半是复制时带上的。确定就是这样吗？')) return undefined;
     return send(true);
   }
 }
@@ -2379,8 +2380,8 @@ function renderCredentialsPanel(host: HTMLElement, roomId?: string): void {
       clear.title = '删掉存下的 cookie，下次用密码重新登录';
       clear.addEventListener('click', () => { void run(() => api(`/credentials/${encodeURIComponent(credential.id)}/session`, undefined, 'DELETE'), `清掉了「${credential.label}」的登录态，下次重新登录。正在用它的 Run 可能在结束前再存一份；要彻底清掉，等它结束再点一次。`); });
       const remove = element('button', '删除', 'quiet-button') as HTMLButtonElement; remove.type = 'button';
-      remove.addEventListener('click', () => {
-        if (!window.confirm(isKey ? `删除「${credential.label}」？存下的 Key 和允许一起删掉，删了找不回来。正在用它的 Run 下一个请求就失败。` : `删除「${credential.label}」？存下的密码、登录态和允许一起删掉，删了找不回来。正在用它的 Run 下一步就停。`)) return;
+      remove.addEventListener('click', async () => {
+        if (!await askYes(isKey ? `删除「${credential.label}」？存下的 Key 和允许一起删掉，删了找不回来。正在用它的 Run 下一个请求就失败。` : `删除「${credential.label}」？存下的密码、登录态和允许一起删掉，删了找不回来。正在用它的 Run 下一步就停。`, { ok: '删除', danger: true })) return;
         void run(() => api(`/credentials/${encodeURIComponent(credential.id)}`, undefined, 'DELETE'), `删了「${credential.label}」。`);
       });
       const keep = element('button', '留下', 'quiet-button') as HTMLButtonElement; keep.type = 'button';
@@ -3068,7 +3069,7 @@ function renderRoutines(): void {
     if (mailed || (routineMail?.to && routine.trigger.kind !== 'webhook')) {
       const mailToggle = button(mailed ? '不再发邮件' : '发到邮箱', async () => {
         // The text leaves AEEIS, so say where it goes before the first one.
-        if (!mailed && !confirm(`以后「${routine.name}」的报告写好时，全文会经邮件服务商发到 ${routineMail!.to}。没做成或停下来等你时也会发一封。`)) return;
+        if (!mailed && !await askYes(`以后「${routine.name}」的报告写好时，全文会经邮件服务商发到 ${routineMail!.to}。没做成或停下来等你时也会发一封。`, { ok: '发到邮箱' })) return;
         routineMail = (await api<{ mail: RoutineMailStatus }>(`/routines/${encodeURIComponent(routine.id)}/mail`, { on: !mailed }, 'PUT')).mail;
         renderRoutines();
       }); mailToggle.type = 'button'; mailToggle.dataset.routineMail = routine.id;
@@ -3077,7 +3078,7 @@ function renderRoutines(): void {
     const edit = button('修改', () => startRoutineEdit(routine)); edit.type = 'button'; edit.className = 'quiet-button'; edit.dataset.routineEdit = routine.id;
     actions.append(edit);
     const remove = button('删除', async () => {
-      if (!confirm(`删除例程「${routine.name}」？已经开始的工作不受影响。`)) return;
+      if (!await askYes(`删除例程「${routine.name}」？已经开始的工作不受影响。`, { ok: '删除', danger: true })) return;
       await api<unknown>(`/routines/${encodeURIComponent(routine.id)}`, undefined, 'DELETE');
       if (routineState) routineState = { ...routineState, items: routineState.items.filter(item => item.id !== routine.id) };
       if (routineSecret?.routineId === routine.id) routineSecret = undefined;
@@ -4181,7 +4182,7 @@ async function moveChannelCard(card: ChannelBoardCardView, toColumn: string | nu
   const roomId = openGroupId;
   // Only undoing an acceptance needs the owner's own words; any other move is plain tidying.
   const undo = card.column === 'done' && toColumn === 'review';
-  const reason = undo ? window.prompt('撤销验收的原因（移动不会执行、暂停或批准 Run）', '') : '主人整理任务板';
+  const reason = undo ? await askText('撤销验收的原因（移动不会执行、暂停或批准 Run）', '') : '主人整理任务板';
   if (!reason?.trim()) return;
   const attempt = { roomId,scope: conversationScope,body: JSON.stringify({ kind: toColumn === null ? 'clear_override' : 'move',conversationId: card.conversationId,taskId: card.taskId,toColumn,expectedVersion: card.version,expectedRunId: card.runId ?? null,expectedRunRevision: card.runRevision ?? null,reason,source: 'home',idempotencyKey: crypto.randomUUID() }) };
   sessionStorage.setItem(BOARD_MOVE_PENDING,JSON.stringify(attempt));
@@ -4623,8 +4624,8 @@ function renderOpenForm(host: HTMLElement, botId: string, state: { open?: BotOpe
     const box = check(`${choice.id}${choice.readOnly ? ' · 只读' : choice.write ? ' · 会写入' : ' · 不是只读'}`, open ? open.tools.includes(choice.id) : choice.readOnly);
     box.input.value = choice.id;
     box.input.dataset.write = String(choice.write);
-    box.input.addEventListener('change', () => {
-      if (box.input.checked && choice.write && !window.confirm(`${choice.id} 会写入。开放后，别人在和这位 Bot 的对话里批准计划，就能让它写入。确定开放吗？`)) box.input.checked = false;
+    box.input.addEventListener('change', async () => {
+      if (box.input.checked && choice.write && !await askYes(`${choice.id} 会写入。开放后，别人在和这位 Bot 的对话里批准计划，就能让它写入。确定开放吗？`, { ok: '开放' })) box.input.checked = false;
     });
     tools.append(box.wrap);
     return box.input;
@@ -5844,12 +5845,15 @@ function createBotGroup(event: Event): void {
   renderBotRoster();
   updateConversationControls();
 }
-function renameBotGroup(id: string): void {
+async function renameBotGroup(id: string): Promise<void> {
+  const current = ensureBotGroups().groups.find(item => item.id === id);
+  if (!current) return;
+  const next = await askText('分组名称。留空则解散这一组。', current.name);
+  if (next === null) return;
+  // Read again: the groups may have been loaded anew while the question was open.
   const groups = ensureBotGroups();
   const group = groups.groups.find(item => item.id === id);
   if (!group) return;
-  const next = window.prompt('分组名称。留空则解散这一组。', group.name);
-  if (next === null) return;
   const name = next.trim().slice(0, 40);
   if (!name) {
     groups.groups = groups.groups.filter(item => item.id !== id);
@@ -5993,7 +5997,7 @@ async function archiveOpenChat(): Promise<void> {
   const room = chatRoom();
   if (!id || !room || !isManagedChat(room)) return;
   const what = roomChat(room) === 'direct' ? '这间私聊' : `群聊「${room.title}」`;
-  if (!window.confirm(`归档${what}？归档后从列表里撤下，历史和任务板仍能读，但不能再发消息。`)) return;
+  if (!await askYes(`归档${what}？归档后从列表里撤下，历史和任务板仍能读，但不能再发消息。`, { ok: '归档' })) return;
   const updated = await api<RoomSummary>(`/rooms/${encodeURIComponent(id)}`, { status: 'archived', expectedRevision: room.revision ?? 0 }, 'PATCH');
   roomSummaries = roomSummaries.map(item => item.id === id ? { ...item, ...updated, status: 'archived' } : item);
   directMembers.delete(id);
@@ -6375,7 +6379,7 @@ function upgradeCard(item: ChannelUpgradeView, roomId: string): HTMLElement {
       const control = dashboardButton(label, async () => {
         const text = reason.value.trim();
         if (!text) { message(`${label}前写下原因。`); reason.focus(); return; }
-        if (action === 'rollback' && !window.confirm(`回滚${target}到 ${item.baseVersion}？新开的 Run 改回原来的版本，正在做的事不受影响。`)) return;
+        if (action === 'rollback' && !await askYes(`回滚${target}到 ${item.baseVersion}？新开的 Run 改回原来的版本，正在做的事不受影响。`, { ok: '回滚', danger: true })) return;
         await api(`/evolution/candidates/${encodeURIComponent(item.id)}/${action}`, { reason: text });
         upgradesKey = '';
         await renderChannelUpgrades(roomId);
@@ -6893,11 +6897,12 @@ async function submitGroupMessage(event: Event): Promise<void> {
   message(handoffError);
 }
 async function renameGroup(): Promise<void> {
-  if (!openGroupId) return;
-  const room = roomSummaries.find(item => item.id === openGroupId);
-  const title = window.prompt('群聊名称', room?.title ?? '')?.trim();
+  const id = openGroupId;
+  if (!id) return;
+  const room = roomSummaries.find(item => item.id === id);
+  const title = (await askText('群聊名称', room?.title ?? ''))?.trim();
   if (!title) return;
-  const updated = await api<RoomSummary>(`/rooms/${encodeURIComponent(openGroupId)}`, { title, expectedRevision: room?.revision ?? 0 }, 'PATCH');
+  const updated = await api<RoomSummary>(`/rooms/${encodeURIComponent(id)}`, { title, expectedRevision: room?.revision ?? 0 }, 'PATCH');
   roomSummaries = roomSummaries.map(item => item.id === updated.id ? { ...item, ...updated } : item);
   renderGroups(roomSummaries);
 }
@@ -7401,8 +7406,10 @@ async function decideConversationAction(task: ConversationTaskView, decision: 'o
 async function cancelConversationTask(task: ConversationTaskView, from: 'plan' | 'list' = 'plan'): Promise<void> {
   const runId = task.runId ?? task.latestRunId;
   if (!conversation || !runId || conversationBusy || conversationAttempt) return;
-  if (from === 'list' && !window.confirm(`取消「${task.title}」？这件 Run 会停下，不能再继续；已经做出的东西还在，机器会收掉。`)) return;
   const epoch = conversationEpoch;
+  if (from === 'list' && !await askYes(`取消「${task.title}」？这件 Run 会停下，不能再继续；已经做出的东西还在，机器会收掉。`, { ok: '取消任务', cancel: '不取消', danger: true })) return;
+  // The chat may have changed or started something else while the question was open.
+  if (epoch !== conversationEpoch || !conversation || conversationBusy || conversationAttempt) return;
   conversationBusy = true; updateConversationControls();
   try {
     await api(`/runs/${encodeURIComponent(runId)}/cancel`, { reason: from === 'plan' ? '在计划卡片上选择了“算了”' : '在任务列表里选择了“取消任务”' });
@@ -8393,7 +8400,7 @@ $('chat-filters')?.addEventListener('click', event => {
   const chip = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('button[data-filter]');
   if (!chip) return;
   const id = chip.dataset.filter ?? '';
-  if (id && id === chatFilter) { renameBotGroup(id); return; }
+  if (id && id === chatFilter) { void renameBotGroup(id); return; }
   chatFilter = id;
   renderBotRoster();
 });
@@ -8521,7 +8528,7 @@ function openBotEdit(bot: RosterBot): void {
 async function removeOwnedBot(id: string): Promise<void> {
   const bot = ownedBotRecords.find(item => item.id === id);
   if (!bot) return;
-  if (!window.confirm(`移除${bot.name}。这位会从房间里撤下，名额空出来。这个编号留下。还要人处理的事会交给 AEEIS。`)) return;
+  if (!await askYes(`移除${bot.name}。这位会从房间里撤下，名额空出来。这个编号留下。还要人处理的事会交给 AEEIS。`, { ok: '移除', danger: true })) return;
   await api(`/bots/${encodeURIComponent(id)}`, undefined, 'DELETE');
   ownedBotRecords = ownedBotRecords.filter(item => item.id !== id);
   refreshCredentialBots?.();
@@ -8696,7 +8703,7 @@ function channelCandidateCard(memory: MemoryView, found: ChannelCandidates, done
   if (found.canDecide && goalId) {
     action('确认', () => done(() => api(`${path}/confirm`, {}, 'POST'), '记进频道了。群里的回话和任务开始带上。'), false);
     action('改了再确认', async () => {
-      const text = window.prompt('改成（确认后记进频道）', memory.content)?.trim();
+      const text = (await askText('改成（确认后记进频道）', memory.content, { lines: true }))?.trim();
       if (text) await done(() => api(`${path}/confirm`, text === memory.content ? {} : { content: text }, 'POST'), '改好记进频道了。');
     });
     action('不要', () => done(() => api(`${path}/dismiss`, {}, 'POST'), '好，不记。同样的话以后不再提。'));
@@ -10378,8 +10385,8 @@ function renderRuntimeStatus(status: RuntimeStatus): void {
   $('system-status').setAttribute('data-mode', status.mode);
   $('system-status').setAttribute('data-profile', status.executionProfile ?? 'unverified');
 }
-function parsePromptJson(label: string, fallback: unknown = undefined): unknown {
-  const value = window.prompt(label, fallback === undefined ? '' : JSON.stringify(fallback));
+async function parsePromptJson(label: string, fallback: unknown = undefined): Promise<unknown> {
+  const value = await askText(label, fallback === undefined ? '' : JSON.stringify(fallback));
   if (value === null) return undefined;
   try { return JSON.parse(value); } catch { throw new Error(`${label}必须是有效 JSON`); }
 }
@@ -10391,39 +10398,39 @@ function showCollaborationDetails(parent: HTMLElement, label: string, value: unk
   parent.append(details);
 }
 async function reconcileCompetitionAttempt(competitionId: string, attempt: NonNullable<CompetitionSummary['attempts']>[number]): Promise<void> {
-  const outcome = window.prompt(`核查 Competition 参与者 ${attempt.participantAgentId}：completed 或 failed`, 'completed');
+  const outcome = await askText(`核查 Competition 参与者 ${attempt.participantAgentId}：completed 或 failed`, 'completed');
   if (!outcome || !['completed', 'failed'].includes(outcome)) return;
-  const reason = window.prompt('核查说明（必填）')?.trim(); if (!reason) return;
-  const usage = parsePromptJson('provider usage（可选 JSON，例如 {"tokens":123,"moneyUsd":0.02}）');
-  const result = outcome === 'completed' ? parsePromptJson('最终 Result Envelope（必填 JSON）') : undefined;
+  const reason = (await askText('核查说明（必填）'))?.trim(); if (!reason) return;
+  const usage = await parsePromptJson('provider usage（可选 JSON，例如 {"tokens":123,"moneyUsd":0.02}）');
+  const result = outcome === 'completed' ? await parsePromptJson('最终 Result Envelope（必填 JSON）') : undefined;
   await api(`/collaborations/competitions/${encodeURIComponent(competitionId)}/reconcile-attempt`, { attemptId: attempt.id, outcome, reason, ...(usage === undefined ? {} : { usage }), ...(result === undefined ? {} : { result }) });
   await refresh();
 }
 async function reconcileCompetitionEvaluator(competitionId: string, attempt: NonNullable<CompetitionSummary['evaluatorAttempt']>): Promise<void> {
-  const outcome = window.prompt('核查 Competition evaluator：completed 或 failed', 'completed');
+  const outcome = await askText('核查 Competition evaluator：completed 或 failed', 'completed');
   if (!outcome || !['completed', 'failed'].includes(outcome)) return;
-  const reason = window.prompt('核查说明（必填）')?.trim(); if (!reason) return;
-  const usage = parsePromptJson('provider usage（可选 JSON，例如 {"tokens":123,"moneyUsd":0.02}）');
-  const scores = outcome === 'completed' ? parsePromptJson('候选评分数组（必填 JSON）') : undefined;
+  const reason = (await askText('核查说明（必填）'))?.trim(); if (!reason) return;
+  const usage = await parsePromptJson('provider usage（可选 JSON，例如 {"tokens":123,"moneyUsd":0.02}）');
+  const scores = outcome === 'completed' ? await parsePromptJson('候选评分数组（必填 JSON）') : undefined;
   await api(`/collaborations/competitions/${encodeURIComponent(competitionId)}/reconcile-evaluator`, { attemptId: attempt.id, outcome, reason, ...(usage === undefined ? {} : { usage }), ...(scores === undefined ? {} : { scores }) });
   await refresh();
 }
 async function reconcileDebateAttempt(debateId: string, attempt: NonNullable<DebateSummary['attempts']>[number]): Promise<void> {
-  const outcome = window.prompt(`核查 Debate 尝试 ${attempt.slot}：completed 或 failed`, 'completed');
+  const outcome = await askText(`核查 Debate 尝试 ${attempt.slot}：completed 或 failed`, 'completed');
   if (!outcome || !['completed', 'failed'].includes(outcome)) return;
-  const reason = window.prompt('核查说明（必填）')?.trim(); if (!reason) return;
-  const usage = parsePromptJson('provider usage（可选 JSON，例如 {"tokens":123,"moneyUsd":0.02}）');
-  const output = outcome === 'completed' ? parsePromptJson('提供方输出（completed 时必填 JSON）') : undefined;
+  const reason = (await askText('核查说明（必填）'))?.trim(); if (!reason) return;
+  const usage = await parsePromptJson('provider usage（可选 JSON，例如 {"tokens":123,"moneyUsd":0.02}）');
+  const output = outcome === 'completed' ? await parsePromptJson('提供方输出（completed 时必填 JSON）') : undefined;
   await api(`/collaborations/debates/${encodeURIComponent(debateId)}/reconcile-attempt`, { attemptId: attempt.id, outcome, reason, ...(usage === undefined ? {} : { usage }), ...(output === undefined ? {} : { output }) });
   await refresh();
 }
 async function reconcileTriggerDecision(decision: TriggerDecisionSummary): Promise<void> {
   const hasResource = Boolean(decision.resourceId);
   const options = hasResource ? ['dispatch_completed', 'dispatch_failed'] : ['resource_created', 'failed'];
-  const outcome = window.prompt(`核查 Trigger ${decision.id}：${options.join(' 或 ')}`, options[0]);
+  const outcome = await askText(`核查 Trigger ${decision.id}：${options.join(' 或 ')}`, options[0]);
   if (!outcome || !options.includes(outcome)) return;
-  const reason = window.prompt('核查说明（必填）')?.trim(); if (!reason) return;
-  const resourceId = outcome === 'resource_created' ? window.prompt('已核实的 Competition/Debate ID（必填）')?.trim() : undefined;
+  const reason = (await askText('核查说明（必填）'))?.trim(); if (!reason) return;
+  const resourceId = outcome === 'resource_created' ? (await askText('已核实的 Competition/Debate ID（必填）'))?.trim() : undefined;
   if (outcome === 'resource_created' && !resourceId) return;
   await api(`/collaborations/triggers/decisions/${encodeURIComponent(decision.id)}/reconcile`, { outcome, reason, ...(resourceId ? { resourceId } : {}) });
   await refresh();
@@ -10449,7 +10456,7 @@ function renderCollaborations(competitions: CompetitionSummary[], debates: Debat
     item.append(button('查看消息与裁决', async () => { showCollaborationDetails(item, `Debate ${debate.id}`, await api(`/collaborations/debates/${encodeURIComponent(debate.id)}`)); }));
     if (debate.status === 'active') item.append(button('运行 Debate', async () => { await api(`/collaborations/debates/${encodeURIComponent(debate.id)}/run`, {}); await refresh(); }));
     for (const attempt of debate.attempts ?? []) if (['started', 'unknown'].includes(attempt.state)) item.append(button(`核查 ${attempt.slot}`, () => reconcileDebateAttempt(debate.id, attempt)));
-    if (debate.status === 'active') item.append(button('关闭 Debate', async () => { const reason = window.prompt('关闭原因（必填）')?.trim(); if (reason) { await api(`/collaborations/debates/${encodeURIComponent(debate.id)}/close`, { reason }); await refresh(); } }));
+    if (debate.status === 'active') item.append(button('关闭 Debate', async () => { const reason = (await askText('关闭原因（必填）'))?.trim(); if (reason) { await api(`/collaborations/debates/${encodeURIComponent(debate.id)}/close`, { reason }); await refresh(); } }));
     debateList.append(item);
   }
   const projectionList = $('projections'); projectionList.replaceChildren(); $('projections-empty').hidden = projections.length > 0;
@@ -10463,7 +10470,7 @@ function renderCollaborations(competitions: CompetitionSummary[], debates: Debat
     const item = element('div', '', `fact-row trigger-policy-${policy.enabled ? 'enabled' : 'disabled'}`);
     item.append(element('strong', `${policy.enabled ? '启用' : '停用'} · ${policy.name}`), element('small', `${policy.id} · ${policy.eventTypes.join(', ')} · ${policy.action.type}/${policy.action.dispatch}`), element('small', `participants: ${policy.action.participantAgentIds.join(', ')}`), element('small', formatTime(policy.updatedAt)));
     item.append(button(policy.enabled ? '停用' : '启用', async () => { await api(`/collaborations/triggers/policies/${encodeURIComponent(policy.id)}`, { enabled: !policy.enabled }, 'PATCH'); await refresh(); }));
-    item.append(button('删除', async () => { if (window.confirm(`删除 Trigger Policy ${policy.name}？`)) { await api(`/collaborations/triggers/policies/${encodeURIComponent(policy.id)}`, undefined, 'DELETE'); await refresh(); } }));
+    item.append(button('删除', async () => { if (await askYes(`删除 Trigger Policy ${policy.name}？`, { ok: '删除', danger: true })) { await api(`/collaborations/triggers/policies/${encodeURIComponent(policy.id)}`, undefined, 'DELETE'); await refresh(); } }));
     policyList.append(item);
   }
   const decisionList = $('trigger-decisions'); decisionList.replaceChildren(); $('trigger-decisions-empty').hidden = triggerDecisions.length > 0;
@@ -10548,9 +10555,9 @@ function appendSessionEventRow(timeline: HTMLOListElement, roomId: string, event
   if (event.type === 'canonical_response' && event.operation !== 'retract' && latest) {
     const actions = element('div', '', 'session-event-actions');
     actions.append(button('修订答复', async () => {
-      const content = window.prompt('新的规范答复', event.content)?.trim();
+      const content = (await askText('新的规范答复', event.content, { lines: true }))?.trim();
       if (!content) return;
-      const refs = window.prompt('Evidence 引用（逗号分隔，可留空）', event.evidenceRefs.join(','));
+      const refs = await askText('Evidence 引用（逗号分隔，可留空）', event.evidenceRefs.join(','));
       await api(`/rooms/${encodeURIComponent(roomId)}/session-events/${encodeURIComponent(event.id)}/revise`, {
         content,
         ...(refs === null ? {} : { evidenceRefs: refs.split(',').map(value => value.trim()).filter(Boolean) }),
@@ -10559,7 +10566,7 @@ function appendSessionEventRow(timeline: HTMLOListElement, roomId: string, event
       await refresh();
     }));
     actions.append(button('撤回答复', async () => {
-      const reason = window.prompt('撤回原因')?.trim();
+      const reason = (await askText('撤回原因'))?.trim();
       if (!reason) return;
       await api(`/rooms/${encodeURIComponent(roomId)}/session-events/${encodeURIComponent(event.id)}/retract`, {
         reason,
@@ -10622,12 +10629,12 @@ async function renderGoals(goals: GoalSummary[], runs: RunSummary[], rooms: Room
         if (memory.retractionReason) row.append(element('small', `撤回原因：${memory.retractionReason}`));
         if ((memory.state ?? 'active') === 'active') {
           row.append(button('修正', async () => {
-            const content = window.prompt('新的记忆内容', memory.content)?.trim(); if (!content) return;
-            const refs = window.prompt('证据引用（逗号分隔，可留空）', (memory.evidenceRefs ?? []).join(','));
+            const content = (await askText('新的记忆内容', memory.content, { lines: true }))?.trim(); if (!content) return;
+            const refs = await askText('证据引用（逗号分隔，可留空）', (memory.evidenceRefs ?? []).join(','));
             await api(`/goals/${encodeURIComponent(goal.id)}/memories/${encodeURIComponent(memory.id)}/correct`, { kind: memory.kind, content, scope: memory.scope, classification: memory.classification, source: memory.source, confidence: memory.confidence, ...(refs === null ? {} : { evidenceRefs: refs.split(',').map(value => value.trim()).filter(Boolean) }) });
             goalViewSignature = ''; await refresh();
           }));
-          row.append(button('撤回', async () => { const reason = window.prompt('撤回原因')?.trim(); if (reason) { await api(`/goals/${encodeURIComponent(goal.id)}/memories/${encodeURIComponent(memory.id)}/retract`, { reason }); goalViewSignature = ''; await refresh(); } }));
+          row.append(button('撤回', async () => { const reason = (await askText('撤回原因'))?.trim(); if (reason) { await api(`/goals/${encodeURIComponent(goal.id)}/memories/${encodeURIComponent(memory.id)}/retract`, { reason }); goalViewSignature = ''; await refresh(); } }));
         }
         memoryDetails.append(row);
       }
@@ -10673,7 +10680,7 @@ async function renderGoals(goals: GoalSummary[], runs: RunSummary[], rooms: Room
             row.append(button('取消', () => control('cancel')));
           } else if (status === 'unknown' || status === 'waiting_external') {
             row.append(button('核查并继续', async () => {
-              const reason = window.prompt('核查说明（必填）')?.trim();
+              const reason = (await askText('核查说明（必填）'))?.trim();
               if (reason) await control('reconcile', { reason });
             }));
             row.append(button('取消', () => control('cancel')));
@@ -11119,11 +11126,11 @@ async function renderCandidateDetail(): Promise<void> {
     rollout.append(row);
     if (attempt.state === 'started') {
       const reconcile = button('Reconcile this attempt', async () => {
-        const reason = window.prompt('核查原因（必填）')?.trim(); if (!reason) return;
-        const passed = window.confirm('外部 evaluator 是否确认通过？');
-        const scoreText = window.prompt('分数（0 到 1）', passed ? '1' : '0')?.trim();
+        const reason = (await askText('核查原因（必填）'))?.trim(); if (!reason) return;
+        const passed = await askYes('外部 evaluator 是否确认通过？', { ok: '通过', cancel: '没通过' });
+        const scoreText = (await askText('分数（0 到 1）', passed ? '1' : '0'))?.trim();
         const score = Number(scoreText);
-        const evidence = window.prompt('证据引用，逗号分隔', attempt.id)?.split(',').map(value => value.trim()).filter(Boolean);
+        const evidence = (await askText('证据引用，逗号分隔', attempt.id))?.split(',').map(value => value.trim()).filter(Boolean);
         if (!Number.isFinite(score) || score < 0 || score > 1 || !evidence?.length) throw new Error('需要有效分数和至少一个证据引用');
         await candidateCommand(candidate.id, 'reconcile-rollout', { attemptId: attempt.id, outcome: 'completed', passed, score, evidenceRefs: evidence, reason });
       });
@@ -11140,43 +11147,43 @@ async function renderCandidateDetail(): Promise<void> {
   if (!routes.length) trafficList.append(element('li', '当前没有生产流量 route', 'muted'));
   const controls = $('candidate-controls'); controls.replaceChildren();
   const allRequiredPassed = ['replay', 'holdout', 'safety'].every(kind => candidate.evaluations.some(item => item.kind === kind && item.passed));
-  if (['evaluating', 'held'].includes(candidate.status) && allRequiredPassed) controls.append(button('批准候选', async () => { const approvalRef = window.prompt('审批引用（必填）')?.trim(); if (approvalRef) await candidateCommand(candidate.id, 'approve', { approvalRef }); }));
+  if (['evaluating', 'held'].includes(candidate.status) && allRequiredPassed) controls.append(button('批准候选', async () => { const approvalRef = (await askText('审批引用（必填）'))?.trim(); if (approvalRef) await candidateCommand(candidate.id, 'approve', { approvalRef }); }));
   if (candidate.status === 'approved' && candidate.risk === 'low') controls.append(button('晋升低风险候选', () => candidateCommand(candidate.id, 'promote')));
   if (candidate.status === 'approved' && candidate.risk !== 'low') controls.append(button('开始 Shadow', () => candidateCommand(candidate.id, 'start-shadow')));
   const shadowReady = (candidate.shadowObservations?.length ?? 0) >= (candidate.risk === 'high' ? 5 : candidate.risk === 'medium' ? 3 : 1) && (candidate.shadowObservations ?? []).every(item => item.passed);
   if (candidate.status === 'shadowing' && shadowReady) controls.append(button('开始 Canary', () => candidateCommand(candidate.id, 'start-canary')));
   if (candidate.status === 'canarying' && (candidate.canaryObservations?.length ?? 0) > 0) controls.append(button('晋升 Canary 候选', () => candidateCommand(candidate.id, 'promote')));
-  if (candidate.status === 'promoted' && ['profile', 'prompt'].includes(candidate.target)) controls.append(button('激活到新 Run', async () => { const activationRef = window.prompt('激活引用（必填）')?.trim(); if (activationRef) await candidateCommand(candidate.id, 'activate', { activationRef }); }));
+  if (candidate.status === 'promoted' && ['profile', 'prompt'].includes(candidate.target)) controls.append(button('激活到新 Run', async () => { const activationRef = (await askText('激活引用（必填）'))?.trim(); if (activationRef) await candidateCommand(candidate.id, 'activate', { activationRef }); }));
   const route = routes.find(item => item.status === 'active' || item.status === 'paused');
   if (candidate.status === 'promoted' && !route) controls.append(button('开始生产流量 Canary', async () => {
-    const percentage = Number(window.prompt('流量百分比（1 到 99.99）', '5'));
-    const rolloutRef = window.prompt('发布引用（必填）')?.trim();
+    const percentage = Number(await askText('流量百分比（1 到 99.99）', '5'));
+    const rolloutRef = (await askText('发布引用（必填）'))?.trim();
     if (Number.isInteger(Math.round(percentage * 100)) && percentage > 0 && percentage < 100 && rolloutRef) await candidateCommand(candidate.id, 'start-traffic', { percentage: Math.round(percentage * 100), rolloutRef });
   }));
   if (route?.status === 'active') {
     controls.append(button('调整流量比例', async () => {
-      const percentage = Number(window.prompt('流量百分比（1 到 99.99）', String(route.percentage / 100)));
-      const rolloutRef = window.prompt('变更引用（必填）')?.trim();
+      const percentage = Number(await askText('流量百分比（1 到 99.99）', String(route.percentage / 100)));
+      const rolloutRef = (await askText('变更引用（必填）'))?.trim();
       if (Number.isInteger(Math.round(percentage * 100)) && percentage > 0 && percentage < 100 && rolloutRef) await candidateCommand(candidate.id, 'update-traffic', { percentage: Math.round(percentage * 100), rolloutRef });
     }));
-    controls.append(button('暂停生产流量', async () => { const reason = window.prompt('暂停原因（必填）')?.trim(); if (reason) await candidateCommand(candidate.id, 'pause-traffic', { reason }); }));
+    controls.append(button('暂停生产流量', async () => { const reason = (await askText('暂停原因（必填）'))?.trim(); if (reason) await candidateCommand(candidate.id, 'pause-traffic', { reason }); }));
   }
-  if (route?.status === 'paused') controls.append(button('恢复生产流量', async () => { const rolloutRef = window.prompt('恢复引用（必填）')?.trim(); if (rolloutRef) await candidateCommand(candidate.id, 'resume-traffic', { rolloutRef }); }));
-  if (route && route.status !== 'stopped') controls.append(button('停止生产流量', async () => { const reason = window.prompt('停止原因（必填）')?.trim(); if (reason) await candidateCommand(candidate.id, 'stop-traffic', { reason }); }));
+  if (route?.status === 'paused') controls.append(button('恢复生产流量', async () => { const rolloutRef = (await askText('恢复引用（必填）'))?.trim(); if (rolloutRef) await candidateCommand(candidate.id, 'resume-traffic', { rolloutRef }); }));
+  if (route && route.status !== 'stopped') controls.append(button('停止生产流量', async () => { const reason = (await askText('停止原因（必填）'))?.trim(); if (reason) await candidateCommand(candidate.id, 'stop-traffic', { reason }); }));
   if (route && route.status !== 'stopped') controls.append(button('记录线上观察', async () => {
-    const id = window.prompt('观察 ID（必填）')?.trim();
-    const score = Number(window.prompt('分数（0 到 1）', '1'));
-    const passed = window.confirm('这次线上观察是否通过？');
-    const evidence = window.prompt('证据引用，逗号分隔')?.split(',').map(value => value.trim()).filter(Boolean);
+    const id = (await askText('观察 ID（必填）'))?.trim();
+    const score = Number(await askText('分数（0 到 1）', '1'));
+    const passed = await askYes('这次线上观察是否通过？', { ok: '通过', cancel: '没通过' });
+    const evidence = (await askText('证据引用，逗号分隔'))?.split(',').map(value => value.trim()).filter(Boolean);
     if (id && Number.isFinite(score) && score >= 0 && score <= 1 && evidence?.length) await candidateCommand(candidate.id, 'record-traffic', { id, passed, score, evidenceRefs: evidence });
   }));
-  if (['approved', 'shadowing', 'canarying', 'held', 'promoted'].includes(candidate.status)) controls.append(button('回滚候选', async () => { const reason = window.prompt('回滚原因（必填）')?.trim(); if (reason) await candidateCommand(candidate.id, 'rollback', { reason }); }));
+  if (['approved', 'shadowing', 'canarying', 'held', 'promoted'].includes(candidate.status)) controls.append(button('回滚候选', async () => { const reason = (await askText('回滚原因（必填）'))?.trim(); if (reason) await candidateCommand(candidate.id, 'rollback', { reason }); }));
 }
 function canTakeOver(run: RunView): boolean {
   return !run.takeover && run.steps.length > 0 && ['running', 'reviewing', 'paused'].includes(run.status);
 }
 async function takeOverRun(run: RunView): Promise<void> {
-  if (!window.confirm(`接管「${runTitle(run)}」？Bot 会停下，由你来做。做完后写一句说明交还，Bot 从你做到的地方接着做。接管不绕过审批。`)) return;
+  if (!await askYes(`接管「${runTitle(run)}」？Bot 会停下，由你来做。做完后写一句说明交还，Bot 从你做到的地方接着做。接管不绕过审批。`, { ok: '接管' })) return;
   await command('takeover');
 }
 interface TakeoverActionView { at: string; toolId: string; summary: string; status: string; receiptId: string }
