@@ -3,6 +3,7 @@ import { event } from './engine.js';
 import type { RunRepository } from './repository.js';
 import { populateRunLimitations } from './run-limitations.js';
 import { preserveRunOutput } from './run-output.js';
+import { unfinishedSteps } from '../rejected-report.js';
 
 /** Close execution while preserving unknown provider receipts for later billing reconciliation.
  * Completed artifacts and verified PDF writes count. Source dumps are not salvage: a run with zero produced
@@ -22,6 +23,14 @@ export async function terminalizeRun(repository: RunRepository, runId: string, r
     // Retain completed deliverables, including a PDF whose finish call was interrupted.
     if (await preserveRunOutput(run, limitation)) {
       event(run, 'run.partial', { reason, terminalized: true, producedArtifacts: run.artifacts.length });
+      // Nobody watches a routine: work that stopped before its last step must not arrive as its finished report. The text
+      // is kept and its owner gets it marked as unfinished (rejected-report.ts).
+      const left = run.origin === 'routine' ? unfinishedSteps(run) : [];
+      if (left.length) {
+        run.status = 'failed';
+        run.error = limitation;
+        event(run, 'run.failed', { reason, terminalized: true, unfinished: left, producedArtifacts: run.artifacts.length });
+      }
     } else {
       run.status = 'failed';
       run.error = limitation;

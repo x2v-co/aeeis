@@ -391,6 +391,13 @@ describe('run link workbench', () => {
       await vi.waitFor(() => expect(f.doc.querySelector('#delivery-artifact')!.childElementCount).toBeGreaterThan(0));
       expect(f.doc.getElementById('gb-computer')!.hidden).toBe(false);
     });
+    it('says which steps are missing above a report that was left unfinished', async () => {
+      const f = await open('', {}, { status: 'failed', partial: true, error: 'Execution stopped', review: undefined } as unknown as Partial<AgentRun>);
+      await vi.waitFor(() => expect(f.doc.querySelector('#delivery-artifact .report-rejected')?.textContent).toContain('没做完'));
+      expect([...f.doc.querySelectorAll('.report-rejected li')].map(item => item.textContent)).toEqual(['Task']);
+      expect(f.doc.querySelector('.report-rejected')!.textContent).not.toContain('复核没通过');
+      expect(f.doc.getElementById('run-error')!.textContent).toBe('');
+    });
     it('leads a report its review turned down with the reasons, and lets its drafts be copied but not rated or changed', async () => {
       const f = await open('drafts', {}, { status: 'failed', error: 'Independent review requires revision.', review: { verdict: 'needs_revision', summary: '还差内容', issues: ['上轮问题 1 未修复：只有 1 条能用 <b>'] } });
       await vi.waitFor(() => expect(f.scrolled).toContain('report-drafts'));

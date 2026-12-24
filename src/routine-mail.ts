@@ -9,7 +9,7 @@ import { MailError, type Mailer } from './mail/smtp-mailer.js';
 import { routineMail, type RoutineMailKind } from './mail/report-mail.js';
 import { deleteOwned, type PersonScope } from './person-purge.js';
 import { ROUTINE_OWNER_SUSPENDED, RoutineNotFound, type RoutineService, type RoutineView } from './routines.js';
-import { rejectedReport, rejectionReasons } from './rejected-report.js';
+import { heldReport } from './rejected-report.js';
 import { redactRunData } from './runtime/run-debug.js';
 import type { AgentRun } from './runtime/contracts.js';
 import type { Ownership } from './security/principal.js';
@@ -179,7 +179,7 @@ export interface RoutineMailOptions {
   report: (run: AgentRun) => Promise<string | undefined>;
   now?: () => string;
 }
-interface Letter { key: string; kind: RoutineMailKind; at: string; path: string; text?: () => Promise<string | undefined>; /** Why the review turned the report down. */ reasons?: string[]; private?: boolean }
+interface Letter { key: string; kind: RoutineMailKind; at: string; path: string; text?: () => Promise<string | undefined>; /** Why the review turned the report down, or the steps that were left. */ reasons?: string[]; private?: boolean }
 
 export class RoutineMails {
   private readonly now: () => string;
@@ -255,9 +255,9 @@ export class RoutineMails {
       const base = { at, path: `/runs/${run.id}`, private: run.privacy === 'private' };
       const plain = (text: string | undefined) => async () => text ? redactRunData({ text, sourceValue: run }, { capFields: false }).text.slice(0, 1000) : undefined;
       if (run.status === 'succeeded') letters.push({ ...base, key: `run:${run.id}:report`, kind: 'report', text: () => this.options.report(run) });
-      else if (rejectedReport(run)) {
-        const reasons = rejectionReasons(run.review!).map(reason => redactRunData({ text: reason, sourceValue: run }, { capFields: false }).text);
-        letters.push({ ...base, key: `run:${run.id}:failed`, kind: 'rejected', reasons, text: () => this.options.report(run) });
+      else if (heldReport(run)) {
+        const held = heldReport(run)!, reasons = held.reasons.map(reason => redactRunData({ text: reason, sourceValue: run }, { capFields: false }).text);
+        letters.push({ ...base, key: `run:${run.id}:failed`, kind: held.kind, reasons, text: () => this.options.report(run) });
       } else if (run.status === 'failed') letters.push({ ...base, key: `run:${run.id}:failed`, kind: 'failed', text: plain(run.error) });
       else if ((run.status === 'needs_input' || run.status === 'needs_approval') && now - Date.parse(run.updatedAt) >= WAITING_AFTER_MS) {
         const question = run.status === 'needs_input' ? run.question?.text ?? run.humanStep?.reason : '计划等你批准后才会执行。';
