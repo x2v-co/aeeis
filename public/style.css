@@ -1998,6 +1998,7 @@ body.gb .run-process-toggle:not([hidden]) { display: block; margin: 0 0 12px aut
 
 /* Roster: one left edge for headings, counts, filters and rows. */
 body.gb #gb-new-message { margin-left: auto; }
+body.gb #chat-count:not(:empty) { margin-inline: 8px; }
 body.gb #run-queue .queue-heading > div:first-child { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding-inline: 8px; }
 body.gb #run-queue .queue-heading h2 { margin: 4px 0; }
 body.gb .run-filters { gap: 2px; margin-top: 4px; }
