@@ -1,6 +1,6 @@
 import { runBoardBoundary } from '../task-board-controls.js';
 import { answerArtifact, readableAnswer } from '../readable-answer.js';
-import { rejectedReport } from '../rejected-report.js';
+import { HELD_REPORT_WORDS, heldReport } from '../rejected-report.js';
 import { countDrafts } from '../drafts.js';
 export { readableReply } from '../readable-answer.js';
 import { randomUUID } from 'node:crypto';
@@ -302,14 +302,14 @@ interface TaskRunView {
 }
 const taskRunProjection: RunProjection<TaskRunView> = { name: 'conversation-task/1', project: run => {
   // Only reasons the owner can act on are shown; other failures stay in the workbench.
-  const refused = run.status === 'failed' ? modelAccountCode(run.error) : undefined;
+  const refused = run.status === 'failed' ? modelAccountCode(run.error) : undefined, held = heldReport(run);
   const summary = run.plans.at(-1)?.summary.trim().slice(0, 240);
   const artifactTitles = [...new Set(run.artifacts.map(item => item.title.trim()).filter(Boolean))].slice(0, 8).map(title => title.length > 80 ? `${title.slice(0, 79)}…` : title);
   return {
     id: run.id, revision: run.revision, status: run.status, updatedAt: run.updatedAt, boundary: runBoardBoundary(run),
     putDownEndSeq: run.events.reduce((last, item) => PUT_DOWN_ENDS.has(item.type) ? Math.max(last, item.seq) : last, 0),
     memory: taskMemory(run), approval: pendingApproval(run), question: pendingQuestion(run), action: pendingAction(run), humanStep: pendingHumanStep(run),
-    ...(run.takeover && run.status === 'paused' ? { takenOver: { at: run.takeover.at } } : {}), execution: executionView(run), failure: refused ? modelAccountNotice(refused) : rejectedReport(run) ? '写了，但复核没通过。稿子和原因在任务页里，用之前自己核对。' : undefined,
+    ...(run.takeover && run.status === 'paused' ? { takenOver: { at: run.takeover.at } } : {}), execution: executionView(run), failure: refused ? modelAccountNotice(refused) : held ? HELD_REPORT_WORDS[held.kind].chat : undefined,
     ...(run.status === 'succeeded' ? { delivery: { ...(summary ? { planSummary: summary } : {}), ...(artifactTitles.length ? { artifactTitles } : {}) } } : {}), reply: runReply(run),
   };
 } };

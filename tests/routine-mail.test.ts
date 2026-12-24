@@ -65,6 +65,12 @@ describe('the mail', () => {
     expect(bare.text).toContain('一个例程写了，但复核没通过。正文和原因请在 AEEIS 里看。');
     expect(bare.text + bare.html).not.toContain('没有日期');
   });
+  it('says a report was left unfinished, and which steps are missing, before the part that exists', () => {
+    const mail = routineMail({ ...mailInput, kind: 'unfinished', text: '# 检索结果', reasons: ['撰写出稿包'] });
+    expect(mail.subject).toBe('简报没做完 · 12月23日');
+    expect(mail.text).toMatch(/^简报没做完就停下了。下面是停下之前写好的部分[\s\S]*还没做的步骤：\n- 撰写出稿包[\s\S]*# 检索结果/);
+    expect(mail.text + mail.html).not.toMatch(/#useful|复核没通过/);
+  });
   it('cuts a very long report and names no private one', () => {
     const long = routineMail({ ...mailInput, text: '长'.repeat(MAX_REPORT_CHARS + 5) });
     expect(long.text).toContain('后面还有，完整内容在这里');

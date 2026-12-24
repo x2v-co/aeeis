@@ -41,7 +41,12 @@ export function partialUnknownSection(run: AgentRun): string {
   const problems = run.steps.filter(step => step.status !== 'succeeded').flatMap(step => [...(step.finishRepair?.problems ?? []), ...(step.outputRecovery?.problems ?? [])]
     .map(problem => `${step.taskId}: ${problem.message}`));
   const sourceUnknowns = run.artifacts.flatMap(artifact => artifact.structured?.unknowns.map(item => item.text) ?? []);
-  const gaps = [...new Set([...(run.limitations ?? []), ...run.artifacts.flatMap(artifact => artifact.limitations ?? []), ...sourceUnknowns, ...problems])];
+  // What an earlier step left open may have been closed by a later one, so it is told as that step's, not the result's.
+  const nodes = run.plans.at(-1)?.nodes ?? [], needed = new Set(nodes.flatMap(node => node.dependsOn));
+  const last = nodes.length > 1 && !missing.length ? run.artifacts.filter(artifact => !needed.has(artifact.taskId)) : [];
+  const own = new Set(last.flatMap(artifact => artifact.limitations ?? []));
+  const stepOf = (text: string) => !last.length || own.has(text) ? undefined : nodes.find(node => run.artifacts.some(artifact => artifact.taskId === node.id && artifact.limitations?.includes(text)));
+  const gaps = [...new Set([...[...(run.limitations ?? []), ...run.artifacts.flatMap(artifact => artifact.limitations ?? [])].map(text => { const step = stepOf(text); return step ? `${step.title}：${text}` : text; }), ...sourceUnknowns, ...problems])];
   const review = run.review?.verdict === 'accepted' || !['succeeded', 'unknown'].includes(run.status) ? [] : [run.review
     ? `Independent review remains unresolved: ${run.review.summary}; ${run.review.issues.join('; ')}`
     : 'Independent review was not completed.'];

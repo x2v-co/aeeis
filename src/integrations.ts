@@ -94,7 +94,7 @@ export class ToolkitMcpGateway implements ToolGateway {
     const id = ++this.requestId;
     const response = await fetch(this.endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeoutMs), headers: { 'content-type': 'application/json', authorization: `Bearer ${this.token}`, ...extraHeaders }, body: JSON.stringify({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) }) });
     if (method === 'notifications/initialized' && response.status === 202) return {};
-    if (!response.ok) throw new Error(`Toolkit MCP returned HTTP ${response.status}`);
+    if (!response.ok) throw new ToolHttpError(`Toolkit MCP returned HTTP ${response.status}`, response.status);
     const body = z.record(z.string(), z.unknown()).parse(await response.json());
     if (body.error && typeof body.error === 'object') throw new Error(String((body.error as Record<string, unknown>).message ?? 'Toolkit MCP error'));
     return body.result;
@@ -126,7 +126,7 @@ export class ToolkitMcpGateway implements ToolGateway {
       const textOutput = parsed.content?.filter((item): item is { type: 'text'; text: string } => Boolean(item && typeof item === 'object' && (item as any).type === 'text' && typeof (item as any).text === 'string')).map(item => item.text).join('\n');
       return { status: parsed.isError ? 'failed' : 'completed', ...(parsed.structuredContent !== undefined ? { output: parsed.structuredContent } : { output: textOutput ?? null }), receipt };
     } catch (error) {
-      return { status: 'unknown', receipt: receiptSchema.parse({ schemaVersion: 'receipt/1', receiptId: 'receipt_' + randomUUID(), provider: 'toolkit_mcp', operation: request.toolId, requestHash, inputRefs: [request.taskId], outputRefs: [], capabilitiesUsed: [], startedAt: started.toISOString(), completedAt: new Date().toISOString(), status: 'unknown', errorCode: error instanceof Error ? 'transport_or_protocol' : 'unknown' }) };
+      return { status: 'unknown', output: lostAnswer(error), receipt: receiptSchema.parse({ schemaVersion: 'receipt/1', receiptId: 'receipt_' + randomUUID(), provider: 'toolkit_mcp', operation: request.toolId, requestHash, inputRefs: [request.taskId], outputRefs: [], capabilitiesUsed: [], startedAt: started.toISOString(), completedAt: new Date().toISOString(), status: 'unknown', errorCode: error instanceof Error ? 'transport_or_protocol' : 'unknown' }) };
     }
   }
 }
@@ -285,12 +285,12 @@ export class ConfiguredHttpToolGateway implements ToolGateway {
     const started = new Date(); const requestHash = digest(request);
     try {
       const response = await fetch(this.invokeUrl, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(request.timeoutMs), headers: { 'content-type': 'application/json', ...(this.token ? { authorization: 'Bearer ' + this.token } : {}) }, body: JSON.stringify({ schemaVersion: 'tool-invocation/1', ...request }) });
-      if (!response.ok) throw new Error('Tool gateway returned HTTP ' + response.status);
+      if (!response.ok) throw new ToolHttpError('Tool gateway returned HTTP ' + response.status, response.status);
       const parsed = z.object({ schemaVersion: z.literal('tool-result/1'), status: z.enum(['completed', 'failed', 'unknown']), output: z.unknown().optional(), outputRefs: z.array(z.string()).optional(), receipt: remoteReceiptSchema }).strict().parse(await response.json());
       return { status: parsed.status, receipt: parsed.receipt, ...(parsed.output === undefined ? {} : { output: parsed.output }), ...(parsed.outputRefs === undefined ? {} : { outputRefs: parsed.outputRefs }) };
     } catch (error) {
       const receipt = receiptSchema.parse({ schemaVersion: 'receipt/1', receiptId: 'receipt_' + randomUUID(), provider: 'tool-gateway', operation: request.toolId, requestHash, inputRefs: [request.taskId], outputRefs: [], capabilitiesUsed: [], startedAt: started.toISOString(), completedAt: new Date().toISOString(), status: 'unknown', errorCode: error instanceof Error ? 'transport_or_protocol' : 'unknown' });
-      return { status: 'unknown', receipt };
+      return { status: 'unknown', output: lostAnswer(error), receipt };
     }
   }
   async reconcile(request: ToolInvocation, receipt: Receipt): Promise<ToolResult> {
@@ -569,7 +569,7 @@ export class ToolkitRegistryGateway implements ToolGateway {
       // an auth/transport response without a receipt remains unknown.
       const legacyOk = typeof body.ok === 'boolean' ? body.ok : undefined;
       const completed = legacyOk === undefined ? response.ok && body.error === undefined : legacyOk;
-      if (!response.ok && providerReceipt === undefined) throw new Error('Toolkit execution returned HTTP ' + response.status);
+      if (!response.ok && providerReceipt === undefined) throw new ToolHttpError('Toolkit execution returned HTTP ' + response.status, response.status);
       const status: ToolResult['status'] = completed ? 'completed' : 'failed';
       const providerReceiptId = providerReceipt === undefined ? undefined : String(providerReceipt);
       // Prefer the schema-bound structured content (title, truncation and
@@ -590,7 +590,7 @@ export class ToolkitRegistryGateway implements ToolGateway {
       const receipt = makeToolkitReceipt({ request, requestHash, started, status, capabilities, response: body, ...(failure ? { errorCode: failure.errorCode } : {}), ...(providerReceiptId ? { providerReceipt: providerReceiptId } : {}) });
       return { status, output: result, ...(providerReceiptId ? { outputRefs: [`toolkit-receipt:${providerReceiptId}`] } : {}), receipt };
     } catch (error) {
-      return { status: 'unknown', receipt: makeToolkitReceipt({ request, requestHash, started, status: 'unknown', capabilities, errorCode: error instanceof Error ? 'transport_or_protocol' : 'unknown' }) };
+      return { status: 'unknown', output: lostAnswer(error), receipt: makeToolkitReceipt({ request, requestHash, started, status: 'unknown', capabilities, errorCode: error instanceof Error ? 'transport_or_protocol' : 'unknown' }) };
     }
   }
 
@@ -631,6 +631,14 @@ export function toolkitCredits(response: unknown): number | undefined {
   return pick(receipt?.credits) ?? pick(cost?.amount);
 }
 
+/** An HTTP answer from the tool service itself, without a receipt. */
+class ToolHttpError extends Error { constructor(message: string, readonly status: number) { super(message); } }
+/** Why a call has no answer, for the Run's record. fetch() hides the network's own reason in `cause`. */
+export function lostAnswer(error: unknown): { error: string; httpStatus?: number } {
+  const cause = error instanceof Error && error.cause && typeof error.cause === 'object' ? (error.cause as { code?: unknown }).code : undefined;
+  const message = error instanceof z.ZodError ? 'The answer was not in the expected form' : error instanceof Error ? error.message : 'unknown error';
+  return { error: `${message}${typeof cause === 'string' ? ` (${cause})` : ''}`.slice(0, 200), ...(error instanceof ToolHttpError ? { httpStatus: error.status } : {}) };
+}
 function makeToolkitReceipt(input: { request: ToolInvocation; requestHash: string; started: Date; status: ToolResult['status']; capabilities: string[]; response?: unknown; providerReceipt?: string; errorCode?: string }): Receipt {
   const credits = toolkitCredits(input.response);
   return receiptSchema.parse({

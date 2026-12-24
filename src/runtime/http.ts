@@ -337,7 +337,7 @@ export function buildApp(options: Options) {
     },
     report: async run => {
       const scope = { owner: run.owner, tenantId: run.tenantId ?? 'local' }, engine = options.engine;
-      return engine ? earlierAnswer(options.repository, run.id, scope, run.privacy ?? 'internal', (item, access) => engine.authorizeThreadHistory(item, scope, access), { rejected: true }) : undefined;
+      return engine ? earlierAnswer(options.repository, run.id, scope, run.privacy ?? 'internal', (item, access) => engine.authorizeThreadHistory(item, scope, access), { held: true }) : undefined;
     },
   }) : undefined;
   const draftChanges = options.draftChanges && options.engine?.modelConfigured ? new DraftChanges(options.draftChanges, { rewrite: (request, scope) => options.engine!.rewriteDraft(request, scope) }) : undefined;

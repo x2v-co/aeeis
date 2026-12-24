@@ -29,7 +29,7 @@ import type { ModelAdapter, ModelRequest, ModelResponse } from './model.js';
 import { ModelAccountRefused, ModelOutcomeUnknown, ModelTimeout, ModelResponseIncomplete, ModelResponseRejected, modelAccountNotice } from './model.js';
 import { BotBackgroundError, composeBotBackground } from '../bot-background.js';
 import { NotFound, type RunRepository } from './repository.js';
-import { receiptSchema } from '../integrations.js';
+import { lostAnswer, receiptSchema } from '../integrations.js';
 import { LOCAL_TOOLS_PROVIDER, isBrowserStepMiss, isLocalToolMiss, isRecoverableToolFailure, toolFailureDetails } from '../tool-failures.js';
 import type { VerifyInput } from '../executor.js';
 import { REPO_PUSH_TOOL, REPO_PUSH_VERSION } from '../repo-connector.js';
@@ -132,13 +132,18 @@ function scheduleAutoRetry(run: AgentRun): void {
   delete run.resumeStatus; delete run.error;
   event(run, 'tool.auto_retry_scheduled', { taskId: run.pendingTool!.taskId, toolId: run.pendingTool!.toolId, receiptId: run.pendingTool!.receiptId! });
 }
-/** True when the pending tool was interrupted by an AEEIS restart (not a provider answer) and is safe to re-issue. */
+/** True when the pending tool was interrupted by an AEEIS restart or a lost connection (not a provider answer) and is safe to re-issue. */
 export function isAutoRetryableInterruption(run: Pick<AgentRun, 'pendingTool' | 'toolReceipts'>): boolean {
   const pending = run.pendingTool;
   if (!pending?.receiptId || !AUTO_RETRY_TOOL_IDS.has(pending.toolId)) return false;
   const receipt = run.toolReceipts?.find(item => item.receiptId === pending.receiptId);
-  return receipt?.status === 'unknown' && receipt.provider === 'aeeis-recovery' && receipt.errorCode === 'worker_interrupted';
+  return receipt?.status === 'unknown' && (receipt.provider === 'aeeis-recovery' && receipt.errorCode === 'worker_interrupted' || receipt.errorCode === LOST_ANSWER);
 }
+/** The connection to a tool broke, or what came back was no answer: nothing says whether the tool did its work. */
+const LOST_ANSWER = 'transport_or_protocol';
+/** A page read or search that lost its answer is asked again this many times; then the step goes on without it. */
+const READ_RETRIES = 2;
+const readRetries = (run: AgentRun, idempotencyKey: string) => run.events.filter(item => item.type === 'tool.retry_scheduled' && item.data.idempotencyKey === idempotencyKey).length;
 function assertReviewVersion(run: AgentRun, version: number): void {
   if (run.actionApproval?.status === 'pending') throw new Conflict('这件 Run 在等一个动作的批准，不是计划的批准');
   if (run.status !== 'needs_approval' || run.plans.at(-1)?.version !== version) throw new Conflict('计划已更新或不在等待批准，请刷新后重试');
@@ -1352,6 +1357,8 @@ export class AgentEngine {
   /** Most automatic hops a derivation chain may take before the runtime stops
    * deriving successors (Project Pulse next actions). */
   readonly maxDerivationDepth: number;
+  /** Wait before a lost read is asked again, longer each time. */
+  private readonly toolRetryDelayMs = z.coerce.number().int().nonnegative().parse(process.env.AEEIS_TOOL_RETRY_DELAY_MS ?? 2_000);
   private readonly maxRecoverableToolFailures = z.coerce.number().int().nonnegative().parse(process.env.AEEIS_MAX_RECOVERABLE_TOOL_FAILURES ?? 3);
   private readonly maxRunRecoverableToolFailures = z.coerce.number().int().nonnegative().parse(process.env.AEEIS_MAX_RUN_RECOVERABLE_TOOL_FAILURES ?? 8);
   /** A finished answer that cites pages seen only in search results goes back once, so the step opens them first. Asked only
@@ -3138,6 +3145,7 @@ export class AgentEngine {
         + (!reason && !recovery && !step.finishRepair && checksSources(run) ? sourceCheck ? sourceCheckGuidance : openBeforeCitingGuidance : '')
         + (reason && sourceCheck && !recovery ? '\nsourceCheck.draft is your own finished answer. Return it complete, corrected only where the pages you opened contradict it.' : '')
         + (step.incompleteRetried ? incompleteRetryGuidance(step.incompleteRetried.finishReason) : '')
+        + (dependencies.some(artifact => artifact.limitations?.length) ? '\nLimitations in dependencies describe that earlier step alone. In your own limitations, state only the gaps that remain in this result once all dependencies are taken together; do not repeat one that another dependency or your own work has closed.' : '')
         + (reason ? '\nFINAL CALL: The execution/evidence allowance is exhausted. Tools, capabilities, delegations and questions are disallowed. Return only a finish decision now using evidence already received. Produce a useful partial answer, explicitly state limited evidence and what remains unverified. Follow the expected artifact schema, using unknowns only for source gaps and limitations for runtime limits. Do not claim exhaustive coverage.' : (legacy ? '\nSource continuations are optional: read only pages relevant to the task within executionBudget. Prefer the supplied full-data CSV statistics over scanning every row. Finish once you have sufficient evidence.' : '\nSource continuations are optional: read only pages relevant to the task within executionBudget. Prefer sources.csvQuery and the supplied full-data CSV statistics over scanning every row. Finish once you have sufficient evidence.'));
     const executorSystem = systemForLimit(proposedLimitReason) + evidenceWritingGuidance + sourceFidelityGuidance + earlierResultsGuidance
       + '\nFor questions, include missing as an array of concrete facts requested from the user, such as model, quantity and delivery city; capability means a requested tool or API, not missing case data.'
@@ -3838,13 +3846,15 @@ export class AgentEngine {
           }
           const evidenceRefs = [...new Set([...finishDecision.evidenceRefs, ...structuredEvidenceRefs])];
           const finalLimit = recoveryExhausted ? live.limitReason : limitReason ?? live.limitReason;
-          const limitations = [...new Set([...(finalLimit ? [finalLimit] : []), ...limitationNotes, ...dependencies.flatMap(artifact => artifact.limitations ?? [])])];
+          const limitations = [...new Set([...(finalLimit ? [finalLimit] : []), ...limitationNotes])];
+          // Earlier steps' limitations stay on their own artifacts and among the Run's notes. Copied here, they contradict
+          // a result that has closed them, and no revision can take them out (run_1a092652).
           if (limitations.length) {
             current.partial = true;
             // One line, whatever the notes contain: readers recognise it by that (src/readable-answer.ts).
             finishDecision.content = `Partial answer — limited evidence: ${limitations.join('; ').replace(/\s+/g, ' ')}.\n\n${finishDecision.content}`;
           }
-          const artifact = { id: id('artifact'), taskId: node.id, title: finishDecision.title, content: finishDecision.content, evidenceRefs, ...(limitations.length ? { partial: true, limitations } : {}), ...(structured ? { artifactType: finishDecision.artifactType!, structured } : {}), hash: digest(finishDecision), createdAt: now() };
+          const artifact = { id: id('artifact'), taskId: node.id, title: finishDecision.title, content: finishDecision.content, evidenceRefs, ...(limitations.length || dependencies.some(artifact => artifact.partial) ? { partial: true } : {}), ...(limitations.length ? { limitations } : {}), ...(structured ? { artifactType: finishDecision.artifactType!, structured } : {}), hash: digest(finishDecision), createdAt: now() };
           current.artifacts = current.artifacts.filter(previous => previous.taskId !== node.id);
           current.artifacts.push(artifact); live.status = 'succeeded';
           populateRunLimitations(current);
@@ -4210,21 +4220,28 @@ export class AgentEngine {
     let result: ToolResult;
     try {
       const reissue = Boolean(previous) && isAutoRetryableInterruption(run);
+      if (reissue && readRetries(run, pending.idempotencyKey)) await new Promise(resolve => setTimeout(resolve, this.toolRetryDelayMs * readRetries(run, pending!.idempotencyKey)));
       if (previous && !reissue && !this.tools.reconcile) throw new Error('Tool reconciliation is not configured');
       result = previous && !reissue
         ? await this.tools.reconcile!(providerRequest, previous)
         : await invokeForRun(this.tools, run, providerRequest);
       const approvedTool = run.approvedTools?.find(tool => tool.id === providerRequest.toolId && tool.version === providerRequest.toolVersion);
       validateToolResult(providerRequest, result, approvedTool?.capabilities);
-    } catch {
+    } catch (error) {
       // A thrown transport/protocol error does not prove the provider did no
       // work. Preserve a reservation receipt so retry cannot issue a new call.
-      result = { status: 'unknown', receipt: {
+      result = { status: 'unknown', output: lostAnswer(error), receipt: {
         ...(previous ?? { schemaVersion: 'receipt/1', receiptId: id('receipt'), provider: 'aeeis-runtime', operation: pending.toolId,
           requestHash: digest(providerRequest), inputRefs: [pending.taskId], outputRefs: [], capabilitiesUsed: [], startedAt: pending.requestedAt }),
-        status: 'unknown', errorCode: 'transport_or_protocol',
+        status: 'unknown', errorCode: LOST_ANSWER,
       } };
     }
+    // A read has no side effect to be unsure about, so a lost answer must not stop the whole Run.
+    const lostRead = result.status === 'unknown' && result.receipt.errorCode === LOST_ANSWER && AUTO_RETRY_TOOL_IDS.has(pending.toolId);
+    const lost = lostRead ? toolFailureDetails(result.output) : undefined, tries = readRetries(run, pending.idempotencyKey);
+    // A refusal (401, 403, 404…) is an answer: asking again changes nothing.
+    const refused = lost?.httpStatus !== undefined && lost.httpStatus < 500 && ![408, 425, 429].includes(lost.httpStatus);
+    const retry = lostRead && !refused && tries < READ_RETRIES, giveUp = lostRead && !retry;
     // §5.5: the login browser waits for a person. The card names the login; read before the Run's lock is taken.
     const askedHuman = result.status === 'completed' && pending.toolId === 'browser' ? askHumanOf(result.output) : undefined;
     const humanSession = askedHuman ? browserSession(pending.toolId, pending.input) : undefined;
@@ -4252,7 +4269,7 @@ export class AgentEngine {
       const budgetError = globalError?.message ?? externalSettlementError(current);
       // Unknown is not a final admission decision. Its provider reservation
       // stays reconcilable and final authorization is determined at that commit.
-      const authorization = result.status === 'unknown' ? undefined : toolAuthorization(current, pending, budgetError);
+      const authorization = result.status === 'unknown' && !giveUp ? undefined : toolAuthorization(current, pending, budgetError);
       if (authorization) settledReceipt.authorization = authorization;
       const { executionToken: _attempt, ...reconcilable } = pending;
       event(current, 'external.usage_recorded', { receiptId: settledReceipt.receiptId, usage: current.externalUsage });
@@ -4265,20 +4282,26 @@ export class AgentEngine {
       const paused = current.status === 'paused';
       const localToolMiss = result.status === 'failed' && isLocalToolMiss(settledReceipt);
       const browserStepMiss = localToolMiss && isBrowserStepMiss(settledReceipt);
-      const failure = result.status === 'failed' ? toolFailureDetails(result.output, settledReceipt.errorCode, browserStepMiss) : undefined;
+      const failure = giveUp ? { errorCode: 'no_answer', ...(lost!.httpStatus === undefined ? {} : { httpStatus: lost!.httpStatus }),
+        message: `${refused ? 'The tool service refused this call' : `The tool did not answer after ${tries + 1} tries`}: ${lost!.message}. Nothing was read. Use another source, or continue without it and say so in limitations.` }
+        : result.status === 'failed' ? toolFailureDetails(result.output, settledReceipt.errorCode, browserStepMiss) : undefined;
       // Events survive replanning/restarts, so neither can reset these allowances (limitAfterFailures).
-      const recoverable = failure && authorization?.decision === 'authorized' && !budgetError && (localToolMiss || isRecoverableToolFailure(failure))
+      const recoverable = failure && authorization?.decision === 'authorized' && !budgetError && (localToolMiss || giveUp || isRecoverableToolFailure(failure))
         && this.maxRecoverableToolFailures > 0 && this.maxRunRecoverableToolFailures > 0;
       const observation = recoverable ? { error: { recoverable: true, ...failure }, receiptId: settledReceipt.receiptId }
         : { ...(result.output === undefined ? {} : { output: result.output }), outputRefs: result.outputRefs ?? [], receiptId: settledReceipt.receiptId };
-      if (live && authorization?.decision === 'authorized') live.observations.push({ tool: pending.toolId, argument: JSON.stringify(pending.input), result: observation });
-      if (result.status === 'unknown') {
+      if (live && authorization?.decision === 'authorized' && (recoverable || !giveUp)) live.observations.push({ tool: pending.toolId, argument: JSON.stringify(pending.input), result: observation });
+      if (retry) {
+        current.pendingTool = { ...reconcilable, receiptId: settledReceipt.receiptId, reconcileInFlight: false };
+        current.status = 'running'; delete current.error;
+        event(current, 'tool.retry_scheduled', { taskId: pending.taskId, toolId: pending.toolId, receiptId: settledReceipt.receiptId, idempotencyKey: pending.idempotencyKey, reason: lost!.message });
+      } else if (result.status === 'unknown' && !(giveUp && recoverable)) {
         current.pendingTool = { ...reconcilable, receiptId: settledReceipt.receiptId, reconcileInFlight: false };
         current.status = 'unknown';
         current.resumeStatus = 'running';
         current.error = 'External tool execution outcome is unknown; reconcile the provider before retrying.';
-        event(current, previous ? 'tool.reconciled' : 'tool.unknown', { taskId: pending.taskId, toolId: pending.toolId, receiptId: settledReceipt.receiptId, outcome: 'unknown' });
-      } else if (result.status === 'failed') {
+        event(current, previous ? 'tool.reconciled' : 'tool.unknown', { taskId: pending.taskId, toolId: pending.toolId, receiptId: settledReceipt.receiptId, outcome: 'unknown', ...(typeof (result.output as { error?: unknown } | undefined)?.error === 'string' ? { reason: toolFailureDetails(result.output).message.slice(0, 200) } : {}) });
+      } else if (result.status === 'failed' || giveUp) {
         delete current.pendingTool;
         if (recoverable) {
           current.status = 'running'; delete current.error;

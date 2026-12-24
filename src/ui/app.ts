@@ -4,7 +4,7 @@ import type { PlanComparison } from '../runtime/graphs.js';
 import { planningDecision, planningRefusal } from '../runtime/planning-shape.js';
 import { conversationTaskOrder, type ConversationMessageSource } from '../conversations.js';
 import { answerArtifact, readableAnswer } from '../readable-answer.js';
-import { rejectedReport, rejectionReasons } from '../rejected-report.js';
+import { HELD_REPORT_WORDS, heldReport } from '../rejected-report.js';
 import { findDrafts, type Draft } from '../drafts.js';
 import { askText, askYes } from './ask.js';
 import { planReview } from './plan-review.js';
@@ -425,7 +425,7 @@ function eventLabel(type: string): string {
     'plan.auto_approved': '计划已按审核档自动放行', 'plan.approval_requested': '模型请求批准',
     'model.selected': '模型已选择', 'model.started': '模型开始调用', 'model.completed': '模型调用完成', 'model.usage.recorded': '模型用量已记录',
     'skill.selected': '工作方式已选择', 'skill.completed': '工作方式已完成',
-    'tool.requested': '等待工具回执', 'tool.completed': '工具已返回', 'tool.failed': '工具调用失败', 'tool.unknown': '工具结果待核查', 'tool.reconciled': '工具结果已核查',
+    'tool.requested': '等待工具回执', 'tool.completed': '工具已返回', 'tool.failed': '工具调用失败', 'tool.unknown': '工具结果待核查', 'tool.retry_scheduled': '没收到工具的回复，再试一次', 'tool.reconciled': '工具结果已核查',
     'agent.requested': '已请求外部 Agent', 'agent.progress': '外部 Agent 有进展', 'agent.completed': '外部 Agent 已完成', 'agent.failed': '外部 Agent 调用失败', 'agent.unknown': '外部 Agent 结果待核查',
     'external.usage.recorded': '外部用量已记录', 'external.usage_recorded': '外部用量已记录', 'external.budget_stopped': '外部预算已停止',
     'model.usage_recorded': '模型用量已记录',
@@ -11961,8 +11961,8 @@ function render(run: RunView): void {
   syncAnswerFirst(run);
   const validationEvent = [...run.events].reverse().find(event => event.type === 'run.failed' && event.data?.validation?.issues?.length);
   const validationText = validationEvent?.data?.validation?.issues?.slice(0, 3).map(issue => `${issue.path ?? '$'}：${issue.message ?? '格式不符合要求'}`).join('；');
-  // A report its review turned down says why above its text, in place of the runtime's own line.
-  $('run-error').textContent = rejectedReport(run) ? '' : run.error ? `${run.error}${validationText ? ` · ${validationText}` : ''}` : '';
+  // A report its review turned down, or that was left unfinished, says why above its text, in place of the runtime's own line.
+  $('run-error').textContent = heldReport(run) ? '' : run.error ? `${run.error}${validationText ? ` · ${validationText}` : ''}` : '';
   const traffic = run.evolutionTraffic ?? [];
   $('evolution-traffic').textContent = traffic.length
     ? `RSI traffic：${traffic.map(item => `${item.target}=${item.selected ? item.candidateId : 'base'} (${item.percentage / 100}% · bucket ${item.bucket})`).join('；')}`
@@ -12299,7 +12299,7 @@ function memoryWritebackForm(run: RunView, artifact: RunView['artifacts'][number
 // A finished task opens on its answer, the way a person replies. How it got there (progress, the computer, usage,
 // metrics, the raw output and its evidence) opens from one button, for this task only.
 let processOpenFor = '';
-function answerFirst(run: RunView): boolean { return (run.status === 'succeeded' && run.artifacts.length > 0) || Boolean(rejectedReport(run)); }
+function answerFirst(run: RunView): boolean { return (run.status === 'succeeded' && run.artifacts.length > 0) || Boolean(heldReport(run)); }
 function syncAnswerFirst(run: RunView): void {
   const detail = $('detail');
   const open = processOpenFor === run.id;
@@ -12400,16 +12400,16 @@ function renderDeliveryArtifact(run: RunView): void {
   if (!readOnlyShare) actions.append(artifactDownloadLink(run.id, artifact, { getToken, onError: message }));
   actions.append(open);
   box.insertBefore(actions, answer);
-  const rejected = rejectedReport(run);
-  if (rejected) {
+  const held = heldReport(run);
+  if (held) {
     const warning = element('div', '', 'report-rejected'), reasons = element('ul');
     warning.setAttribute('role', 'note');
-    reasons.append(...rejectionReasons(run.review!).map(reason => element('li', reason)));
-    warning.append(element('strong', '复核没通过'), element('p', '下面是没改好的稿子：先看原因，用之前自己核对。'), reasons);
+    reasons.append(...held.reasons.map(reason => element('li', reason)));
+    warning.append(element('strong', HELD_REPORT_WORDS[held.kind].headline), element('p', HELD_REPORT_WORDS[held.kind].caution), ...(held.kind === 'unfinished' ? [element('p', `${HELD_REPORT_WORDS.unfinished.reasons}：`)] : []), reasons);
     box.insertBefore(warning, actions);
   }
-  const drafts = readOnlyShare || (run.status !== 'succeeded' && !rejected) ? [] : findDrafts(readable.text);
-  if (drafts.length) box.insertBefore(reportDrafts(run.id, drafts, run.canEdit === true && !rejected), answer);
+  const drafts = readOnlyShare || (run.status !== 'succeeded' && !held) ? [] : findDrafts(readable.text);
+  if (drafts.length) box.insertBefore(reportDrafts(run.id, drafts, run.canEdit === true && !held), answer);
   if (!readOnlyShare && run.origin === 'routine' && run.status === 'succeeded') answer.after(reportRating(run.id, 'run'));
 }
 
