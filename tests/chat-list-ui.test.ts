@@ -99,10 +99,10 @@ describe('消息 list', () => {
     expect(badge('阿研')).toBe('');
   });
 
-  it('waits for the bottom of the transcript before marking a chat read', async () => {
-    const { h } = chatsHarness();
+  it('opens a chat at its newest message, and leaves a later one unread while the person is further up', async () => {
+    const { h, counts } = chatsHarness();
     start(h.fetch, { ...noDemo, setup: window => {
-      // The transcript scrolls and is not at its end.
+      // The transcript is longer than its box.
       Object.defineProperty(window.HTMLElement.prototype, 'scrollHeight', { configurable: true, get() { return this.id === 'conversation-messages' ? 1000 : 0; } });
       Object.defineProperty(window.HTMLElement.prototype, 'clientHeight', { configurable: true, get() { return this.id === 'conversation-messages' ? 200 : 0; } });
     } });
@@ -111,12 +111,21 @@ describe('消息 list', () => {
     await vi.waitFor(() => expect(badge('阿研')).toBe('2'));
     row('阿研').click();
     await vi.waitFor(() => expect(el('conversation-messages').textContent).toContain('简报到了：周报'));
+    const list = el('conversation-messages');
+    const reads = () => h.posts.filter(post => post.url === '/api/chats/conv_ayan/read').map(post => post.body.count);
+    expect(list.scrollTop).toBeGreaterThanOrEqual(800);
+    await vi.waitFor(() => expect(reads()).toEqual([3]));
+    list.scrollTop = 100;
+    list.dispatchEvent(new dom.window.Event('scroll'));
+    counts.conv_ayan = 4;
+    intervals.find(item => item.ms === 2000)!.callback();
+    await vi.waitFor(() => expect(badge('阿研')).toBe('1'));
     await new Promise(resolve => setTimeout(resolve, 300));
-    expect(h.posts.some(post => post.url === '/api/chats/conv_ayan/read')).toBe(false);
-    expect(badge('阿研')).toBe('2');
-    el('conversation-messages').scrollTop = 800;
-    el('conversation-messages').dispatchEvent(new dom.window.Event('scroll'));
-    await vi.waitFor(() => expect(h.posts.find(post => post.url === '/api/chats/conv_ayan/read')?.body).toEqual({ count: 3 }));
+    expect(reads()).toEqual([3]);
+    expect(list.scrollTop).toBe(100);
+    list.scrollTop = 800;
+    list.dispatchEvent(new dom.window.Event('scroll'));
+    await vi.waitFor(() => expect(reads()).toEqual([3, 4]));
   });
 
   it('keeps a retired Bot as read-only history, out of 新建', async () => {

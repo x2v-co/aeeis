@@ -731,16 +731,10 @@ function syncCurrentRunToggle(run?: RunView): void {
   control.title = currentRunOpen ? '收起当前运行工作区' : '查看当前运行、交付和下一步';
   control.dataset.state = currentRunOpen ? 'expanded' : 'ready';
 }
-/** Where the chat was scrolled to when a task covered it; hiding the list resets it. */
-let coveredChat: { top: number; atEnd: boolean } | undefined;
 /** An opened task takes the stage and the chat waits behind it. `besideChat` keeps the chat: the task shows in the
  * workbench only, for a task that finished by itself while the person may be typing. */
 function setCurrentRunOpen(enabled: boolean, besideChat = false): void {
   const opening = enabled && !currentRunOpen;
-  const covers = enabled && !besideChat;
-  const messages = $('conversation-messages');
-  if (covers && !coveredChat && messages) coveredChat = { top: messages.scrollTop, atEnd: scrolledToEnd(messages) };
-  if (!enabled) coveredChat = undefined;
   document.body.classList.toggle('run-beside', enabled && besideChat);
   currentRunOpen = enabled;
   if (!enabled && runDetailsMode) setRunDetailsMode(false);
@@ -762,11 +756,9 @@ function leaveRun(): void {
   currentId = '';
   current = undefined;
   localStorage.removeItem('aeeis.run');
-  const covered = coveredChat;
   setCurrentRunOpen(false);
   renderRunQueue(runSummaries);
-  const messages = $('conversation-messages');
-  if (messages && covered) messages.scrollTop = covered.atEnd ? messages.scrollHeight : covered.top;
+  settleTranscript('conversation-messages');
   scheduleMarkRead();
 }
 $('run-back')?.addEventListener('click', () => {
@@ -3990,6 +3982,7 @@ async function readOlderChannelPage(): Promise<void> {
   groupEvents = [...(page.items ?? []).filter(event => !seen.has(event.id)), ...groupEvents];
   channelOlderCursor = page.previousCursor;
   channelHistoryPages += 1;
+  stopFollowing('group-transcript');
   renderGroupTranscript();
   void refreshHandoffViews();
 }
@@ -5743,6 +5736,67 @@ function scrolledToEnd(node: HTMLElement | null): boolean {
   const page = document.scrollingElement as HTMLElement | null;
   return !page || page.scrollHeight <= page.clientHeight + 1 || page.scrollTop + page.clientHeight >= page.scrollHeight - 32;
 }
+/** Where each transcript stands. A chat opens at its newest message and follows new ones while the person is at the
+ * end; anywhere else it keeps their place, also when older messages load above it. */
+type TranscriptId = 'conversation-messages' | 'group-transcript';
+const transcriptPlaces: Record<TranscriptId, { chat: string; following: boolean; top: number }> = {
+  'conversation-messages': { chat: '', following: true, top: 0 },
+  'group-transcript': { chat: '', following: true, top: 0 },
+};
+/** The boxes that scroll a transcript: itself, or on a phone the stage around a group's. */
+function scrollBoxes(node: HTMLElement): HTMLElement[] {
+  const boxes: HTMLElement[] = [];
+  for (let box: HTMLElement | null = node; box; box = box.parentElement) {
+    if (box.scrollHeight > box.clientHeight + 1 && ['auto', 'scroll'].includes(getComputedStyle(box).overflowY)) boxes.push(box);
+  }
+  return boxes;
+}
+/** Puts a transcript back in its place, after a render or when it comes back on screen. */
+function settleTranscript(id: TranscriptId): void {
+  const list = $(id), place = transcriptPlaces[id];
+  // Hidden, it has no place to scroll to; it is settled when it shows.
+  if (!list || list.clientHeight === 0) return;
+  const boxes = scrollBoxes(list);
+  if (place.following) for (const box of boxes) box.scrollTop = box.scrollHeight;
+  else if (boxes[0]) boxes[0].scrollTop = place.top;
+}
+function noteTranscriptPlace(id: TranscriptId): void {
+  const list = $(id);
+  if (!list || list.clientHeight === 0) return;
+  transcriptPlaces[id].following = scrolledToEnd(list);
+  transcriptPlaces[id].top = scrollBoxes(list)[0]?.scrollTop ?? 0;
+}
+/** Call before rebuilding a transcript; the returned function, called after, puts it in place. `sent` is true when the
+ * newest message is the person's own and new here: sending goes to the end from anywhere. */
+function holdTranscript(id: TranscriptId, chat: string): (sent?: boolean) => void {
+  const list = $(id), place = transcriptPlaces[id];
+  const rows = () => [...list.querySelectorAll<HTMLElement>(':scope > [data-message-id]')];
+  const edge = list.getBoundingClientRect().top;
+  const held = list.clientHeight > 0 ? rows().find(row => row.getBoundingClientRect().bottom > edge) : undefined;
+  const heldId = held?.dataset.messageId, heldTop = held?.getBoundingClientRect().top ?? 0;
+  return (sent = false) => {
+    if (place.chat !== chat || sent) place.following = true;
+    // An empty first render is not the chat yet.
+    if (rows().length) place.chat = chat;
+    if (!place.following && heldId) {
+      const row = rows().find(item => item.dataset.messageId === heldId), box = scrollBoxes(list)[0];
+      if (row && box) place.top = box.scrollTop + row.getBoundingClientRect().top - heldTop;
+    }
+    settleTranscript(id);
+  };
+}
+/** Older messages are about to load above: stay at the oldest one shown, not at the end. */
+function stopFollowing(id: TranscriptId): void {
+  const box = scrollBoxes($(id))[0];
+  if (box) box.scrollTop = 0;
+  transcriptPlaces[id].following = false;
+  transcriptPlaces[id].top = 0;
+}
+// A list that shows again, or loses height to a taller composer, returns to its place.
+if (typeof ResizeObserver === 'function') {
+  const watcher = new ResizeObserver(entries => { for (const entry of entries) settleTranscript(entry.target.id as TranscriptId); });
+  for (const id of Object.keys(transcriptPlaces)) { const list = $(id); if (list) watcher.observe(list); }
+}
 let markReadTimer: ReturnType<typeof setTimeout> | undefined;
 function scheduleMarkRead(): void {
   if (markReadTimer) return;
@@ -6199,7 +6253,7 @@ async function openGroup(id: string): Promise<void> {
       if (linked.agentId) { await openLifeThread(linked.agentId); return; }
     }
   }
-  if (openGroupId !== id) { groupMembers = []; resetChannelLog(); handoffViews.clear(); hideChannelSurfaces(); clearChannelUpgrades(); trackUi('ui.channel.open', id); }
+  if (openGroupId !== id) { groupMembers = []; resetChannelLog(); handoffViews.clear(); hideChannelSurfaces(); clearChannelUpgrades(); transcriptPlaces['group-transcript'].chat = ''; trackUi('ui.channel.open', id); }
   openGroupId = id;
   groupDraftOpen = false;
   showRoster(false);
@@ -6482,6 +6536,8 @@ function renderGroupTranscript(): void {
   list.querySelectorAll<HTMLTextAreaElement>('textarea[data-reject]').forEach(field => {
     if (field.dataset.reject) rejectDrafts.set(field.dataset.reject, field.value);
   });
+  const newestBefore = list.lastElementChild instanceof HTMLElement ? list.lastElementChild.dataset.messageId : undefined;
+  const settle = holdTranscript('group-transcript', openGroupId);
   list.replaceChildren();
   const earlier = earlierChannelCount();
   if (earlier > 0 || channelOlderCursor) {
@@ -6493,6 +6549,7 @@ function renderGroupTranscript(): void {
     older.addEventListener('click', () => {
       if (!fromServer) {
         channelHistoryPages += 1;
+        stopFollowing('group-transcript');
         renderGroupTranscript();
         void refreshHandoffViews();
         return;
@@ -6511,6 +6568,7 @@ function renderGroupTranscript(): void {
   }
   for (const event of shown) {
     const item = element('li', '', 'group-message');
+    item.dataset.messageId = event.id;
     item.dataset.type = event.type;
     item.dataset.kind = event.type === 'system' ? 'system' : event.actorType === 'agent' ? 'bot' : event.type === 'message' ? 'human' : event.type;
     const heading = element('header');
@@ -6548,6 +6606,8 @@ function renderGroupTranscript(): void {
     appendSentHandoff(item, event, shown);
     list.append(item);
   }
+  const newest = shown.at(-1);
+  settle(Boolean(newest && newest.type === 'message' && newest.id !== newestBefore && eventAuthor(newest) === '你'));
   syncGroupSpeaker();
   renderMentions();
 }
@@ -7625,6 +7685,8 @@ function renderConversation(): void {
     messages.querySelectorAll<HTMLTextAreaElement>('textarea[data-question-answer]').forEach(field => {
       if (field.dataset.questionAnswer && field.value) questionDrafts.set(field.dataset.questionAnswer, field.value);
     });
+    const newestBefore = messages.lastElementChild instanceof HTMLElement ? messages.lastElementChild.dataset.messageId : undefined;
+    const settle = holdTranscript('conversation-messages', conversation?.id ?? '');
     messages.replaceChildren();
     // One plan card per task, under the latest message that asked it to run.
     const planMessage = new Map<string, string>();
@@ -7696,6 +7758,8 @@ function renderConversation(): void {
     $('conversation-earlier').hidden = !conversation?.hasEarlierMessages;
     $('conversation-empty').hidden = Boolean(conversation?.messages.length);
     $('conversation-tasks-empty').hidden = Boolean(conversation?.tasks.length);
+    const newest = conversation?.messages.at(-1);
+    settle(newest?.role === 'user' && !newest.source && newest.id !== newestBefore);
   }
   updateConversationControls();
 }
@@ -8458,7 +8522,10 @@ $('profile-close')?.addEventListener('click', closeProfile);
 $('profile')?.addEventListener('click', event => { if (event.target === $('profile')) closeProfile(); });
 document.addEventListener('keydown', event => { if (event.key === 'Escape' && !$('profile')?.hidden) closeProfile(); });
 // Reading to the bottom of an open chat clears its unread count.
-document.addEventListener('scroll', () => scheduleMarkRead(), { capture: true, passive: true });
+document.addEventListener('scroll', () => {
+  noteTranscriptPlace(rosterView() === 'group' ? 'group-transcript' : 'conversation-messages');
+  scheduleMarkRead();
+}, { capture: true, passive: true });
 document.addEventListener('visibilitychange', () => scheduleMarkRead());
 $('bot-group-draft')?.addEventListener('submit', createBotGroup);
 $('gb-new-bot-group')?.addEventListener('click', () => {
@@ -12637,6 +12704,7 @@ $('conversation-earlier').onclick = () => {
   void api<ConversationView>(`/conversations/${encodeURIComponent(id)}?before=${encodeURIComponent(first)}`).then(page => {
     if (conversationEpoch !== epoch || conversation?.id !== id) return;
     if (page.revision !== conversation.revision) throw new Error('对话已更新，请刷新后再读取更早消息');
+    stopFollowing('conversation-messages');
     conversation = { ...conversation, messages: [...page.messages, ...conversation.messages], hasEarlierMessages: page.hasEarlierMessages ?? false };
     renderConversation();
   }).catch(error => { $('conversation-error').textContent = errorMessage(error); }).finally(() => { if (conversationEpoch === epoch) { conversationBusy = false; updateConversationControls(); } });
