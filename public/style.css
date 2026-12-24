@@ -212,7 +212,6 @@ body.run-details-mode #detail .run-secondary { animation: section-in .45s var(--
 .status-card strong { color: var(--ink); font-size: 12px; }
 .status-card small { font-size: 12px; line-height: 1.45; }
 .status-card.ready { border-color: #b7d4c4; background: #f3faf6; }
-.status-card.ready::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--cyan); box-shadow: none; }
 .status-card.off { opacity: .72; }
 .status-card.warn { border-color: #e4d0a4; background: #fbf6ea; }
 .layout { display: grid; grid-template-columns: minmax(310px, 360px) minmax(0, 1fr); gap: 28px; align-items: start; }
@@ -231,7 +230,7 @@ body.run-details-mode #detail .run-secondary { animation: section-in .45s var(--
 form { display: grid; gap: 12px; }
 textarea, input, select { width: 100%; border: 1px solid var(--line-strong); border-radius: 4px; padding: 10px 11px; color: var(--ink); background: #fff; font: inherit; font-size: 13px; transition: border-color .2s ease, box-shadow .2s ease; }
 textarea { resize: vertical; }
-textarea::placeholder, input::placeholder { color: #8a7d70; }
+textarea::placeholder, input::placeholder { color: var(--muted); }
 textarea:focus, input:focus, select:focus { outline: none; border-color: var(--ink); box-shadow: 0 0 0 3px rgba(28, 25, 22, .08); }
 button { border: 1px solid var(--line-strong); border-radius: 4px; padding: 9px 12px; color: var(--ink); background: var(--surface); font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; transition: border-color .2s ease, background .2s ease, color .2s ease; }
 button:hover { border-color: var(--ink); color: var(--ink); background: #fff; transform: none; box-shadow: none; }
@@ -1561,8 +1560,7 @@ body.gb.conversation-mode #quick-run,
 body.gb.conversation-mode #intent-presets,
 body.gb.conversation-mode #intent-toggle { display: none !important; }
 body.gb.conversation-mode #gb-computer .workbench-nav { display: flex !important; }
-body.gb.conversation-mode #gb-computer .system-status,
-body.gb.conversation-mode #gb-computer #access-panel { display: flex !important; }
+body.gb.conversation-mode #gb-computer .system-status { display: block !important; }
 body.gb.conversation-mode #gb-computer #access-panel { display: flex !important; }
 body.gb.conversation-mode.computer-open #gb-computer { display: flex !important; }
 body.gb .quick-input-row textarea { width: auto; flex: 1; height: 44px; min-height: 44px; resize: none; }
@@ -1793,9 +1791,7 @@ body.gb.conversation-mode #conversation-status:empty, body.gb.conversation-mode 
 .report-draft-change small { grid-column: 1 / -1; }
 .report-draft-asked:not([hidden]) { display: block; margin: 0 0 8px; }
 @media (max-width: 640px) { .report-draft-change { grid-template-columns: 1fr; justify-items: end; } .report-draft-change textarea { width: 100%; } .report-draft-change small { justify-self: start; } }
-.run-process-toggle { float: right; margin: 0 0 8px 12px; font-size: 12px; }
-/* Beside the button a phone leaves half its width for the report. */
-@media (max-width: 640px) { .run-process-toggle { float: none; margin-left: 0; } }
+.run-process-toggle { font-size: 12px; }
 
 /* Sign-in screen: covers the page until this browser is signed in. */
 .signin-gate { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: 16px; background: var(--paper, #fff); }
@@ -1982,3 +1978,65 @@ body.gb.conversation-mode #conversation-messages:not(:empty):not([hidden]) { min
 .ask-actions button { width: auto; min-width: 88px; min-height: 40px; margin: 0; }
 .ask-actions button:focus { outline: 2px solid var(--blue, #2563eb); outline-offset: 2px; }
 .ask-actions .ask-danger, .ask-actions .ask-danger:hover { border-color: var(--red, #c62828); background: var(--red, #c62828); color: #fff; }
+
+/* An opened task takes the stage; the chat waits behind it and 「返回对话」 or the Bot's row brings it back. Sharing the
+   stage cut the composer in half. A task that finishes by itself (run-beside) opens in the workbench and leaves the chat. */
+body.gb.conversation-mode.run-open:not(.run-beside) #conversation-panel { display: none !important; }
+body.gb.conversation-mode.run-beside #detail { display: none !important; }
+#run-back { display: none; }
+body.gb.conversation-mode #run-back { display: inline-flex; margin: 0 0 12px; }
+body.gb #detail { width: 100%; max-width: 760px; margin-inline: auto; padding-inline: 16px; }
+body.gb #detail #delivery-summary,
+body.gb #detail #run-activity,
+body.gb #detail #run-decision,
+body.gb #detail #input-panel { max-width: none; }
+body.gb #run-workspace .run-heading > div { width: 100%; }
+body.gb #run-title { margin-left: auto; }
+body.gb #run-phases { margin-top: 20px; }
+/* A row of its own: floated, it took a third of the width from the report beside it. */
+body.gb .run-process-toggle:not([hidden]) { display: block; margin: 0 0 12px auto; }
+
+/* Roster: one left edge for headings, counts, filters and rows. */
+body.gb #gb-new-message { margin-left: auto; }
+body.gb #run-queue .queue-heading > div:first-child { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding-inline: 8px; }
+body.gb #run-queue .queue-heading h2 { margin: 4px 0; }
+body.gb .run-filters { gap: 2px; margin-top: 4px; }
+body.gb .run-filters button { padding: 4px 6px; }
+body.gb.computer-open .run-filters { gap: 0; }
+body.gb.computer-open .run-filters button { padding-inline: 4px; }
+body.gb #runs-empty { margin-inline: 8px; }
+body.gb .gb-foot-team { display: none; }
+
+/* 正在做的事 sits on the same column as the messages under it. */
+body.gb.conversation-mode .conversation-task-pane { width: 100%; max-width: 728px; margin-inline: auto; padding: 0; border: 1px solid var(--line); border-radius: 8px; }
+#conversation-tasks-strip { padding: 8px 12px; border: 0; }
+
+/* Composer: small controls stay small, and the footer only takes room when it has something to say. */
+@media (min-width: 861px) {
+  body.gb.conversation-mode #conversation-composer .conversation-actions button { min-height: 28px; padding: 4px 8px; }
+  body.gb.conversation-mode #entry-defaults button { min-height: 24px; padding: 2px 8px; }
+}
+body.gb.conversation-mode .gb-composer { padding-block: 0; border-top: 0; }
+body.gb.conversation-mode #configuration[data-state="ready"]:not([data-tools-down="true"]) { display: none !important; }
+body.gb.conversation-mode .gb-composer #error:not(:empty) { margin: 8px 0 12px; }
+
+/* Workbench: reading size and link color from the design, not the browser's. */
+body.gb .gb-pane { font-size: 13px; line-height: 1.6; }
+body.gb .gb-pane h3 { margin: 16px 0 6px; font-size: 13px; }
+body.gb .gb-pane a { color: var(--ink); text-underline-offset: 3px; }
+body.gb .gb-pane .settings-section p { margin-block: 6px 10px; }
+.settings-tabs { gap: 2px; }
+.settings-tabs button { padding: 4px 9px; font-size: 12px; }
+body.gb .system-status-heading { display: block; }
+.status-card { align-content: start; }
+
+@media (max-width: 860px) {
+  /* The task strip is hidden here, so the chat is the only row; as the first of two it left a gap under the composer. */
+  body.gb.conversation-mode .conversation-layout { grid-template-rows: minmax(0, 1fr); }
+  body.gb #detail { padding-inline: 0; }
+  /* The Bot's name needs the width: the team link moves to the foot of the roster. */
+  body.gb #gb-alt-ui { display: none; }
+  body.gb .gb-foot-team { display: inline-flex; flex: 1; align-items: center; justify-content: center; color: var(--muted); font-size: 12px; font-weight: 650; text-decoration: none; }
+  body.gb .gb-bar button { padding-inline: 8px; }
+  body.gb .gb-bar .wide-label { display: none; }
+}

@@ -13,7 +13,7 @@
 <title>AEEIS · 项目 Agent</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23171717'/%3E%3Ctext x='32' y='42' text-anchor='middle' font-family='Arial' font-size='32' fill='%23ffffff'%3EA%3C/text%3E%3C/svg%3E">
 <link rel="stylesheet" href="/theme.css">
-<link rel="stylesheet" href="/style.css?v=20261027-phase3">
+<link rel="stylesheet" href="/style.css?v=20261224-review">
 </head>
 <body class="gb">
 <section id="signin-gate" class="signin-gate" hidden aria-labelledby="signin-title">
@@ -176,6 +176,7 @@
 <button type="button" id="gb-me" class="gb-me" data-profile="person:me" aria-label="你的档案"><span class="roster-avatar" aria-hidden="true">你</span></button>
 <button type="button" data-computer-tab="setup">设置</button>
 <button type="button" data-computer-tab="status">状态</button>
+<a class="gb-foot-team" href="/team/">多 Bot 频道</a>
 </nav>
 </aside>
 <div class="gb-stage">
@@ -189,7 +190,7 @@
 <span id="instance-mode" class="badge" data-state="loading">正在读取认证模式…</span>
 <a id="gb-alt-ui" href="/team/">多 Bot 频道</a>
 <button id="gb-about" type="button" data-computer-tab="about" aria-pressed="false">关于它</button>
-<button id="gb-computer-toggle" type="button" aria-pressed="false">打开它的工作台</button>
+<button id="gb-computer-toggle" type="button" aria-pressed="false"><span class="wide-label">打开它的</span>工作台</button>
 </header>
 <div class="gb-transcript">
 <div id="conversation-panel" class="conversation-panel" hidden>
@@ -234,7 +235,7 @@
 <button id="entry-computer" type="button" class="quiet-button" aria-pressed="false">打开它的工作台</button>
 </header>
 <button id="conversation-earlier" class="quiet-button" type="button" hidden>读取更早消息</button>
-<ol id="conversation-messages" class="conversation-messages" aria-label="讨论记录"></ol>
+<ol id="conversation-messages" class="conversation-messages" aria-label="讨论记录" tabindex="-1"></ol>
 <div id="conversation-memory-cards" class="memory-cards" aria-label="Bot 想记住的" hidden></div>
 <p id="conversation-empty" class="conversation-welcome">今天要我做什么？</p>
 <p id="borrowed-note" class="borrowed-note" hidden></p>
@@ -566,6 +567,7 @@
 </section>
 <div id="detail" hidden="">
 <section id="run-workspace">
+<button id="run-back" type="button" class="quiet-button">← 返回对话</button>
 <div class="run-heading">
 <div>
 <span class="run-kicker">CURRENT RUN</span>

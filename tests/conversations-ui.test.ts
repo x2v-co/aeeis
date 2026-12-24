@@ -817,6 +817,8 @@ describe('single-entry conversation workbench', () => {
     expect(el('gb-computer').dataset.tab).toBe('run');
     await vi.waitFor(() => expect(el('run-title').textContent).toBe('周报执行'));
     expect(doc().activeElement).toBe(typing);
+    // The chat stays: the task is beside it, in the workbench.
+    expect(doc().body.classList.contains('run-beside')).toBe(true);
     expect(dom.window.localStorage.getItem('aeeis.run-details-mode')).not.toBe('1');
     expect(h.posts).toHaveLength(0);
 
@@ -824,6 +826,25 @@ describe('single-entry conversation workbench', () => {
     const again = harness(settled); dom.window.close(); start(again.fetch); await ready();
     await vi.waitFor(() => expect(doc().querySelector('#conversation-messages .plan-card')?.getAttribute('data-state')).toBe('succeeded'));
     expect(doc().body.classList.contains('computer-open')).toBe(false);
+  });
+
+  it.each(['button', 'row'])('gives an opened task the stage and goes back to the chat it covered (%s)', async way => {
+    const view = fixture();
+    view.messages.push({ id: 'asked', role: 'user', text: '写周报', createdAt: date, route: { status: 'routed', reason: 'explicit', taskIds: ['task_b'], candidateTaskIds: [], focusEffect: 'keep' }, execution: { taskId: 'task_b', runId, state: 'completed' },
+      reply: { text: '周报写好了。', artifactId: 'artifact_report' } } as any);
+    const h = harness(view, { handler: url => url === `/api/runs/${runId}` ? response(runFixture()) : undefined });
+    start(h.fetch); await ready();
+    const open = await vi.waitFor(() => { const found = doc().querySelector<HTMLButtonElement>(`[data-reply-open="${runId}"]`); expect(found).not.toBeNull(); return found!; });
+    const shown = (id: string) => dom.window.getComputedStyle(el(id)).display !== 'none';
+    open.click();
+    await vi.waitFor(() => expect(el('run-title').textContent).toBe('周报执行'));
+    expect([shown('conversation-panel'), shown('detail')]).toEqual([false, true]);
+    if (way === 'button') el('run-back').click();
+    else doc().querySelector<HTMLButtonElement>('[data-bot-id="aeeis"]')!.click();
+    await vi.waitFor(() => expect(doc().body.classList.contains('run-open')).toBe(false));
+    expect([shown('conversation-panel'), shown('detail')]).toEqual([true, false]);
+    expect(dom.window.localStorage.getItem('aeeis.run')).toBeNull();
+    expect(h.posts).toHaveLength(0);
   });
 
   it('keeps every setting on one Settings page and opens it from the old links', async () => {

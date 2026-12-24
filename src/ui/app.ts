@@ -675,7 +675,9 @@ function setComputerOpen(open: boolean, tab?: ComputerTab): void {
   const toggle = $('gb-computer-toggle') as HTMLButtonElement | null;
   if (toggle) {
     toggle.setAttribute('aria-pressed', String(open));
-    toggle.textContent = open ? '收起工作台' : '打开它的工作台';
+    // A phone shows 「工作台」 only; the name beside it needs the width.
+    if (open) toggle.textContent = '收起工作台';
+    else toggle.replaceChildren(element('span', '打开它的', 'wide-label'), '工作台');
   }
   const entryComputer = $('entry-computer') as HTMLButtonElement | null;
   if (entryComputer) {
@@ -729,8 +731,17 @@ function syncCurrentRunToggle(run?: RunView): void {
   control.title = currentRunOpen ? '收起当前运行工作区' : '查看当前运行、交付和下一步';
   control.dataset.state = currentRunOpen ? 'expanded' : 'ready';
 }
-function setCurrentRunOpen(enabled: boolean): void {
+/** Where the chat was scrolled to when a task covered it; hiding the list resets it. */
+let coveredChat: { top: number; atEnd: boolean } | undefined;
+/** An opened task takes the stage and the chat waits behind it. `besideChat` keeps the chat: the task shows in the
+ * workbench only, for a task that finished by itself while the person may be typing. */
+function setCurrentRunOpen(enabled: boolean, besideChat = false): void {
   const opening = enabled && !currentRunOpen;
+  const covers = enabled && !besideChat;
+  const messages = $('conversation-messages');
+  if (covers && !coveredChat && messages) coveredChat = { top: messages.scrollTop, atEnd: scrolledToEnd(messages) };
+  if (!enabled) coveredChat = undefined;
+  document.body.classList.toggle('run-beside', enabled && besideChat);
   currentRunOpen = enabled;
   if (!enabled && runDetailsMode) setRunDetailsMode(false);
   if (!enabled && computerTab === 'run') setComputerOpen(false);
@@ -742,6 +753,26 @@ function setCurrentRunOpen(enabled: boolean): void {
   syncCurrentRunToggle(current);
   syncPresence(current);
 }
+/** Back from an opened task to the chat it was opened over. The task itself goes on. */
+function leaveRun(): void {
+  if (!currentId && !current && !currentRunOpen) return;
+  // A refresh already on its way must not open the task again.
+  entryEpoch += 1;
+  stopRunEventStream();
+  currentId = '';
+  current = undefined;
+  localStorage.removeItem('aeeis.run');
+  const covered = coveredChat;
+  setCurrentRunOpen(false);
+  renderRunQueue(runSummaries);
+  const messages = $('conversation-messages');
+  if (messages && covered) messages.scrollTop = covered.atEnd ? messages.scrollHeight : covered.top;
+  scheduleMarkRead();
+}
+$('run-back')?.addEventListener('click', () => {
+  leaveRun();
+  $('conversation-messages')?.focus({ preventScroll: true });
+});
 setCurrentRunOpen(currentRunOpen);
 ($('current-run-toggle') as HTMLButtonElement | null)?.addEventListener('click', () => {
   const next = !currentRunOpen;
@@ -2096,7 +2127,7 @@ function renderCredentialsPanel(host: HTMLElement, roomId?: string): void {
     catch (error) { if (roomId && openGroupId !== roomId) return true; host.replaceChildren(element('p', `读不到${roomId ? '频道凭据' : '密码与登录'}：${errorMessage(error)}`, 'muted')); return false; }
     // Another group was opened meanwhile: this answer is not for what is on the page.
     if (roomId && openGroupId !== roomId) return true;
-    if (!page?.enabled) { host.replaceChildren(element('p', `密码库没开：${page?.reason ?? '这台 AEEIS 没配密码库'}。开了以后才能在这里加登录。`, 'muted')); return false; }
+    if (!page?.enabled) { host.replaceChildren(element('p', `密码库没开：${(page?.reason ?? '这台 AEEIS 没配密码库').replace(/。$/, '')}。开了以后才能在这里加登录。`, 'muted')); return false; }
     if (roomId) {
       const before = JSON.stringify(group);
       group = { id: roomId, canManage: page.canManage === true, canApprove: page.canApprove === true, archived: page.archived === true, bots: Array.isArray(page.bots) ? page.bots : [] };
@@ -5726,6 +5757,8 @@ async function markOpenChatRead(): Promise<void> {
   if (!transcript || transcript.hidden || !scrolledToEnd(transcript)) return;
   // A config panel covers the talk: nothing there has been read.
   if (rosterView() === 'group' && document.querySelector('#group-panel > .channel-config:not([hidden])')) return;
+  // Nor under an opened task.
+  if (rosterView() !== 'group' && document.body.classList.contains('run-open') && !document.body.classList.contains('run-beside')) return;
   const count = typeof item.newCount === 'number' ? item.newCount : 1_000_000;
   if ((readSent.get(item.chatId) ?? -1) >= count) return;
   readSent.set(item.chatId, count);
@@ -5906,6 +5939,7 @@ async function openLifeThread(agentId: string): Promise<void> {
   const bot = botById(agentId);
   if (!bot) return;
   if (conversation && lifeAgent(conversation) === agentId && !openGroupId && !groupDraftOpen) {
+    leaveRun();
     selectedBotId = agentId;
     localStorage.setItem('aeeis.bot', agentId);
     showRoster(false);
@@ -5931,6 +5965,7 @@ async function openLifeThread(agentId: string): Promise<void> {
     else if (conversation && conversation.id === summary.id) view = conversation;
     else view = await api<ConversationView>(`/conversations/${encodeURIComponent(summary.id)}`);
     if (epoch !== conversationEpoch) return;
+    leaveRun();
     groupDraftOpen = false;
     clearOpenGroup();
     showRoster(false);
@@ -8025,14 +8060,17 @@ async function openConversationMemory(runId: string): Promise<void> {
   openMemoryForRunId = runId;
   await openConversationRun(runId);
 }
-/** Loads a finished Run into the workbench and opens it, without scrolling or moving keyboard focus. */
+/** Loads a finished Run into the workbench beside the chat, without scrolling or moving keyboard focus. */
 async function revealFinishedRun(runId: string): Promise<void> {
+  // A task the person opened stays on screen.
+  const covered = () => document.body.classList.contains('run-open') && !document.body.classList.contains('run-beside');
+  if (covered()) return;
   const epoch = conversationEpoch;
   const run = await api<RunView>(`/runs/${encodeURIComponent(runId)}`);
   const [graphs, explanation] = await Promise.all([api<RunGraphsView>(`/runs/${encodeURIComponent(runId)}/graphs`), api<RunExplanation>(`/runs/${encodeURIComponent(runId)}/explanation`)]);
-  if (epoch !== conversationEpoch || rosterView() !== 'entry') return;
+  if (epoch !== conversationEpoch || rosterView() !== 'entry' || covered()) return;
   currentId = runId; current = { ...run, graphs }; localStorage.setItem('aeeis.run', runId);
-  setCurrentRunOpen(true); render(current); renderExplanation(explanation);
+  setCurrentRunOpen(true, true); render(current); renderExplanation(explanation);
   // Open the run pane for now only; setRunDetailsMode would also remember it for every later visit.
   runDetailsMode = true; document.body.classList.add('run-details-mode'); syncRunDetailsToggleLabel();
   setComputerOpen(true, 'run');
@@ -12703,6 +12741,7 @@ async function initialize(): Promise<void> {
     const configuration = $('configuration');
     configuration.dataset.fullText = fullConfiguration;
     configuration.dataset.minimalText = minimalConfiguration;
+    configuration.dataset.toolsDown = String(Boolean(status.toolsConfigured && status.toolsHealth?.ready === false));
     syncConfigurationNotice();
     const configAction = $('config-action') as HTMLButtonElement | null;
     if (configAction) {
