@@ -1695,8 +1695,11 @@ body.gb.conversation-mode #conversation-panel { margin-inline: -22px; }
 body.gb.conversation-mode #conversation-earlier { flex: none; align-self: center; }
 body.gb.conversation-mode .conversation-messages { max-height: none; display: flex; flex-direction: column; gap: 24px; padding-block: 24px; }
 body.gb.conversation-mode .conversation-message { display: flex; flex-direction: column; gap: 4px; padding: 0; border: 0; }
-body.gb.conversation-mode .conversation-message[data-role="user"] { align-items: flex-end; }
-body.gb.conversation-mode .conversation-message[data-role="user"] > .message-text { max-width: 80%; margin: 0; padding: 8px 14px; border-radius: 12px; background: #e8e8e8; font-weight: 500; line-height: 1.5; }
+/* Only the owner's own lines are bubbles on the right. A Bot, or someone else's group line, reads from the left like an answer. */
+body.gb.conversation-mode .conversation-message[data-role="user"]:not([data-speaker="agent"]):not([data-speaker="person"]) { align-items: flex-end; }
+body.gb.conversation-mode .conversation-message[data-role="user"]:not([data-speaker="agent"]):not([data-speaker="person"]) > .message-text { max-width: 80%; margin: 0; padding: 8px 14px; border-radius: 12px; background: #e8e8e8; font-weight: 500; line-height: 1.5; }
+body.gb.conversation-mode .conversation-message[data-role="user"]:is([data-speaker="agent"], [data-speaker="person"]) { align-items: flex-start; }
+body.gb.conversation-mode .conversation-message[data-role="user"]:is([data-speaker="agent"], [data-speaker="person"]) > .message-text { max-width: none; margin: 0; line-height: 1.7; }
 body.gb.conversation-mode .conversation-message[data-role="notification"] { border-left: 0; padding-left: 0; }
 body.gb.conversation-mode .conversation-message > .message-meta { color: var(--muted); font-size: 11px; }
 body.gb.conversation-mode .conversation-message > :is(.plan-card, .decision-card, .bot-reply) { align-self: stretch; margin-top: 16px; }
@@ -1704,6 +1707,8 @@ body.gb.conversation-mode .conversation-message > :is(.plan-card, .decision-card
 .message-details > summary { width: fit-content; cursor: pointer; list-style: none; }
 .message-details > summary::-webkit-details-marker { display: none; }
 .message-details[open] { display: grid; justify-items: end; gap: 2px; }
+.conversation-message:is([data-speaker="agent"], [data-speaker="person"]) > .message-details[open] { justify-items: start; }
+.conversation-message:is([data-speaker="agent"], [data-speaker="person"]) > .message-details button { margin: 4px 8px 0 0 !important; }
 .message-details button { margin: 4px 0 0 8px !important; }
 .bot-reply { display: grid; gap: 4px; }
 .bot-reply .message-meta { color: var(--muted); font-size: 11px; }

@@ -3163,6 +3163,9 @@ describe('entry bots and group chats', () => {
     const spokenRow = [...doc().querySelectorAll<HTMLElement>('#conversation-messages li')].find(row => row.textContent?.includes('发布自己说的'));
     expect(spokenRow?.dataset.speaker).toBe('agent');
     expect(spokenRow?.dataset.speakerId).toBe('demo.release');
+    // A Bot's own line reads from the left; only the owner's lines are bubbles on the right.
+    const side = (row: HTMLElement | undefined) => dom.window.getComputedStyle(row!).alignItems;
+    expect(side(spokenRow)).toBe('flex-start');
     expect(spokenRow?.querySelector('small')?.textContent ?? '').toMatch(/^发布 · /);
     expect(spokenRow?.querySelector('small')?.textContent ?? '').not.toContain('对');
     person.value = '';
@@ -3172,6 +3175,7 @@ describe('entry bots and group chats', () => {
     expect(messagePosts(h).at(-1)?.body).not.toHaveProperty('speaker');
     const ownRow = [...doc().querySelectorAll<HTMLElement>('#conversation-messages li')].find(row => row.textContent?.includes('我补充一句'));
     expect(ownRow?.querySelector('small')?.textContent).toContain('你 · 对发布');
+    expect(side(ownRow)).toBe('flex-end');
     expect(h.posts.some(post => /\/runs(?:\/|$)|\/approve$|\/focus$|\/cancel$/.test(post.url))).toBe(false);
   });
   it('lets a private chat name the other person and keeps that identity off execution', async () => {
