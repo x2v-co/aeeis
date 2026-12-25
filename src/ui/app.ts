@@ -241,6 +241,14 @@ let conversationEpoch = 0;
 let conversation: ConversationView | undefined;
 let conversationList: ConversationSummary[] = [];
 let conversationBusy = false;
+/** The Bot clicked while something else was still loading: opened as soon as that is done, not dropped. */
+let wantedBot = '';
+/** Counts the chats the person picked, so a slow one that arrives late does not replace a later pick. */
+let chatPick = 0;
+/** The pick the Bot chat now loading belongs to. */
+let openingPick = 0;
+/** False until the server has said whether chats are on. */
+let chatsKnown = false;
 let conversationRefreshing = false;
 let conversationNeedsRefresh = false;
 let conversationReplyId: string | undefined;
@@ -2832,6 +2840,7 @@ function button(label: string, action: () => Promise<void>): HTMLButtonElement {
 }
 function resetConversation(clearStorage = true): void {
   onceTools = undefined; savedCredentials = { at: 0, list: [] }; groupCredentials = undefined;
+  wantedBot = '';
   conversationEpoch++; conversation = undefined; conversationList = []; conversationAttempt = undefined;
   conversationReplyId = undefined; conversationCorrectionId = undefined; conversationBusy = false; conversationRefreshing = false; conversationNeedsRefresh = false; conversationRenderSignature = '';
   $('conversation-messages').replaceChildren(); $('conversation-tasks').replaceChildren();
@@ -2932,6 +2941,11 @@ function updateSendNote(): void {
   note.textContent = botId && !quiet ? SEND_NOTE_BOT : SEND_NOTE;
 }
 function updateConversationControls(): void {
+  if (wantedBot && conversationEnabled && conversation && !conversationBusy) {
+    const id = wantedBot;
+    wantedBot = '';
+    queueMicrotask(() => selectBot(id));
+  }
   updateSendNote();
   const locked = conversationBusy || Boolean(conversationAttempt);
   const target = $<HTMLSelectElement>('conversation-target').value;
@@ -5654,6 +5668,7 @@ function renderBotRoster(): void {
     if (item) row.dataset.chatId = item.chatId;
     if (bot.id === 'aeeis') { row.id = 'gb-bot'; row.querySelector('.chat-preview')!.id = 'gb-bot-presence'; }
     row.setAttribute('aria-pressed', String(viewingBot && bot.id === visible));
+    if (lifeOpening.has(bot.id)) row.setAttribute('aria-busy', 'true');
     rows.push({ at: item?.lastActivityAt ?? '', node: row });
   }
   if (!chatFilter) {
@@ -5756,6 +5771,8 @@ function settleTranscript(id: TranscriptId): void {
   const list = $(id), place = transcriptPlaces[id];
   // Hidden, it has no place to scroll to; it is settled when it shows.
   if (!list || list.clientHeight === 0) return;
+  // An open panel above the group's talk is what the person is reading; the talk settles again when it closes.
+  if (id === 'group-transcript' && document.querySelector('#group-panel > section[id^="channel-"]:not([hidden], #channel-upgrades)')) return;
   const boxes = scrollBoxes(list);
   if (place.following) for (const box of boxes) box.scrollTop = box.scrollHeight;
   else if (boxes[0]) boxes[0].scrollTop = place.top;
@@ -5966,10 +5983,14 @@ function selectBot(id: string): void {
     window.location.assign('/');
     return;
   }
+  wantedBot = '';
   if (conversationEnabled) {
+    if (conversationAttempt) { message('上一条消息还在发送，发完再换对话。'); return; }
+    if (conversationBusy) { if (!lifeOpening.has(id) || chatPick !== openingPick) { wantedBot = id; chatPick += 1; } return; }
     void openLifeThread(id).catch(error => message(errorMessage(error)));
     return;
   }
+  if (!chatsKnown) wantedBot = id;
   if (id === 'aeeis') { showEntry(); return; }
   selectedBotId = id;
   localStorage.setItem('aeeis.bot', id);
@@ -6003,8 +6024,9 @@ async function openLifeThread(agentId: string): Promise<void> {
     return;
   }
   lifeOpening.add(agentId);
-  const epoch = conversationEpoch;
+  const epoch = conversationEpoch, pick = openingPick = ++chatPick;
   conversationBusy = true;
+  renderBotRoster();
   updateConversationControls();
   try {
     let summary = lifeSummary(agentId);
@@ -6018,7 +6040,7 @@ async function openLifeThread(agentId: string): Promise<void> {
     else if (agentId === 'aeeis' && !summary.agentId) view = await api<ConversationView>('/conversations', { title: 'AEEIS', agentId: 'aeeis', claimId: summary.id });
     else if (conversation && conversation.id === summary.id) view = conversation;
     else view = await api<ConversationView>(`/conversations/${encodeURIComponent(summary.id)}`);
-    if (epoch !== conversationEpoch) return;
+    if (epoch !== conversationEpoch || pick !== chatPick) return;
     leaveRun();
     groupDraftOpen = false;
     clearOpenGroup();
@@ -6042,6 +6064,7 @@ async function openLifeThread(agentId: string): Promise<void> {
     renderGroups(roomSummaries);
   } finally {
     lifeOpening.delete(agentId);
+    renderBotRoster();
     if (epoch === conversationEpoch) { conversationBusy = false; updateConversationControls(); }
   }
 }
@@ -6157,6 +6180,7 @@ function reuseRoster(): void {
   renderGroupCandidates();
 }
 function showGroupDraft(): void {
+  wantedBot = ''; chatPick += 1;
   clearOpenGroup();
   showRoster(false);
   draftAgents.clear();
@@ -6255,6 +6279,7 @@ async function openGroup(id: string): Promise<void> {
   }
   if (openGroupId !== id) { groupMembers = []; resetChannelLog(); handoffViews.clear(); hideChannelSurfaces(); clearChannelUpgrades(); transcriptPlaces['group-transcript'].chat = ''; trackUi('ui.channel.open', id); }
   openGroupId = id;
+  wantedBot = ''; chatPick += 1;
   groupDraftOpen = false;
   showRoster(false);
   localStorage.setItem('aeeis.group', id);
@@ -6486,6 +6511,43 @@ function upgradeCard(item: ChannelUpgradeView, roomId: string): HTMLElement {
   if (actions.childElementCount) card.append(actions);
   return card;
 }
+/** Mirrors the cut in src/bot-team.ts: a Bot's group line this long may stop in the middle of a mark. */
+const GROUP_REPLY_LIMIT = 2000;
+/** Who is here, on one line; opening it lists everyone, each with their chat and their profile. */
+function renderGroupMembers(): void {
+  const summary = $('group-members-summary'), list = $('group-members-list');
+  if (!summary || !list) return;
+  const names = ['AEEIS', ...groupMembers.map(member => participantLabel(member.principalId))];
+  summary.replaceChildren(element('span', `${names.length} 位 · ${names.join('、')}`));
+  const control = (label: string, open: () => void) => {
+    const button = element('button', label, 'quiet-button') as HTMLButtonElement;
+    button.type = 'button';
+    button.addEventListener('click', open);
+    return button;
+  };
+  const profile = (name: string, open: () => void) => {
+    const button = control('档案', open);
+    button.setAttribute('aria-label', `看${name}的档案`);
+    return button;
+  };
+  const botProfile = (id: string, name: string) => {
+    const button = profile(name, () => { void openChannelBot(id).catch(error => message(errorMessage(error))); });
+    button.dataset.botProfile = id;
+    return button;
+  };
+  const row = (...parts: HTMLElement[]) => { const item = element('li'); item.append(...parts); return item; };
+  list.replaceChildren(row(element('span', 'AEEIS'), botProfile('aeeis', 'AEEIS')), ...groupMembers.map(member => {
+    const id = member.principalId, name = participantLabel(id);
+    const chat = control(name, () => { void openDirect(id).catch(error => message(errorMessage(error))); });
+    chat.title = `打开和${name}的私聊`;
+    const person = member.role !== 'agent' && !id.startsWith('bot_') && id !== 'aeeis' && !botById(id);
+    if (!person) return row(chat, botProfile(id, name));
+    // A person in the group: their profile, with the groups you share.
+    const theirs = profile(name, () => openProfile(id === sessionPrincipal ? 'person:me' : `person:${id}`));
+    theirs.dataset.personProfile = id;
+    return row(chat, theirs);
+  }));
+}
 function renderGroupTranscript(): void {
   scheduleMarkRead();
   const list = $('group-transcript');
@@ -6496,38 +6558,7 @@ function renderGroupTranscript(): void {
   const key = channelTranscriptSignature();
   if (key === channelTranscriptKey) return;
   channelTranscriptKey = key;
-  const members = $('group-members');
-  if (members) {
-    const archive = (id: string) => {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'quiet-button';
-      button.dataset.botProfile = id;
-      button.textContent = '档案';
-      button.addEventListener('click', () => { void openChannelBot(id).catch(error => message(errorMessage(error))); });
-      return button;
-    };
-    members.replaceChildren(document.createTextNode('AEEIS'), archive('aeeis'));
-    for (const member of groupMembers) {
-      members.append(document.createTextNode('、'));
-      const openMember = document.createElement('button');
-      openMember.type = 'button';
-      openMember.className = 'quiet-button';
-      openMember.textContent = participantLabel(member.principalId);
-      openMember.addEventListener('click', () => { void openDirect(member.principalId).catch(error => message(errorMessage(error))); });
-      const person = member.role !== 'agent' && !member.principalId.startsWith('bot_') && member.principalId !== 'aeeis' && !botById(member.principalId);
-      if (!person) { members.append(openMember, archive(member.principalId)); continue; }
-      // A person in the group: their profile, with the groups you share.
-      const profile = document.createElement('button');
-      profile.type = 'button';
-      profile.className = 'quiet-button';
-      profile.dataset.personProfile = member.principalId;
-      profile.textContent = '档案';
-      profile.title = `看${openMember.textContent}的档案`;
-      profile.addEventListener('click', () => openProfile(member.principalId === sessionPrincipal ? 'person:me' : `person:${member.principalId}`));
-      members.append(openMember, profile);
-    }
-  }
+  renderGroupMembers();
   const answerDrafts = new Map<string, string>();
   const rejectDrafts = new Map<string, string>();
   list.querySelectorAll<HTMLTextAreaElement>('textarea[data-answer]').forEach(field => {
@@ -6574,7 +6605,14 @@ function renderGroupTranscript(): void {
     const heading = element('header');
     heading.append(element('strong', eventAuthor(event)), element('small', formatTime(event.createdAt)));
     if (event.actorType === 'agent' && event.idempotencyKey?.startsWith('bot-reply:')) { heading.append(element('small', '自动回复', 'bot-auto')); item.dataset.auto = 'true'; }
-    item.append(heading, element('p', event.content));
+    // A Bot's line reads like its answer in a private chat; your own is the bubble on the right.
+    const said = event.type === 'message' && event.actorType === 'agent';
+    if (event.type === 'message' && eventAuthor(event) === '你') item.dataset.own = 'true';
+    if (said) {
+      const text = renderReplyMarkdown(event.content, event.content.length >= GROUP_REPLY_LIMIT);
+      text.classList.add('bot-reply-text');
+      item.append(heading, text);
+    } else item.append(heading, element('p', event.content));
     if (event.digest) {
       item.dataset.kind = 'digest';
       const originals = new Map<string, Promise<SessionEventSummary>>();
@@ -7851,12 +7889,13 @@ async function initializeConversations(status: RuntimeStatus): Promise<void> {
   canCreateChannels = Boolean(status.roles?.includes('owner'));
   conversationRoutingAvailable = status.conversationRouting === true;
   conversationEnabled = status.conversationRouting === true && !linkedRunId && !linkedThreadId && !readOnlyShare;
-  if (!conversationEnabled) { renderConversation(); return; }
+  chatsKnown = true;
+  if (!conversationEnabled) { wantedBot = ''; renderConversation(); return; }
   const scope = JSON.stringify([status.mode, status.tenantId ?? '', status.principal ?? '']);
   if (conversationScope && conversationScope !== scope) dialogueRoomIds.clear();
   if (conversationScope && conversationScope !== scope || localStorage.getItem(CONVERSATION_SCOPE) && localStorage.getItem(CONVERSATION_SCOPE) !== scope) resetConversation();
   conversationScope = scope;
-  const epoch = conversationEpoch;
+  const epoch = conversationEpoch, shownId = conversation?.id;
   try {
     const list = await api<ConversationSummary[]>('/conversations');
     if (epoch !== conversationEpoch) return;
@@ -7871,6 +7910,8 @@ async function initializeConversations(status: RuntimeStatus): Promise<void> {
         view = await api<ConversationView>(`/conversations/${encodeURIComponent(binding.conversationId)}`);
       }
       if (epoch !== conversationEpoch) return;
+      // Another chat was picked while this one was read: it stays.
+      if (lifeOpening.size || conversation?.id !== shownId) return;
       acceptConversation(view);
       rememberAeeisHome(conversationList, view);
       if (!conversationAttempt) {
@@ -9549,6 +9590,16 @@ $('group-panel')?.querySelector('.group-head-actions')?.addEventListener('click'
   if ($(id.replace(/-open$/, ''))?.hidden === false) event.stopPropagation();
   else hideChannelSurfaces();
 }, true);
+// The member list and 更多 close once something in them is chosen, on a click elsewhere, and on Escape.
+const groupPops = () => [...document.querySelectorAll<HTMLDetailsElement>('#group-panel details.group-pop[open]')];
+document.addEventListener('click', event => {
+  const target = event.target as HTMLElement | null;
+  for (const pop of groupPops()) if (!pop.contains(target) || target?.closest('button')) pop.open = false;
+});
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape') return;
+  for (const pop of groupPops()) { pop.open = false; pop.querySelector('summary')?.focus(); }
+});
 $('channel-board-open')?.addEventListener('click', () => { void showChannelBoard().catch(error => message(errorMessage(error))); });
 $('channel-board-more')?.addEventListener('click', () => { void showChannelBoard().catch(error => message(errorMessage(error))); });
 $('channel-board-close')?.addEventListener('click', () => { hideChannelBoard(); renderGroupTranscript(); });

@@ -346,10 +346,16 @@
 </section>
 <section id="group-panel" hidden>
 <div class="group-head">
-<p id="group-members" class="muted"></p>
+<details id="group-members" class="group-pop">
+<summary id="group-members-summary" title="看群里有谁"></summary>
+<ul id="group-members-list" class="group-pop-body"></ul>
+</details>
 <span class="group-head-actions">
 <button id="channel-board-open" type="button" class="quiet-button">任务板</button>
 <button id="channel-memory-open" type="button" class="quiet-button">频道记忆</button>
+<details id="group-more" class="group-pop">
+<summary>更多</summary>
+<div class="group-pop-body">
 <button id="channel-credentials-open" type="button" class="quiet-button">频道凭据</button>
 <button id="channel-studio-open" type="button" class="quiet-button">工作室</button>
 <button id="channel-digest-open" type="button" class="quiet-button">复盘</button>
@@ -358,6 +364,8 @@
 <button id="channel-noise-open" type="button" class="quiet-button">频道设置</button>
 <button id="group-rename" type="button" class="quiet-button">改名</button>
 <button id="chat-archive" type="button" class="quiet-button">归档</button>
+</div>
+</details>
 </span>
 </div>
 <p id="chat-note" class="muted"></p>
