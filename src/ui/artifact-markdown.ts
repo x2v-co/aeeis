@@ -1,14 +1,61 @@
 import { artifactFilename } from '../runtime/artifact-download.js';
-import { marked } from 'marked';
+import { Marked, Tokenizer, type MarkedExtension, type Tokens } from 'marked';
 import createDOMPurify, { type WindowLike } from 'dompurify';
 import { isFillablePdfArtifact } from './fillable-pdf.js';
 
+/** Full-width punctuation that ends a bare address in Chinese text. Letters stay: an address may hold them. */
+const ADDRESS_END = /[\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65\u2018-\u201d\u2026]/;
+/** CommonMark was written for words with spaces between them. These two rules make it read Chinese the way it was meant. */
+const chinese: MarkedExtension = {
+  tokenizer: {
+    // 「见 https://a.com/x，然后」: the address stops at the comma. One that was cut off with … leads nowhere, so it stays text.
+    url(this: Tokenizer, src: string) {
+      const address = /^(?:https?:\/\/|www\.)[^\s<]*/i.exec(src)?.[0];
+      const end = address?.search(ADDRESS_END) ?? -1;
+      if (!address || end < 0) return false;
+      if (address[end] === '…') return { type: 'text', raw: address.slice(0, end + 1), text: address.slice(0, end + 1) } as unknown as Tokens.Link;
+      return Tokenizer.prototype.url.call(this, address.slice(0, end));
+    },
+  },
+  // 「达 **74.9%**比」: bold that starts or ends with punctuation and touches a word.
+  extensions: [{
+    name: 'strong', level: 'inline', start: src => { const at = src.indexOf('**'); return at < 0 ? undefined : at; },
+    tokenizer(src) {
+      const found = /^\*\*(?![\s*])([^*\n]*[^\s*])\*\*(?!\*)/.exec(src);
+      if (!found || !/^\p{P}|[\p{P}\p{S}]$/u.test(found[1]!)) return undefined;
+      return { type: 'strong', raw: found[0], text: found[1]!, tokens: this.lexer.inlineTokens(found[1]!) };
+    },
+    renderer(token) { return `<strong>${this.parser.parseInline(token.tokens ?? [])}</strong>`; },
+  }],
+};
+const settings = { async: false, gfm: true, breaks: true } as const;
+const reports = new Marked(settings, chinese);
+const escapeHtml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+/** A chat reply shows every word the Bot wrote: a tag it mentions, like <title>, is text and not markup to drop. */
+const replies = new Marked(settings, chinese, { renderer: { html: ({ text }) => /^<br\s*\/?>$/i.test(text.trim()) ? '<br>' : escapeHtml(text) } });
+
+/** A Bot's reply in the chat. A clipped one may end inside bold or a link, whose opening mark would be left showing. */
+export function renderReplyMarkdown(text: string, clipped = false, doc: Document = document): HTMLElement {
+  let content = text;
+  if (clipped) {
+    const start = content.lastIndexOf('\n') + 1;
+    let last = content.slice(start).replace(/\[([^\]\n]*)\]\([^)\n]*…$/, '$1…');
+    if ((last.split('**').length - 1) % 2) { const at = last.lastIndexOf('**'); last = last.slice(0, at) + last.slice(at + 2); }
+    content = content.slice(0, start) + last;
+  }
+  return passive(replies.parse(content, { async: false }), doc);
+}
+
 /** Model output is untrusted. Only passive document markup reaches the page. */
 export function renderArtifactMarkdown(content: string, doc: Document = document): HTMLElement {
+  return passive(reports.parse(content, { async: false }), doc);
+}
+
+function passive(markup: string, doc: Document): HTMLElement {
   const root = doc.createElement('div');
   root.className = 'artifact-markdown';
   const purifier = createDOMPurify(doc.defaultView as unknown as WindowLike);
-  const fragment = purifier.sanitize(marked.parse(content, { async: false, gfm: true, breaks: true }), {
+  const fragment = purifier.sanitize(markup, {
     ALLOWED_TAGS: ['p', 'br', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'strong', 'em', 'del', 'blockquote', 'ul', 'ol', 'li', 'hr', 'pre', 'code', 'a', 'table', 'thead', 'tbody', 'tr', 'th', 'td'],
     ALLOWED_ATTR: ['href', 'title', 'start', 'align'],
     ALLOW_DATA_ATTR: false,
