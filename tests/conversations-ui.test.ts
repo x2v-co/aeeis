@@ -4397,6 +4397,86 @@ describe('entry bots and group chats', () => {
     await vi.waitFor(() => expect(doc().body.classList.contains('roster-focus')).toBe(false));
   });
 
+  it('keeps the group page to one line of members, two buttons and 更多, with Bot lines formatted', async () => {
+    const room = { id: 'room_tidy', title: '总部', description: '群聊', status: 'active', createdAt: date, updatedAt: date };
+    const member = (principalId: string, role: string) => ({ id: `m_${principalId}`, roomId: 'room_tidy', principalId, role, status: 'active', invitedBy: 'owner', createdAt: date, updatedAt: date });
+    const line = (id: string, sequence: number, actorType: string, actorId: string, content: string) => ({ id, operation: 'publish', sequence, actorType, actorId, type: 'message', content, evidenceRefs: [], createdAt: date });
+    const h = harness(undefined, { handler: (url) => {
+      if (url === '/api/rooms') return response([room]);
+      if (String(url).includes('/rooms/room_tidy/members')) return response([member('demo.release', 'agent'), member('demo.research', 'agent'), member('member.editor', 'editor')]);
+      if (String(url).includes('/rooms/room_tidy/session-events')) return response({ items: String(url).includes('limit=20') ? [] : [
+        line('evt_mine', 1, 'principal', 'owner', '**原样**'), line('evt_bot', 2, 'agent', 'demo.release', '**结论**：可以发\n\n- 第一条\n\n<img src=x onerror=alert(1)>'), line('evt_other', 3, 'principal', 'member.editor', '收到')] });
+      return undefined;
+    } });
+    start(h.fetch);
+    await ready();
+    [...doc().querySelectorAll<HTMLButtonElement>('#chats .group-row')].find(button => button.textContent?.includes('总部'))!.click();
+    await vi.waitFor(() => expect(doc().querySelectorAll('#group-transcript .group-message')).toHaveLength(3));
+    expect(el('group-members-summary').textContent).toMatch(/^4 位 · AEEIS、.+、.+、member\.editor$/);
+    expect(doc().querySelectorAll('#group-members-list li')).toHaveLength(4);
+    expect(el('group-members').textContent).not.toMatch(/档案、/);
+    const head = doc().querySelector('.group-head-actions')!;
+    expect([...head.children].map(item => item.querySelector('summary')?.textContent ?? item.textContent)).toEqual(['任务板', '频道记忆', '更多']);
+    expect(el('group-more').querySelectorAll('button')).toHaveLength(8);
+    // Bot lines are formatted and safe; what a person typed stays as typed.
+    const row = (id: string) => doc().querySelector<HTMLElement>(`#group-transcript [data-message-id="${id}"]`)!;
+    expect(row('evt_bot').querySelector('.bot-reply-text strong')?.textContent).toBe('结论');
+    expect(row('evt_bot').querySelector('img')).toBeNull();
+    expect(row('evt_mine').querySelector('p')?.textContent).toBe('**原样**');
+    expect([row('evt_mine'), row('evt_bot'), row('evt_other')].map(item => item.dataset.own)).toEqual(['true', undefined, undefined]);
+    // 更多 closes when something in it is chosen, on a click elsewhere, and on Escape.
+    const more = el<HTMLDetailsElement>('group-more');
+    more.open = true; el('channel-credentials-open').click();
+    expect(more.open).toBe(false);
+    expect(el('channel-credentials').hidden).toBe(false);
+    more.open = true; el('group-transcript').click();
+    expect(more.open).toBe(false);
+    more.open = true; doc().dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(more.open).toBe(false);
+  });
+
+  it('opens the chat clicked last, even while an earlier one is still loading', async () => {
+    const room = { id: 'room_slow', title: '慢的群', description: '群聊', status: 'active', createdAt: date, updatedAt: date };
+    let holding = false;
+    const held: Array<() => void> = [];
+    const h = harness(undefined, { handler: (url, options) => {
+      if (url === '/api/rooms') return response([room]);
+      if (String(url).includes('/rooms/room_slow/members')) return response([]);
+      if (String(url).includes('/rooms/room_slow/session-events')) return response({ items: [] });
+      if (url === '/api/conversations' && options?.method === 'POST') {
+        const { agentId, title } = JSON.parse(options.body);
+        const view = response({ id: `conv_${agentId}`, title, revision: 0, agentId, tasks: [], messages: [], hasEarlierMessages: false });
+        return holding ? new Promise(resolve => held.push(() => resolve(view))) : view;
+      }
+      return undefined;
+    } });
+    start(h.fetch);
+    await ready();
+    const bot = (id: string) => doc().querySelector<HTMLButtonElement>(`#chats [data-bot-id="${id}"]`)!;
+    const group = () => [...doc().querySelectorAll<HTMLButtonElement>('#chats .group-row')].find(button => button.textContent?.includes('慢的群'))!;
+    group().click();
+    await vi.waitFor(() => expect(doc().body.classList.contains('group-open')).toBe(true));
+    holding = true;
+    bot('demo.release').click();
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    // The click shows at once, and a second one is kept instead of dropped.
+    expect(bot('demo.release').getAttribute('aria-busy')).toBe('true');
+    bot('demo.research').click();
+    held[0]!();
+    await vi.waitFor(() => expect(held).toHaveLength(2));
+    held[1]!();
+    await vi.waitFor(() => expect(doc().body.classList.contains('group-open')).toBe(false));
+    await vi.waitFor(() => expect(bot('demo.research').getAttribute('aria-pressed')).toBe('true'));
+    expect(bot('demo.research').hasAttribute('aria-busy')).toBe(false);
+    // A group picked while a Bot's chat loads stays open.
+    bot('demo.release').click();
+    await vi.waitFor(() => expect(held).toHaveLength(3));
+    group().click();
+    held[2]!();
+    await vi.waitFor(() => expect(bot('demo.release').hasAttribute('aria-busy')).toBe(false));
+    expect(doc().body.classList.contains('group-open')).toBe(true);
+  });
+
   it('shows a task\'s approval once in the channel, under the latest event that cites it', async () => {
     const room = { id: 'room_once', title: '一张审批', description: '群聊', status: 'active', createdAt: date, updatedAt: date };
     const cite = (id: string, sequence: number, content: string) => ({ id, operation: 'publish', sequence, actorType: 'principal', actorId: 'owner', type: 'system', content, evidenceRefs: ['conv_release', 'task_once', 'demo.release'], createdAt: date });

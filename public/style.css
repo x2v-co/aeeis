@@ -1125,13 +1125,11 @@ body.gb .group-candidate,
 body.gb .group-person { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 13px; }
 body.gb .group-person button { margin-left: auto; }
 body.gb .group-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
-body.gb #group-members { margin: 0; }
 body.gb #group-transcript { display: grid; gap: 14px; margin: 0; padding: 0; list-style: none; }
-body.gb .group-message { display: grid; gap: 4px; max-width: 680px; }
 body.gb .group-message header { display: flex; gap: 8px; align-items: baseline; }
 body.gb .group-message strong { font-size: 12px; }
 body.gb .group-message small { color: var(--muted); font-size: 11px; }
-body.gb .group-message p { margin: 0; padding: 10px 12px; border-radius: 12px; background: #f4f4f5; white-space: pre-wrap; overflow-wrap: anywhere; }
+body.gb .group-message > p { margin: 0; padding: 10px 12px; border-radius: 12px; background: #f4f4f5; white-space: pre-wrap; overflow-wrap: anywhere; }
 body.gb #group-composer { position: relative; }
 body.gb .group-mentions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 body.gb .group-mentions button { padding: 4px 8px; border: 1px solid var(--line); border-radius: 999px; background: #fff; font-size: 12px; }
@@ -1422,13 +1420,11 @@ button.bot-group-label { color: var(--muted); font-size: 12px; cursor: pointer; 
 .group-person button { margin-left: auto; }
 .group-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .group-head-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
-#group-members { display: flex; flex-wrap: wrap; gap: 4px 0; align-items: center; margin: 0; }
-#group-members button { min-height: 28px; margin: 0 0 0 4px; padding: 2px 8px; font-size: 12px; }
 #chat-note { margin: 0; }
 #group-transcript { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
 .group-message { display: grid; gap: 4px; }
 .group-message header { display: flex; gap: 8px; align-items: baseline; }
-.group-message p { margin: 0; padding: 10px 12px; border-radius: 12px; background: var(--surface-soft); white-space: pre-wrap; overflow-wrap: anywhere; }
+.group-message > p { justify-self: start; margin: 0; padding: 10px 12px; border-radius: 12px; background: var(--surface-soft); white-space: pre-wrap; overflow-wrap: anywhere; }
 .group-message[data-type="system"] p { padding-left: 0; color: var(--muted); background: transparent; }
 .group-handover { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .group-handover .quiet-button { min-height: 24px; padding: 2px 8px; }
@@ -2060,3 +2056,33 @@ body.gb .system-status-heading { display: block; }
   body.gb .gb-bar button { padding-inline: 8px; }
   body.gb .gb-bar .wide-label { display: none; }
 }
+
+/* The group page: one line of members, two buttons and 更多. Both lists open over the talk. */
+.group-pop { position: relative; margin: 0; padding: 0; border: 0; }
+.group-pop > summary { display: inline-flex; margin: 0; align-items: center; gap: 6px; min-height: 28px; box-sizing: border-box; cursor: pointer; list-style: none; }
+.group-pop > summary::-webkit-details-marker { display: none; }
+.group-pop > summary::after { content: ""; flex: none; width: 5px; height: 5px; margin-top: -3px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.group-pop-body { position: absolute; top: calc(100% + 4px); z-index: 5; display: grid; gap: 2px; min-width: 150px; max-height: 60vh; overflow-y: auto; margin: 0; padding: 6px; border: 1px solid var(--line-strong); border-radius: 8px; background: #fff; list-style: none; }
+.group-pop-body button { width: 100%; min-height: 32px; margin: 0; padding: 4px 10px; border: 0; background: transparent; text-align: left; }
+.group-pop-body button:hover { background: var(--surface-soft); }
+.group-pop-body button[hidden] { display: none; }
+#group-members { min-width: 0; color: var(--ink-soft); font-size: 13px; }
+#group-members > summary { max-width: 100%; padding: 0; border: 0; }
+#group-members > summary > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#group-members-list { left: 0; width: max-content; max-width: min(320px, calc(100vw - 32px)); }
+#group-members-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+#group-members-list li > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#group-members-list li > span { padding: 4px 10px; }
+#group-members-list li > :last-child { width: auto; color: var(--muted); }
+#group-more > summary { padding: 4px 10px; border: 1px solid var(--line); border-radius: 4px; font-size: 12px; }
+#group-more .group-pop-body { right: 0; }
+.group-head-actions { flex: none; align-items: center; }
+@media (max-width: 780px) { .group-pop > summary, .group-pop-body button { min-height: 44px; } }
+#chats [aria-busy="true"] { background: var(--surface-soft); cursor: progress; }
+/* The talk uses the private chats' column and sides: Bots and other people from the left, your own lines on the right. */
+body.gb #group-panel > :is(.group-head, #chat-note, #group-thread-empty, #group-memory-cards, #group-composer),
+body.gb #group-transcript > * { box-sizing: border-box; width: 100%; max-width: calc(var(--chat-column) - 32px); margin-inline: auto; }
+body.gb #group-transcript { align-content: start; }
+body.gb .group-message > p { font-size: 14px; line-height: 1.6; }
+body.gb .group-message[data-own="true"] { justify-items: end; }
+body.gb .group-message[data-own="true"] > p { justify-self: end; max-width: 80%; background: #e8e8e8; }
