@@ -475,7 +475,7 @@ describe('single-entry conversation workbench', () => {
       view.tasks[0] = { ...view.tasks[0]!, status: 'succeeded', runId, latestRunId: runId,
         execution: { steps: [{ title: '想标题', state: 'done' }], evidence: ['标题'] } } as any;
       view.messages.push({ id: 'asked', role: 'user', text: '帮我想三个周报标题', createdAt: date, route: { status: 'routed', reason: 'new-task', taskIds: ['task_a'], candidateTaskIds: [], focusEffect: 'switch' }, execution: { taskId: 'task_a', runId, state: 'completed' },
-        reply: { text: '1. 按期上线\n2. 风险收敛', artifactId: 'artifact_titles', truncated: true } } as any);
+        reply: { text: '**标题**：\n\n1. 按期上线\n2. 风险收敛', artifactId: 'artifact_titles', truncated: true } } as any);
       return view;
     };
     const h = harness(answered()); start(h.fetch); await ready();
@@ -483,7 +483,8 @@ describe('single-entry conversation workbench', () => {
     await vi.waitFor(() => expect(row()?.querySelector('.bot-reply')).not.toBeNull());
     const reply = row()!.querySelector<HTMLElement>('.bot-reply')!;
     expect(reply.dataset.replyRun).toBe(runId);
-    expect(reply.querySelector('.bot-reply-text')!.textContent).toBe('1. 按期上线\n2. 风险收敛');
+    expect(reply.querySelector('.bot-reply-text strong')!.textContent).toBe('标题');
+    expect([...reply.querySelectorAll('.bot-reply-text ol > li')].map(item => item.textContent)).toEqual(['按期上线', '风险收敛']);
     expect(row()!.querySelector('.plan-card')).toBeNull();
     // The receipt is still there for whoever opens 详情, but it is not what the chat shows.
     const details = row()!.querySelector<HTMLDetailsElement>('details.message-details')!;
@@ -550,7 +551,7 @@ describe('single-entry conversation workbench', () => {
     const h = harness(view); start(h.fetch); await ready();
     const row = (id: string) => doc().querySelector<HTMLElement>(`#conversation-messages li[data-message-id="${id}"]`);
     await vi.waitFor(() => expect(row('asked')?.querySelector('.bot-reply')).not.toBeNull());
-    expect(row('asked')!.querySelector('.bot-reply-text')!.textContent).toBe('你好，我是 AEEIS。');
+    expect(row('asked')!.querySelector('.bot-reply-text')!.textContent!.trim()).toBe('你好，我是 AEEIS。');
     expect(row('asked')!.querySelector(`[data-reply-open="${runId}"]`)!.textContent).toBe('有些没核实 · 详情 ↗');
     // A clipped partial answer still says part of it is unverified.
     view.messages.find(item => item.id === 'asked')!.reply!.truncated = true;

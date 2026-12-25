@@ -8,7 +8,7 @@ import { HELD_REPORT_WORDS, heldReport } from '../rejected-report.js';
 import { findDrafts, type Draft } from '../drafts.js';
 import { askText, askYes } from './ask.js';
 import { planReview } from './plan-review.js';
-import { artifactDownloadLink, plainText, releaseArtifactDownloads, renderArtifactMarkdown } from './artifact-markdown.js';
+import { artifactDownloadLink, plainText, releaseArtifactDownloads, renderArtifactMarkdown, renderReplyMarkdown } from './artifact-markdown.js';
 import { isFillablePdfArtifact, renderFillablePdf } from './fillable-pdf.js';
 /** Mirrors src/runtime/run-credentials.ts: an approval for a saved login carries `credential:<id>`. */
 const CREDENTIAL_REF_PREFIX = 'credential:';
@@ -7317,7 +7317,9 @@ function conversationBotReply(answer: ConversationReply, runId: string, title: s
   const reply = element('section', '', 'bot-reply');
   reply.dataset.replyRun = runId;
   reply.setAttribute('aria-label', `「${title}」的回答`);
-  reply.append(element('small', person ? participantLabel(person) : 'AEEIS', 'message-meta'), element('div', answer.text, 'bot-reply-text'));
+  const text = renderReplyMarkdown(answer.text, answer.truncated);
+  text.classList.add('bot-reply-text');
+  reply.append(element('small', person ? participantLabel(person) : 'AEEIS', 'message-meta'), text);
   const actions = element('div', '', 'bot-reply-actions');
   if (answer.pullRequest?.url.startsWith('https://github.com/')) {
     const pull = element('a', `打开 draft PR #${answer.pullRequest.number} ↗`);
