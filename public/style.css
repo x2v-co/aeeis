@@ -1922,8 +1922,22 @@ body.gb #chat-queue > details > summary { color: var(--muted); font: 500 11px va
 .memory-cards { display: grid; gap: 4px; margin: 6px 0; }
 .memory-cards[hidden] { display: none; }
 .memory-cards-fold > summary { cursor: pointer; padding: 6px 0; color: var(--ink-soft); font-size: 13px; }
-/* In a chat they scroll in a part of their own: the messages, and a card that waits for the owner, keep their room. */
-body.gb.conversation-mode #conversation-memory-cards { flex: 0 1 auto; min-height: 36px; max-height: 40%; overflow-y: auto; }
+/* In a chat they are one box on the messages' column, which scrolls by itself under its own first line: the messages, and a card that
+   waits for the owner, keep their room. */
+body.gb.conversation-mode #conversation-memory-cards { flex: 0 1 auto; container-type: inline-size; box-sizing: border-box; width: calc(100% - 32px); max-width: calc(var(--chat-column) - 32px); min-height: 38px; max-height: 40%; margin: 8px auto; gap: 0; align-content: start; border: 1px solid var(--line); border-radius: 8px; overflow-y: auto; overscroll-behavior: contain; }
+#conversation-memory-cards > .memory-cards-fold { padding: 0; border: 0; }
+#conversation-memory-cards .memory-cards-fold > summary { position: sticky; top: 0; z-index: 1; padding: 8px 12px; border-radius: 8px; background: var(--surface, #fff); }
+#conversation-memory-cards .memory-cards-fold > summary:focus-visible { outline-offset: -2px; }
+#conversation-memory-cards .memory-card { margin: 0; padding: 10px 12px; border: 0; border-radius: 0; background: none; }
+#conversation-memory-cards .memory-cards-fold > .memory-card { border-top: 1px solid var(--line); }
+#conversation-memory-cards > [role="status"] { padding: 0 12px 8px; }
+#conversation-memory-cards > [role="status"]:empty { display: none; }
+/* With room, the buttons sit beside the words, so more of the list fits. */
+@container (min-width: 640px) {
+  #conversation-memory-cards .memory-card { grid-template-columns: minmax(0, 1fr) auto; column-gap: 16px; }
+  #conversation-memory-cards .memory-card > .member-actions { grid-column: 2; grid-row: 1 / span 2; flex-wrap: nowrap; }
+  #conversation-memory-cards .memory-card > .member-actions button { min-height: 28px; padding: 4px 8px; }
+}
 /* By id: the rule that gives it min-height 0 is. */
 body.gb.conversation-mode #conversation-messages:not(:empty):not([hidden]) { min-height: 140px; }
 .memory-card { border-left-color: var(--accent, var(--ink)); }
