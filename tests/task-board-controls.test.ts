@@ -125,6 +125,33 @@ describe('task board controls', () => {
       expect((await read()).cards).toEqual(first.cards); expect(writes).toBe(after + 1);
     } finally { await f.close(); }
   });
+  it('builds a chat once per read, and checks a move against the current one',async () => {
+    const f = await dialogueFixture();
+    try {
+      const binding = await f.ensure(),url = `/conversations/${binding.conversationId}`;
+      const posted = await f.request(`${url}/messages`,{ text: '整理报告',intent: 'discuss',newTask: { title: '整理报告' },expectedRevision: binding.revision },'one-task');
+      expect(posted.statusCode,posted.body).toBeLessThan(300);
+      const get = f.aggregates.get.bind(f.aggregates); let reads = 0;
+      f.aggregates.get = async (id,owner) => { reads++; return get(id,owner); };
+      const view = await f.request(url);
+      // One for the chat with its board, one to register its tasks on the board.
+      expect(reads).toBe(2); expect(view.json().tasks[0]).toMatchObject({ title: '整理报告',column: 'capture',autoColumn: 'capture' });
+      const board = (await f.request(`/rooms/${binding.roomId}/board`)).json();
+      expect(board.cards).toMatchObject([{ title: '整理报告',column: 'capture' }]);
+      // An older page of the chat still shows the whole board state.
+      const last = view.json().messages.at(-1).id;
+      expect((await f.request(`${url}?before=${last}`)).json().tasks[0]).toMatchObject({ column: 'capture' });
+      expect((await f.request(url,undefined,undefined,'bob')).statusCode).toBe(404);
+    } finally { await f.close(); }
+    const g = await taskBoardFixture(new InMemorySessionEventRepository(),new InMemoryTaskBoardStore());
+    try {
+      // A view the caller already holds is used for showing the board only; the write reads the Run as it is now.
+      const stale = structuredClone(g.conversation),input = await g.input('blocked');
+      g.task.runBoundary = 1; g.task.runRevision = 2;
+      expect((await g.board.board(g.room.id,scope.owner,scope.tenantId,stale)).cards[0]).toMatchObject({ runRevision: 1 });
+      await expect(g.board.move(g.room.id,input,scope.owner,scope.tenantId)).rejects.toThrow('变化');
+    } finally { await g.close(); }
+  });
   it('keeps each channel override independent and rejects a stale snapshot after a legacy action',async () => {
     const f = await taskBoardFixture(new InMemorySessionEventRepository(),new InMemoryTaskBoardStore());
     try {

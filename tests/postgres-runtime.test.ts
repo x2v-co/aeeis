@@ -46,4 +46,22 @@ describe('Postgres Run recovery', () => {
       expect((await second.get(run.id)).artifacts).toHaveLength(1);
     } finally { await Promise.allSettled([first.close(), second.close()]); await db.close(); }
   });
+
+  it.skipIf(!databaseUrl)('reads several Runs in one query, only the asking person\'s', async () => {
+    const db = await isolatedPostgres(databaseUrl!), repository = new PostgresRunRepository(db.url);
+    try {
+      await repository.init();
+      const engine = new AgentEngine(repository, { pin: { model: 'fixture', endpoint: 'http://127.0.0.1', promptVersion: 'fixture/1' }, complete: async () => { throw new Error('not called'); } });
+      const mine = [await engine.create({ goal: 'First' }, 'alice', 'team-a'), await engine.create({ goal: 'Second' }, 'alice', 'team-a')];
+      const others = [await engine.create({ goal: 'Bob' }, 'bob', 'team-a'), await engine.create({ goal: 'Elsewhere' }, 'alice', 'team-b')];
+      const goal = { name: 'goal', project: (run: { goal: string }) => run.goal };
+      const read = () => repository.projectedMany(goal, [...mine, ...others].map(run => run.id), { owner: 'alice', tenantId: 'team-a' });
+      expect(await read()).toEqual(new Map([[mine[0]!.id, 'First'], [mine[1]!.id, 'Second']]));
+      // A Run written since is read again.
+      await repository.mutate(mine[0]!.id, run => { run.goal = 'Changed'; });
+      expect((await read()).get(mine[0]!.id)).toBe('Changed');
+      expect(await repository.projectedMany(goal, [], { owner: 'alice', tenantId: 'team-a' })).toEqual(new Map());
+      await expect(repository.projectedMany(goal, ['nonsense'], { owner: 'alice', tenantId: 'team-a' })).rejects.toThrow('Unknown run');
+    } finally { await repository.close(); await db.close(); }
+  });
 });

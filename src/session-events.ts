@@ -654,11 +654,19 @@ export class SessionEventService {
 
   private async visible(items: SessionEvent[], actorId: string, tenantId: string): Promise<SessionEvent[]> {
     const visible: SessionEvent[] = [];
+    // Many events share one goal and manifest. Within this one read each is loaded and checked once for this reader.
+    const manifests = new Map<string, Promise<ContextManifest>>();
+    const resolve = (roomId: Id, goalId: Id | undefined, manifestId: Id): Promise<ContextManifest> => {
+      const key = JSON.stringify([roomId, goalId ?? null, manifestId]);
+      const found = manifests.get(key) ?? this.resolveManifest(roomId, goalId, manifestId, actorId, tenantId);
+      manifests.set(key, found);
+      return found;
+    };
     for (const event of items) {
       try {
-        const manifest = await this.resolveManifest(event.roomId, event.goalId, event.contextManifestId, actorId, tenantId);
+        const manifest = await resolve(event.roomId, event.goalId, event.contextManifestId);
         if (contextManifestBindingHash(manifest) !== event.contextManifestHash || manifest.audienceSnapshot?.digest !== event.audienceSnapshot.digest) continue;
-        await this.assertRelation(event, actorId, tenantId);
+        await this.assertRelation(event, actorId, tenantId, resolve);
         visible.push(event);
       } catch (error) {
         if (!(error instanceof AeeisNotFound || error instanceof AeeisConflict)) throw error;
@@ -676,12 +684,13 @@ export class SessionEventService {
     await this.assertRelation(event, actorId, tenantId);
     return event;
   }
-  private async assertRelation(event: SessionEvent, actorId: string, tenantId: string): Promise<void> {
+  private async assertRelation(event: SessionEvent, actorId: string, tenantId: string,
+    resolve = (roomId: Id, goalId: Id | undefined, manifestId: Id) => this.resolveManifest(roomId, goalId, manifestId, actorId, tenantId)): Promise<void> {
     if (!event.targetEventId) return;
     const target = await this.repository.get(event.targetEventId);
     if (!target || target.roomId !== event.roomId || target.owner !== event.owner || target.tenantId !== event.tenantId || target.type !== event.type || target.operation === 'retract') throw new AeeisNotFound(`Unknown target session event: ${event.targetEventId}`);
     if (target.goalId !== event.goalId || target.contextManifestId !== event.contextManifestId) throw new AeeisNotFound(`Unknown target session event: ${event.targetEventId}`);
-    const targetManifest = await this.resolveManifest(target.roomId, target.goalId, target.contextManifestId, actorId, tenantId);
+    const targetManifest = await resolve(target.roomId, target.goalId, target.contextManifestId);
     if (contextManifestBindingHash(targetManifest) !== target.contextManifestHash) throw new AeeisNotFound(`Unknown target session event: ${event.targetEventId}`);
   }
   private async resolveManifest(roomId: Id, goalId: Id | undefined, manifestId: Id, actorId: string, tenantId: string): Promise<ContextManifest> {

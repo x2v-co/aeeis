@@ -37,6 +37,8 @@ export interface RunRepository extends ThreadRepository {
   /** Small values computed from Runs, reused while the Run's row is unchanged (see run-projections.ts). The rows and
    * their versions are read from storage on every call, with the same scope and order as `get`, `page` and `pageVisible`. */
   projected?<T>(projection: RunProjection<T>, id: string, scope: Ownership): Promise<T>;
+  /** The same for several Runs in one read. Ids this scope has no Run for are missing from the result. */
+  projectedMany?<T>(projection: RunProjection<T>, ids: readonly string[], scope: Ownership): Promise<Map<string, T>>;
   projectedPage?<T>(projection: RunProjection<T>, scope: Ownership, limit: number, cursor?: string, readableGoalIds?: readonly string[]): Promise<RunProjectionPage<T>>;
   /** Paginated event projection for timeline/changefeed consumers. */
   eventsPage?(id: string, scope: Ownership, limit: number, cursor?: string): Promise<RunEventsPage>;
@@ -1016,6 +1018,12 @@ export class PostgresRunRepository implements RunRepository {
     const found = await this.projections.read(projection, result.rows, ids => this.loadVersions(ids));
     if (!found.has(id)) throw new NotFound('Unknown run');
     return found.get(id)!;
+  }
+  async projectedMany<T>(projection: RunProjection<T>, ids: readonly string[], scope: Ownership): Promise<Map<string, T>> {
+    ids.forEach(validateId);
+    if (!ids.length) return new Map();
+    const result = await this.pool.query<{ id: string; version: string }>(`SELECT id, ${ROW_VERSION} AS version FROM aeeis_runs WHERE id = ANY($1::text[]) AND scan_owner=$2 AND scan_tenant_id=$3`, [[...new Set(ids)], scope.owner, scope.tenantId]);
+    return this.projections.read(projection, result.rows, missing => this.loadVersions(missing));
   }
   async projectedPage<T>(projection: RunProjection<T>, scope: Ownership, limit: number, cursor?: string, readableGoalIds?: readonly string[]): Promise<RunProjectionPage<T>> {
     const { rows, nextCursor } = await this.pageRows<{ version: string }>(`${ROW_VERSION} AS version`, scope, limit, cursor, readableGoalIds);

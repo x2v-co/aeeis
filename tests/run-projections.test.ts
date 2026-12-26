@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { RunProjectionCache, type RunProjection } from '../src/runtime/run-projections.js';
+import { projectRunsById, RunProjectionCache, type RunProjection } from '../src/runtime/run-projections.js';
+import { NotFound, type RunRepository } from '../src/runtime/repository.js';
 import type { AgentRun } from '../src/runtime/contracts.js';
 
 const run = (id: string, goal: string) => ({ id, goal }) as AgentRun;
@@ -42,5 +43,31 @@ describe('Run projection cache', () => {
     expect(() => { value.goal = 'changed'; }).toThrow(TypeError);
     await cache.read(goal, row('b'), load);
     expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads several Runs together, and one that cannot be read never hides the others', async () => {
+    const goal: RunProjection<string> = { name: 'goal', project: item => item.goal };
+    const scope = { owner: 'alice', tenantId: 'team-a' };
+    const one = vi.fn(async (_projection: unknown, id: string) => {
+      if (id === 'run_gone') throw new NotFound('Unknown run');
+      if (id === 'run_broken') throw new Error('cannot be opened');
+      return `goal of ${id}`;
+    });
+    const many = vi.fn(async (_projection: unknown, ids: readonly string[]) => {
+      if (ids.includes('run_broken')) throw new Error('cannot be opened');
+      return new Map(ids.filter(id => id !== 'run_gone').map(id => [id, `goal of ${id}`]));
+    });
+    const repository = { projected: one, projectedMany: many } as unknown as RunRepository;
+
+    const fine = await projectRunsById(repository, goal, ['run_a', 'run_b', 'run_a', 'run_gone'], scope);
+    expect(many).toHaveBeenCalledTimes(1);
+    expect(many).toHaveBeenLastCalledWith(goal, ['run_a', 'run_b', 'run_gone'], scope);
+    expect(one).toHaveBeenCalledTimes(1);
+    expect([fine.value('run_a'), fine.value('run_b')]).toEqual(['goal of run_a', 'goal of run_b']);
+    expect(() => fine.value('run_gone')).toThrow(NotFound);
+
+    const partly = await projectRunsById(repository, goal, ['run_a', 'run_broken'], scope);
+    expect(partly.value('run_a')).toBe('goal of run_a');
+    expect(() => partly.value('run_broken')).toThrow('cannot be opened');
   });
 });
