@@ -51,6 +51,15 @@ describe('browser with a saved login', () => {
     expect(gateway.issueRunPass).not.toHaveBeenCalled();
   });
 
+  it('sends the steps that fill in a form, a checkbox turned on unless told otherwise', async () => {
+    await load(proxied);
+    const execute = vi.spyOn(DockerSandbox.prototype, 'execute').mockResolvedValue({ status: 'completed', output: {}, files: null } as any);
+    const steps = [{ action: 'select', selector: '#size', option: 'Large' }, { action: 'select', selector: '#tags', option: ['red', 'blue'] }, { action: 'check', selector: '#terms' }, { action: 'check', selector: '#news', checked: false }];
+    expect((await call({ url: 'https://example.com/', steps })).status).toBe('completed');
+    expect(execute.mock.calls[0]![2]).toMatchObject({ steps: [steps[0], steps[1], { ...steps[2], checked: true }, steps[3]] });
+    expect(await call({ url: 'https://example.com/', steps: [{ action: 'select', selector: '#size' }] }, 2)).toMatchObject({ status: 'failed', receipt: { errorCode: 'invalid_input' } });
+  });
+
   it.each([
     ['a session without a url', { session }, 'completed'],
     ['no url and no session', {}, 'failed'],

@@ -107,18 +107,25 @@ def command_env():
 CREDENTIAL_FORWARDER = os.environ.get('AEEIS_CREDENTIAL_FORWARDER', 'http://aeeis-proxy:3130')
 
 
-def page_note(url, title, text, bot_check=''):
+def page_note(url, title, text, bot_check='', form=()):
     """The page a failed step was on, for the Bot to choose its next step. It travels beside the error message, never in it:
     AEEIS judges the message by its words, and a page's own words (a "Privacy Policy" link) must not decide that.
     The address loses its query and fragment (they can hold sign-in codes); the text is a short excerpt."""
     if not url:
         return ''
     address = str(url).split('#', 1)[0].split('?', 1)[0][:200]
-    excerpt = ' '.join(str(text or '').split())[:PAGE_NOTE_TEXT]
-    return f"{address} \"{str(title or '')[:100]}\"" + (f"; {bot_check}" if bot_check else '') + (f"; text: {excerpt}" if excerpt else '')
+    # A step that missed usually named the wrong box: the fields go before the text, which gives up room for them.
+    fields = ''
+    for line in form or ():
+        if len(fields) + len(str(line)) + 3 > PAGE_NOTE_FORM:
+            break
+        fields += (' ; ' if fields else '') + str(line)
+    excerpt = ' '.join(str(text or '').split())[:PAGE_NOTE_TEXT - len(fields)]
+    return f"{address} \"{str(title or '')[:100]}\"" + (f"; {bot_check}" if bot_check else '') + (f"; form: {fields}" if fields else '') + (f"; text: {excerpt}" if excerpt else '')
 
 
 PAGE_NOTE_TEXT = 1200
+PAGE_NOTE_FORM = 900
 
 
 def plain_bot_check(page, refused=None):
@@ -150,9 +157,9 @@ def browse_session(args, timeout):
     except (urllib.error.URLError, OSError, ValueError) as error:
         raise ToolError(f'The credential forwarder is unreachable: {str(error)[:200]}')
     if 'result' not in answer:
-        details = {k: answer[k] for k in ('url', 'title', 'text', 'hidden', 'botCheck') if k in answer}
+        details = {k: answer[k] for k in ('url', 'title', 'text', 'hidden', 'botCheck', 'form') if k in answer}
         raise ToolError('Login browser step failed: ' + str(answer.get('error', 'no result'))[:300], 'failed', details or None,
-            'invalid_input' if answer.get('retry') is True else None, page_note(answer.get('url'), answer.get('title'), answer.get('text'), answer.get('botCheck')) or None)
+            'invalid_input' if answer.get('retry') is True else None, page_note(answer.get('url'), answer.get('title'), answer.get('text'), answer.get('botCheck'), answer.get('form')) or None)
     result = dict(answer['result'])
     shot = result.pop('screenshot', None)
     if shot and args.get('screenshot', True):
@@ -201,10 +208,15 @@ def browse(args, timeout):
                         page.keyboard.press(step['key'])
                     elif step['action'] == 'wait':
                         page.wait_for_selector(step['selector']) if step.get('selector') else page.wait_for_timeout(min(step.get('ms', 500), 10000))
+                    elif step['action'] in ('select', 'check'):
+                        page_text.choose(page, step)
+                    else:
+                        # Skipping it quietly would report a form as filled in that is not.
+                        raise ToolError(f"This browser does not know the step {str(step['action'])[:40]}", 'failed', None, 'invalid_input')
             except PlaywrightError as error:
                 # A short look only: the step already used its time, and a page still loading must not hold the call longer.
                 try:
-                    where = page_note(page.url, page.title(), page_text.compose(*page_text.split_dialogs(page, page.inner_text('body', timeout=2000)), PAGE_NOTE_TEXT * 2), plain_bot_check(page, refused))
+                    where = page_note(page.url, page.title(), page_text.compose(*page_text.split_dialogs(page, page.inner_text('body', timeout=2000)), PAGE_NOTE_TEXT * 2), plain_bot_check(page, refused), page_text.form_fields(page))
                 except PlaywrightError:
                     where = page_note(page.url, '', '')
                 first = str(error).split('\n')[0]
@@ -217,6 +229,9 @@ def browse(args, timeout):
             check = plain_bot_check(page, refused)
             if check:
                 result['botCheck'] = check
+            form = page_text.form_fields(page)
+            if form:
+                result['form'] = form
             result['layout'] = page.evaluate('({ viewportWidth: window.innerWidth, pageWidth: document.documentElement.scrollWidth })')
             if args.get('screenshot', True):
                 directory = safe_path('artifacts/screenshots/.keep', parents=True).parent

@@ -409,7 +409,9 @@ class LoginBrowser:
         for frame in [self.page.main_frame, *[f for f in self.page.frames if f != self.page.main_frame]]:
             handle = frame.query_selector(selector)
             if handle:
-                return handle, frame
+                # The frame it is really in, not the one searched: a selector may step into another site's frame
+                # (page_text.IN_FRAME), and a value must be judged by the site that would get it.
+                return handle, handle.owner_frame()
         return None, None
 
     def fill(self, field, selector):
@@ -707,6 +709,8 @@ class LoginBrowser:
                     self.page.keyboard.press(step['key'])
                 elif action == 'wait':
                     self.page.wait_for_selector(step['selector']) if step.get('selector') else self.page.wait_for_timeout(min(int(step.get('ms', 500)), 10000))
+                elif action in ('select', 'check'):
+                    page_text.choose(self.page, step)
                 elif action == 'fill_credential':
                     if self.credential is None:
                         raise Refused('还没有账号：注册用 new_credential', retry=True)
@@ -1100,6 +1104,13 @@ class LoginBrowser:
                 parts.append(part)
                 hits.extend(found)
             out['text'] = page_text.compose(*parts, TEXT_LIMIT)
+            form = []
+            for line in page_text.form_fields(self.page):
+                line, found = self.table.redact(line)
+                form.append(line)
+                hits.extend(found)
+            if form:
+                out['form'] = form
             if screenshot:
                 out['screenshot'] = base64.b64encode(self.painted(lambda: self.page.screenshot(type='png'))).decode()
         except Exception as error:

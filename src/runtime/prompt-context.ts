@@ -50,8 +50,10 @@ export function webEvidenceDigest(value: unknown): Record<string, unknown> | und
   }
   const text = typeof result.text === 'string' ? result.text : typeof result.markdown === 'string' ? result.markdown : undefined;
   if (typeof result.url === 'string' && text !== undefined) {
+    // The browser's list of form fields, already bounded there: without its selectors the model cannot fill the form in.
+    const form = Array.isArray(result.form) ? result.form.filter(line => typeof line === 'string') : [];
     return { webPage: { url: result.url.slice(0, 500), ...(typeof result.finalUrl === 'string' ? { finalUrl: result.finalUrl.slice(0, 500) } : {}),
-      ...(typeof result.title === 'string' ? { title: result.title.slice(0, 200) } : {}), excerpt: text.slice(0, 2000), excerptTruncated: text.length > 2000 || result.truncated === true } };
+      ...(typeof result.title === 'string' ? { title: result.title.slice(0, 200) } : {}), excerpt: text.slice(0, 2000), excerptTruncated: text.length > 2000 || result.truncated === true, ...(form.length ? { form } : {}) } };
   }
   return undefined;
 }

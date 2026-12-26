@@ -173,6 +173,9 @@ describe('executor context budget', () => {
   it('digests a fetched page to its link, title and a bounded excerpt', () => {
     const page = { schemaVersion: 'toolkit.web-fetch.v1', url: 'https://a.example/p', finalUrl: 'https://a.example/p', title: 'Pricing', text: 't'.repeat(5000), markdown: 'm'.repeat(6000), truncated: false };
     expect(webEvidenceDigest({ output: page, receiptId: 'r' })).toEqual({ webPage: { url: page.url, finalUrl: page.finalUrl, title: 'Pricing', excerpt: 't'.repeat(2000), excerptTruncated: true } });
+    // A browser page's form fields stay whole: the model copies their selectors into its next call.
+    const form = ['#email | email | Email | required | empty', '#go | button | Send'];
+    expect(webEvidenceDigest({ output: { ...page, form }, receiptId: 'r' })).toMatchObject({ webPage: { url: page.url, form } });
     expect(webEvidenceDigest({ output: { text: 'no link' } })).toBeUndefined();
     expect(webEvidenceDigest({ content: 'source page' })).toBeUndefined();
   });
