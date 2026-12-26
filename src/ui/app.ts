@@ -173,7 +173,8 @@ interface TaskSettingsView { skills: SkillProfileView[]; models: TaskModelView[]
 /** Stage 3c: a chat with someone else's Bot, opened to the reader. */
 interface BorrowedChat { owner: string; ownerName: string; state: 'open' | 'closed' | 'retired' }
 interface ConversationView extends ConversationSummary { borrowed?: BorrowedChat; tasks: ConversationTaskView[]; messages: ConversationMessageView[]; hasEarlierMessages?: boolean; lastDelivery?: LastDelivery; acceptedPractice?: AcceptedPractice; taskSettings?: TaskSettingsView }
-interface ConversationAttempt { conversationId: string; scope: string; key: string; body: string }
+/** A send kept until its result is known. `unconfirmed`: its answer was lost, so only the person's retry can settle it. */
+interface ConversationAttempt { conversationId: string; scope: string; key: string; body: string; unconfirmed?: true }
 interface ConversationPost { conversation: ConversationView; message: ConversationMessageView; response: string; runId?: string }
 interface RuntimeStatus {
   conversationRouting?: boolean;
@@ -2956,7 +2957,8 @@ function updateConversationControls(): void {
   $('conversation-new-task-fields').hidden = target !== '__new';
   $<HTMLInputElement>('conversation-task-title').required = target === '__new';
   $('conversation-reply').hidden = !conversationReplyId;
-  $('conversation-retry-panel').hidden = !conversationAttempt;
+  // An ordinary send in progress is not in doubt: the offer to retry it would only flash by.
+  $('conversation-retry-panel').hidden = !conversationAttempt?.unconfirmed;
   $<HTMLButtonElement>('conversation-retry').disabled = conversationBusy;
   $('conversation-composer').querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement | HTMLTextAreaElement>('input, button, select, textarea').forEach(control => { control.disabled = locked || !conversation; });
   const correcting = Boolean(conversationCorrectionId);
@@ -7917,7 +7919,7 @@ async function initializeConversations(status: RuntimeStatus): Promise<void> {
         try {
           const saved = JSON.parse(sessionStorage.getItem(CONVERSATION_PENDING) ?? 'null') as ConversationAttempt | null;
           if (saved?.scope === scope && saved.conversationId === view.id && typeof saved.key === 'string' && typeof saved.body === 'string') {
-            const body = JSON.parse(saved.body); conversationAttempt = saved;
+            const body = JSON.parse(saved.body); conversationAttempt = { ...saved, unconfirmed: true };
             conversationCorrectionId = body.correctsMessageId; conversationReplyId = body.replyTo;
             $<HTMLTextAreaElement>('conversation-text').value = body.text ?? '';
             $<HTMLSelectElement>('conversation-target').value = body.newTask ? '__new' : body.taskIds?.[0] ?? '';
@@ -8417,6 +8419,7 @@ async function sendConversation(intent: 'discuss' | 'execute', retry = false, se
       conversationNeedsRefresh = error.status === 409;
       if ([401, 403].includes(error.status)) { resetConversation(); $('conversation-status').textContent = '身份或权限已变化，请重新连接。'; }
     }
+    if (conversationAttempt) conversationAttempt.unconfirmed = true;
     $('conversation-error').textContent = `${errorMessage(error)}${conversationNeedsRefresh ? '。请点击“刷新对话”，核对焦点后再明确发送；不会自动执行。' : conversationAttempt ? '。结果尚未确认，请重试原请求。' : ''}`;
     $('conversation-status').textContent = '';
   } finally { if (epoch === conversationEpoch) { conversationBusy = false; updateConversationControls(); } }

@@ -1000,8 +1000,12 @@ describe('single-entry conversation workbench', () => {
     start(h.fetch, { local: { 'aeeis.bot': surface === 'bot' ? ownedBot.id : 'aeeis' } }); await ready(); fill('conversation-text', '原始执行请求'); submit(); submit(); el('conversation-note').click();
     await vi.waitFor(() => expect(messagePosts(h)).toHaveLength(1));
     expect(el<HTMLTextAreaElement>('conversation-text').disabled).toBe(true);
+    // While it is on its way, nothing is in doubt yet: no offer to retry flashes by.
+    expect(el('conversation-status').textContent).toBe('正在发送…');
+    expect(el('conversation-retry-panel').hidden).toBe(true);
     reject(new Error('Lost response'));
     await vi.waitFor(() => expect(el('conversation-error').textContent).toContain('结果尚未确认'));
+    await vi.waitFor(() => expect(el('conversation-retry-panel').hidden).toBe(false));
     const local = Object.fromEntries(Object.keys(dom.window.localStorage).map(key => [key, dom.window.localStorage.getItem(key)!]));
     const session = Object.fromEntries(Object.keys(dom.window.sessionStorage).map(key => [key, dom.window.sessionStorage.getItem(key)!]));
     expect(session['aeeis.conversation-pending']).toContain('原始执行请求');
