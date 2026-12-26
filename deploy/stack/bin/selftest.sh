@@ -132,6 +132,8 @@ elif args[:2] == ['image', 'rm']:
     images.write_text('\n'.join(sorted(local)) + '\n')
 elif args[:2] in (['image', 'prune'], ['builder', 'prune']):
     assert '-f' in args, args
+    # A Docker without the size option refuses it.
+    if mode == 'no-cache-cap' and '--max-used-space' in args: sys.exit(125)
 elif args[0] == 'ps':
     assert 'label=com.docker.compose.project=' + os.getenv('AEEIS_LEGACY_STACK', 'aeeis-cn') in args
     if os.getenv('FAKE_LEGACY'): print('old-id')
@@ -504,7 +506,15 @@ calls=list(map(json.loads,open(os.environ['FAKE_LOG'])))
 idx=lambda p: next(i for i,a in enumerate(calls) if a[:len(p)]==p)
 assert idx(['image','prune','-f']) < idx(['builder','prune','-f']) < idx(['run']), calls
 assert ['builder','prune','-f','--filter','until=72h'] in calls, calls
+# A day of deploys leaves cache that is all newer than three days, so its size is capped as well, before the build.
+assert idx(['builder','prune','-f','--filter','until=72h']) < idx(['builder','prune','-f','--max-used-space','4GB']) < idx(['run']), calls
 PY
+# The cap can be changed, and a Docker that does not know it still deploys.
+reset_fake
+seed_release_images
+FAKE_MODE=no-cache-cap AEEIS_BUILD_CACHE_MAX=9GB deploy > "$test_dir/output" 2>&1
+grep -Fq 'image cleanup: build cache size cap failed' "$test_dir/output"
+grep -Fq '"--max-used-space", "9GB"' "$FAKE_LOG"
 # A container list that cannot be read removes nothing and does not block the deploy.
 reset_fake
 seed_release_images
