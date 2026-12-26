@@ -1684,6 +1684,7 @@ body.gb.conversation-mode #conversation-composer,
 body.gb.conversation-mode #conversation-empty,
 body.gb.conversation-mode #conversation-status,
 body.gb.conversation-mode #conversation-error { width: 100%; max-width: var(--chat-column); box-sizing: border-box; margin-inline: auto; padding-inline: 16px; }
+body.gb.conversation-mode #conversation-retry-panel { flex: none; box-sizing: border-box; width: calc(100% - 32px); max-width: calc(var(--chat-column) - 32px); margin: 0 auto 12px; }
 /* The list itself spans the stage, so its scrollbar sits at the window's edge and the wheel works beside the text. */
 body.gb.conversation-mode .conversation-messages { width: 100%; box-sizing: border-box; margin: 0; padding-inline: 16px; scrollbar-gutter: stable both-edges; }
 body.gb.conversation-mode .conversation-messages > * { box-sizing: border-box; width: 100%; max-width: calc(var(--chat-column) - 32px); margin-inline: auto; }
