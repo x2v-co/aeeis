@@ -23,6 +23,22 @@ describe('Shared Session canonical events', () => {
     try { await expect(second.get(created.id, { tenantId: 'team-a' })).resolves.toEqual(created); } finally { await second.close(); }
   });
 
+  it('loads a shared manifest once per read and still checks the reader every time', async () => {
+    const domain = new AeeisService(new InMemoryStore(), [], new InMemoryRoomMembershipRepository());
+    const room = await domain.createRoom({ title: 'Long channel' }, undefined, 'alice', 'team-a');
+    const goal = await domain.createGoal({ title: 'Talk', roomId: room.id }, undefined, 'alice', 'team-a');
+    await domain.addRoomMember(room.id, 'bob', 'editor', 'alice', 'team-a');
+    const manifest = await domain.createContextManifest(goal.id, { purpose: 'talk', audienceMode: 'room' }, undefined, 'alice', 'team-a');
+    const events = new SessionEventService(new InMemorySessionEventRepository(), domain);
+    for (let i = 0; i < 5; i++) await events.create(room.id, { goalId: goal.id, type: 'message', content: `Line ${i}`, contextManifestId: manifest.id, idempotencyKey: `line-${i}` }, 'alice', 'team-a');
+    const load = domain.getContextManifest.bind(domain); let loads = 0;
+    domain.getContextManifest = async (...args) => { loads++; return load(...args); };
+    expect(await events.history(room.id, 'bob', 'team-a')).toHaveLength(5);
+    expect(loads).toBe(1);
+    await domain.revokeRoomMember(room.id, 'bob', 'alice', 'team-a');
+    await expect(events.history(room.id, 'bob', 'team-a')).rejects.toThrow();
+  });
+
   it('binds events to one manifest and audience snapshot, supports idempotency, and hides them after membership changes', async () => {
     const memberships = new InMemoryRoomMembershipRepository();
     const domain = new AeeisService(new InMemoryStore(), [], memberships);

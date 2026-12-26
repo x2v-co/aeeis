@@ -54,7 +54,7 @@ export class ChannelBoardService {
     private readonly readConversation: BoardConversationReader,
     private readonly nameOf: BoardNameReader = async () => undefined,
     readonly controls: TaskBoardStore = new InMemoryTaskBoardStore(),
-    private readonly directConversation: (roomId: string, actorId: string, tenantId: string) => Promise<BoardConversationView | undefined> = async () => undefined,
+    private readonly directConversation: (roomId: string, actorId: string, tenantId: string, loaded?: BoardConversationView) => Promise<BoardConversationView | undefined> = async () => undefined,
     private readonly elsewhere?: BoardElsewhere,
   ) {}
 
@@ -89,10 +89,12 @@ export class ChannelBoardService {
     return await this.nameOf(agentId, tenantId).catch(() => undefined) ?? agentId;
   }
 
-  async board(roomId: string, actorId: string, tenantId: string): Promise<ChannelBoard> {
+  /** `loaded`: a conversation view the caller read for this same person a moment ago, so it is not built again. */
+  async board(roomId: string, actorId: string, tenantId: string, loaded?: BoardConversationView): Promise<ChannelBoard> {
     const room = await this.domain.getRoomForPrincipal(roomId, actorId, tenantId);
     const history = await this.events.history(roomId, actorId, tenantId);
-    const direct = await this.directConversation(roomId, actorId, tenantId);
+    const direct = await this.directConversation(roomId, actorId, tenantId, loaded);
+    const known = direct ?? loaded;
     const owner = room.owner ?? 'owner';
     // Rebuild missing relations from canonical direct tasks and legacy receipts.
     // These writes carry ids only; neither path creates messages or Runs.
@@ -102,7 +104,7 @@ export class ChannelBoardService {
       if (ref) relations.push({ roomId, owner, tenantId, conversationId: ref.conversationId, taskId: ref.taskId, sourceId: event.id });
     }
     await linkMissing(this.controls, relations);
-    let board = await this.snapshot(roomId, actorId, tenantId, history);
+    let board = await this.snapshot(roomId, actorId, tenantId, history, known), cleared = false;
     // GET is authoritative even before the notification/recovery pump runs.
     for (const card of board.cards) {
       const latest = controlAction(history, card.conversationId, card.taskId);
@@ -113,25 +115,28 @@ export class ChannelBoardService {
         autoColumn: card.autoColumn!, expectedVersion: card.version!, version: card.version! + 1,
         expectedRunId: card.runId ?? null, expectedRunRevision: card.runRevision ?? null, runBoundary: card.runBoundary ?? 0,
         source: 'system', reason: 'Run 已换轮次或跨越等待/结果边界，旧整理与验收失效' };
+      cleared = true;
       await this.events.invalidateBoardControl(latest.event as SessionEvent, clear).catch(error => {
         if (!(error instanceof AeeisConflict || error instanceof Error && /stale|变化/.test(error.message))) throw error;
       });
     }
-    const fresh = await this.events.history(roomId, actorId, tenantId);
-    if (fresh.length !== history.length) board = await this.snapshot(roomId, actorId, tenantId, fresh);
+    // Only a cleared move can have changed the history here; anything newer shows on the next read.
+    const fresh = cleared ? await this.events.history(roomId, actorId, tenantId) : history;
+    if (fresh.length !== history.length) board = await this.snapshot(roomId, actorId, tenantId, fresh, known);
     const latestAudits = new Map(fresh.filter(event => event.taskAction?.schemaVersion === 'channel-task-action/2' || event.taskAction?.schemaVersion === 'channel-task-action/1' && event.taskAction.boardVersion !== undefined).map(event => [JSON.stringify([event.taskAction!.conversationId,event.taskAction!.taskId]),event]));
     await this.controls.repair?.([...latestAudits.values()]);
     const placeholders = await this.placeholders(roomId, owner, actorId, tenantId);
     return placeholders.length ? { ...board, placeholders } : board;
   }
 
-  private async snapshot(roomId: string, actorId: string, tenantId: string, history: readonly SessionEvent[]): Promise<ChannelBoard> {
+  /** Checks before a write leave `known` out, so they always see the current conversation. */
+  private async snapshot(roomId: string, actorId: string, tenantId: string, history: readonly SessionEvent[], known?: BoardConversationView): Promise<ChannelBoard> {
     const room = await this.domain.getRoomForPrincipal(roomId, actorId, tenantId);
     const owner = room.owner ?? 'owner';
     const relations = await this.controls.list(roomId, owner, tenantId);
     const synthetic: BoardEvent[] = relations.filter(row => !history.some(event => { const cite = eventCitation(event); return cite?.conversationId === row.conversationId && cite.taskId === row.taskId; })).map(row => ({ id: row.sourceId, type: 'system', actorId: owner, actorType: 'principal', owner, content: '', evidenceRefs: [row.conversationId,row.taskId] }));
     const all = [...synthetic, ...history];
-    const conversations = await this.conversations(all, actorId, tenantId);
+    const conversations = await this.conversations(all, actorId, tenantId, known);
     const names = await this.names(history, tenantId);
     return applyBoardControls(projectChannelBoard(roomId, all, conversations, id => names.get(id) ?? id), history, actorId === owner && room.status === 'active');
   }
@@ -299,7 +304,7 @@ export class ChannelBoardService {
     return { event, board: await this.board(roomId, actorId, tenantId) };
   }
 
-  private async conversations(history: readonly BoardEvent[], actorId: string, tenantId: string): Promise<Map<string, BoardConversationView | undefined>> {
+  private async conversations(history: readonly BoardEvent[], actorId: string, tenantId: string, known?: BoardConversationView): Promise<Map<string, BoardConversationView | undefined>> {
     const ids = new Set<string>();
     for (const event of history) {
       const refs = event.evidenceRefs ?? [];
@@ -308,6 +313,7 @@ export class ChannelBoardService {
     }
     const loaded = new Map<string, BoardConversationView | undefined>();
     await Promise.all([...ids].map(async conversationId => {
+      if (known?.id === conversationId) { loaded.set(conversationId, known); return; }
       try { loaded.set(conversationId, await this.readConversation(conversationId, actorId, tenantId)); }
       catch (error) {
         if (!(error instanceof AeeisNotFound || error instanceof AeeisConflict || (error instanceof Error && /unknown|not found/i.test(error.message)))) throw error;

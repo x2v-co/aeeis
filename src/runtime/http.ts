@@ -85,6 +85,8 @@ import type { ChannelIdentityResolver } from '../security/channel-identity.js';
 import { ChannelIdentityUnavailable } from '../security/channel-identity.js';
 import type { SessionEventService } from '../session-events.js';
 import { ChannelBoardService } from '../channel-board.js';
+import type { BoardConversationView } from '../channel-task-action.js';
+import { sendPageFile } from './page-files.js';
 import { ActionPolicyConflict, ownerActionPolicyChangeSchema, type ActionPolicyStore } from '../action-policy-store.js';
 import { createWorkGrantSchema, WorkGrantConflict, WorkGrantNotFound, workGrantRemaining, workGrantState, type WorkGrant, type WorkGrantStore } from '../work-grant-store.js';
 import type { GrantLedger } from '../agent-ledger.js';
@@ -342,15 +344,20 @@ export function buildApp(options: Options) {
   }) : undefined;
   const draftChanges = options.draftChanges && options.engine?.modelConfigured ? new DraftChanges(options.draftChanges, { rewrite: (request, scope) => options.engine!.rewriteDraft(request, scope) }) : undefined;
   const routineService = () => { if (!routines) throw new Conflict('Routine store is not configured'); return routines; };
+  // What a board reads of a chat: ids, titles and task state, never the messages.
+  const boardConversation = (view: Awaited<ReturnType<ConversationService['get']>>): BoardConversationView => {
+    return { id: view.id, ...(view.agentId ? { agentId: view.agentId } : {}), tasks: view.tasks.map(task => ({ id: task.id, title: task.title, status: task.status, ...('putDown' in task && task.putDown ? { putDown: true as const } : {}), ...('runId' in task && task.runId ? { runId: task.runId } : {}), ...(task.latestRunId ? { latestRunId: task.latestRunId } : {}), ...(task.createdAt ? { createdAt: task.createdAt } : {}), ...('runRevision' in task ? { runRevision: task.runRevision, runBoundary: task.runBoundary } : {}) })) };
+  };
   const channelBoard = options.sessionEvents && options.domain
     ? new ChannelBoardService(options.sessionEvents, options.domain, async (conversationId, actorId, tenantId) => {
       if (!conversations) return undefined;
       const view = await conversations.get(conversationId, { owner: actorId, tenantId });
-      return { id: view.id, ...(view.agentId ? { agentId: view.agentId } : {}), tasks: view.tasks.map(task => ({ id: task.id, title: task.title, status: task.status, ...('putDown' in task && task.putDown ? { putDown: true as const } : {}), ...('runId' in task && task.runId ? { runId: task.runId } : {}), ...(task.latestRunId ? { latestRunId: task.latestRunId } : {}), ...(task.createdAt ? { createdAt: task.createdAt } : {}), ...('runRevision' in task ? { runRevision: task.runRevision, runBoundary: task.runBoundary } : {}) })) };
-    }, async (agentId, tenantId) => nameOfParticipant(agentId, tenantId), options.taskBoardControls, async (roomId, actorId, tenantId) => {
+      return boardConversation(view);
+    }, async (agentId, tenantId) => nameOfParticipant(agentId, tenantId), options.taskBoardControls, async (roomId, actorId, tenantId, loaded) => {
       const binding = await dialogues?.binding(roomId, { owner: actorId, tenantId });
       if (!binding || binding.phase !== 'ready' || binding.roomId !== roomId) return undefined;
-      return conversations!.get(binding.conversationId, { owner: actorId, tenantId });
+      if (loaded?.id === binding.conversationId) return loaded;
+      return boardConversation(await conversations!.get(binding.conversationId, { owner: actorId, tenantId }));
     }, {
       // §11.8: a group task kept in the requester's own chat with a Bot opened to them. Only the Bot and the status leave their scope.
       // A light read: the stored conversation and that task's latest Run, no full view.
@@ -937,7 +944,7 @@ export function buildApp(options: Options) {
     '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/style.css': ['style.css', 'text/css; charset=utf-8'], '/theme.css': ['theme.css', 'text/css; charset=utf-8'], '/privacy.css': ['privacy.css', 'text/css; charset=utf-8'],
   };
   for (const [route, [file, type]] of Object.entries(assets)) {
-    app.get(route, async (_request, reply) => reply.type(type).send(await readFile(file === 'app.js' ? new URL('../../dist/ui/app.js', import.meta.url) : new URL(`../../public/${file}`, import.meta.url), 'utf8')));
+    app.get(route, async (request, reply) => sendPageFile(request, reply, type, file === 'app.js' ? new URL('../../dist/ui/app.js', import.meta.url) : new URL(`../../public/${file}`, import.meta.url)));
   }
   // Installable web app (§11.6): manifest, a service worker for push, and icons. The worker caches nothing.
   app.get('/manifest.webmanifest', async (_request, reply) => reply.type('application/manifest+json; charset=utf-8').send(await readFile(new URL('../../public/manifest.webmanifest', import.meta.url), 'utf8')));
@@ -955,7 +962,7 @@ export function buildApp(options: Options) {
     '/team/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   };
   for (const [route, [file, type]] of Object.entries(teamAssets)) {
-    app.get(route, async (_request, reply) => reply.type(type).send(await readFile(new URL(`../../public/team/${file}`, import.meta.url), 'utf8')));
+    app.get(route, async (request, reply) => sendPageFile(request, reply, type, new URL(`../../public/team/${file}`, import.meta.url)));
   }
   app.get('/api/tools', async () => ({
     tools: options.tools ? await options.tools.listTools() : [],
@@ -2997,11 +3004,12 @@ export function buildApp(options: Options) {
       } catch (error) { if (!(error instanceof AeeisNotFound)) throw error; }
     }
   }
-  async function withTaskBoard<T extends { id: string; tasks: Array<{ id: string }> }>(view: T, scope: Ownership): Promise<T> {
+  /** `current`: the view was just read whole for this scope, so the board can use it. An older page of a chat is not whole. */
+  async function withTaskBoard<T extends { id: string; tasks: Array<{ id: string }> }>(view: T, scope: Ownership, current?: BoardConversationView): Promise<T> {
     await registerTaskRelations(view.id,scope);
     const binding = (await dialogues?.store.list(scope))?.find(binding => binding.conversationId === view.id && binding.phase === 'ready');
     if (!binding || !channelBoard) return view;
-    const board = await channelBoard.board(binding.roomId, scope.owner, scope.tenantId);
+    const board = await channelBoard.board(binding.roomId, scope.owner, scope.tenantId, current);
     // The homepage keeps the execution status and adds the same effective column.
     return { ...view, tasks: view.tasks.map(task => { const card = board.cards.find(card => card.taskId === task.id); return { ...task, ...(card ? { column: card.column, autoColumn: card.autoColumn, boardVersion: card.version, acceptedRunId: card.decision.acceptedRunId } : {}) }; }) };
   }
@@ -3014,7 +3022,9 @@ export function buildApp(options: Options) {
   });
   app.get<{ Params: { id: string } }>('/api/rooms/:id/dialogue', async request => {
     await dialogueService().resolveRoom(request.params.id, conversationScope(request), principalOf(request));
-    return withTaskBoard(await dialogueService().get(request.params.id, conversationScope(request), principalOf(request), messagePage(request.query).before), conversationScope(request));
+    const { before } = messagePage(request.query), scope = conversationScope(request);
+    const view = await dialogueService().get(request.params.id, scope, principalOf(request), before);
+    return withTaskBoard(view, scope, before ? undefined : boardConversation(view));
   });
   app.get<{ Params: { id: string } }>('/api/rooms/:id/dialogue/artifacts', async request => dialogueService().artifacts(request.params.id, conversationScope(request), principalOf(request)));
   app.post<{ Params: { id: string } }>('/api/rooms/:id/dialogue/artifacts', async request => dialogueService().saveArtifact(request.params.id, request.body, request.headers['idempotency-key'], conversationScope(request), principalOf(request)));
@@ -3061,7 +3071,11 @@ export function buildApp(options: Options) {
     return { unread: await chatSummaries().markRead(request.params.id, body.count, conversationScope(request), principalOf(request).id) };
   });
   app.post('/api/conversations', async (request, reply) => reply.code(201).send(await conversationService().create(request.body, conversationScope(request), principalOf(request))));
-  app.get<{ Params: { id: string } }>('/api/conversations/:id', async request => withTaskBoard(await conversationService().get(request.params.id, conversationScope(request), principalOf(request), messagePage(request.query).before), conversationScope(request)));
+  app.get<{ Params: { id: string } }>('/api/conversations/:id', async request => {
+    const { before } = messagePage(request.query), scope = conversationScope(request);
+    const view = await conversationService().get(request.params.id, scope, principalOf(request), before);
+    return withTaskBoard(view, scope, before ? undefined : boardConversation(view));
+  });
   app.post<{ Params: { id: string } }>('/api/conversations/:id/focus', async request => conversationService().focus(request.params.id, request.body, conversationScope(request), principalOf(request)));
   app.post<{ Params: { id: string } }>('/api/conversations/:id/standing', async request => conversationService().setStanding(request.params.id, request.body, conversationScope(request), principalOf(request)));
   app.post<{ Params: { id: string } }>('/api/conversations/:id/practice/retract', async request => {

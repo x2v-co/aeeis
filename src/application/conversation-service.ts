@@ -11,7 +11,7 @@ import type { Ownership, Principal } from '../security/principal.js';
 import { requestSchema, type AgentRun } from '../runtime/contracts.js';
 import { projectRunGraphs } from '../runtime/graphs.js';
 import { NotFound, type RunRepository } from '../runtime/repository.js';
-import { projectRun, type RunProjection } from '../runtime/run-projections.js';
+import { projectRun, projectRunsById, type RunProjection } from '../runtime/run-projections.js';
 import { Conflict } from '../runtime/engine.js';
 import { modelAccountCode, modelAccountNotice } from '../runtime/model.js';
 import { ThreadConflict } from '../runtime/threads.js';
@@ -517,17 +517,18 @@ export class ConversationService implements LifeThreadInbox {
   async list(scope: Ownership) {
     const conversations = await this.store.list(scope);
     return Promise.all(conversations.map(async ({ id, title, revision, updatedAt, focusTaskId, tasks, agentId, standingInstruction, botOwner }) => {
-      const items = await Promise.all(tasks.map(async task => {
+      const runs = await this.latestRuns(tasks, scope);
+      const items = tasks.map(task => {
         if (!task.latestRunId) return { id: task.id, title: task.title, status: task.pendingMessageId ? 'preparing' : 'discussion' };
         try {
-          const run = await projectRun(this.runs, taskRunProjection, task.latestRunId, scope);
+          const run = runs.value(task.latestRunId);
           // A failed task the owner put down no longer holds the Bot's status.
           return { id: task.id, title: task.title, status: putDown(task, run) ? 'put_down' : run.status };
         } catch (error) {
           if (error instanceof NotFound) return { id: task.id, title: task.title, status: 'discussion' };
           return { id: task.id, title: task.title, status: 'unreadable' };
         }
-      }));
+      });
       return { id, title, revision, updatedAt, focusTaskId, taskCount: tasks.length, presence: lifePresence(items), ...(agentId ? { agentId } : {}), ...(botOwner ? { botOwner } : {}), ...(standingInstruction ? { hasStandingInstruction: true } : {}) };
     }));
   }
@@ -547,12 +548,17 @@ export class ConversationService implements LifeThreadInbox {
   private ownerActor(actor: Principal | undefined, scope: Ownership): actor is Principal {
     return Boolean(actor && actor.id === scope.owner && actor.tenantId === scope.tenantId && actor.roles.includes('owner'));
   }
+  /** Every task's latest Run in one read. */
+  private latestRuns(tasks: readonly ConversationTask[], scope: Ownership) {
+    return projectRunsById(this.runs, taskRunProjection, tasks.flatMap(task => task.latestRunId ? [task.latestRunId] : []), scope);
+  }
   private async view(conversation: Conversation, scope: Ownership, actor?: Principal) {
     const owner = this.ownerActor(actor, scope);
+    const runs = await this.latestRuns(conversation.tasks, scope);
     const loaded = await Promise.all(conversation.tasks.map(async task => {
       let run: TaskRunView | undefined;
       if (task.latestRunId) {
-        try { run = await projectRun(this.runs, taskRunProjection, task.latestRunId, scope); }
+        try { run = runs.value(task.latestRunId); }
         catch (error) {
           const { putDownRun: _hidden, ...readable } = task;
           return { run: undefined, task: { ...readable, status: 'unreadable' } };
@@ -651,15 +657,16 @@ export class ConversationService implements LifeThreadInbox {
     const replies = new Map<string, NonNullable<ReturnType<typeof runReply>>>();
     const byId = new Map(known.flatMap(run => run ? [[run.id, run] as const] : []));
     const runIds = [...new Set(conversation.messages.slice(-100).flatMap(message => message.execution?.state === 'completed' ? [message.execution.runId] : []))].slice(-REPLY_RUNS);
-    await Promise.all(runIds.map(async runId => {
+    const others = await projectRunsById(this.runs, taskRunProjection, runIds.filter(runId => !byId.has(runId)), scope);
+    for (const runId of runIds) {
       let run = byId.get(runId);
       if (!run) {
-        try { run = await projectRun(this.runs, taskRunProjection, runId, scope); }
-        catch { return; }
+        try { run = others.value(runId); }
+        catch { continue; }
       }
       const { reply } = run;
       if (reply) replies.set(runId, reply);
-    }));
+    }
     return replies;
   }
   private messageView(message: ConversationMessage) {

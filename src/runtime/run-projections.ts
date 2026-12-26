@@ -59,6 +59,28 @@ export class RunProjectionCache {
 export async function projectRun<T>(repository: RunRepository, projection: RunProjection<T>, id: string, scope: Ownership): Promise<T> {
   return repository.projected ? repository.projected(projection, id, scope) : projection.project(await repository.get(id, scope));
 }
+/**
+ * Several Runs' projections, read together where the repository can. `value(id)` returns one or throws what `projectRun`
+ * would throw for it, so one unreadable Run never hides the others.
+ */
+export async function projectRunsById<T>(repository: RunRepository, projection: RunProjection<T>, ids: readonly string[], scope: Ownership): Promise<{ value(id: string): T }> {
+  const wanted = [...new Set(ids)];
+  const results = new Map<string, { value: T } | { error: unknown }>();
+  try {
+    if (repository.projectedMany) for (const [id, value] of await repository.projectedMany(projection, wanted, scope)) results.set(id, { value });
+  } catch { results.clear(); /* one of them cannot be read: ask for each by itself below */ }
+  // What the shared read did not return is asked for by itself, which also gives the exact error.
+  await Promise.all(wanted.filter(id => !results.has(id)).map(async id => {
+    try { results.set(id, { value: await projectRun(repository, projection, id, scope) }); }
+    catch (error) { results.set(id, { error }); }
+  }));
+  return { value: id => {
+    const result = results.get(id);
+    if (!result) throw new Error(`Run was not requested: ${id}`);
+    if ('error' in result) throw result.error;
+    return result.value;
+  } };
+}
 /** The owner's newest Runs, as `list(scope, limit)` orders them. */
 export async function projectRuns<T>(repository: RunRepository, projection: RunProjection<T>, scope: Ownership, limit?: number): Promise<T[]> {
   if (repository.projectedPage && limit !== undefined) return (await repository.projectedPage(projection, scope, limit)).items;
