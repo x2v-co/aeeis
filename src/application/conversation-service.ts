@@ -244,8 +244,8 @@ function executionView(run: AgentRun | undefined): { steps: Array<{ title: strin
   const evidence = [...new Set(run.artifacts.map(item => clipTitle(item.title)).filter(Boolean))].slice(0, 6);
   return evidence.length ? { steps, evidence } : { steps };
 }
-/** The answer of a succeeded Run, shown to its owner as the Bot's reply in the chat: the last output a step actually wrote, clipped. The full artifact stays on the Run. */
-const REPLY_LIMIT = 2000;
+/** The answer of a succeeded Run, shown to its owner as the Bot's reply in the chat: the last output a step actually wrote, whole. Only an answer past the limit, far longer than a normal report, is cut; the Run keeps all of it. */
+const REPLY_LIMIT = 20_000;
 const REPLY_RUNS = 20;
 function runReply(run: AgentRun | undefined): { text: string; artifactId: string; truncated?: true; partial?: true; drafts?: number; pullRequest?: { number: number; url: string } } | undefined {
   if (run?.status !== 'succeeded') return;
@@ -257,7 +257,7 @@ function runReply(run: AgentRun | undefined): { text: string; artifactId: string
   const partial = answer.caveat || run.partial ? { partial: true as const } : {};
   // The draft pull request AEEIS opened for work that passed its check: the result the owner acts on next.
   const pull = run.publications?.filter(item => item.pullRequest).at(-1)?.pullRequest;
-  // Posts and scripts in it can be copied one by one on the task page; the reply is too short to hold them.
+  // Posts and scripts in it can be copied one by one on the task page; the reply copies as one piece.
   const drafts = countDrafts(text);
   const extra = { ...partial, ...(drafts ? { drafts } : {}), ...(pull ? { pullRequest: { number: pull.number, url: pull.url } } : {}) };
   return text.length > REPLY_LIMIT ? { text: `${text.slice(0, REPLY_LIMIT).trimEnd()}…`, artifactId: artifact.id, truncated: true, ...extra } : { text, artifactId: artifact.id, ...extra };
@@ -581,7 +581,15 @@ export class ConversationService implements LifeThreadInbox {
     const comparisons = this.ownerActor(actor, scope) ? await this.readTaskComparisons(conversation, scope, actor, storedSettings) : undefined;
     const taskSettings = storedSettings || comparisons?.length ? { skills: storedSettings?.skills ?? [], models: storedSettings?.models ?? [], ...(comparisons?.length ? { comparisons } : {}) } : undefined;
     const borrowed = await this.borrowedView(conversation, scope);
-    const shown = redactRunData({ ...conversation, tasks, ...(borrowed ? { borrowed } : {}), ...(lastDelivery ? { lastDelivery } : {}), ...(acceptedPractice ? { acceptedPractice } : {}), ...(taskSettings ? { taskSettings } : {}), messages: visibleConversationMessages(conversation.messages).slice(-100).map(message => { const reply = message.execution ? replies.get(message.execution.runId) : undefined; return { ...this.messageView(message), effectiveTaskIds: effectiveTasks(conversation, message), ...(reply ? { reply } : {}) }; }), hasEarlierMessages: visibleConversationMessages(conversation.messages).length > 100 });
+    const full = { ...conversation, tasks, ...(borrowed ? { borrowed } : {}), ...(lastDelivery ? { lastDelivery } : {}), ...(acceptedPractice ? { acceptedPractice } : {}), ...(taskSettings ? { taskSettings } : {}), messages: visibleConversationMessages(conversation.messages).slice(-100).map(message => { const reply = message.execution ? replies.get(message.execution.runId) : undefined; return { ...this.messageView(message), effectiveTaskIds: effectiveTasks(conversation, message), ...(reply ? { reply } : {}) }; }), hasEarlierMessages: visibleConversationMessages(conversation.messages).length > 100 };
+    const shown = redactRunData(full);
+    // Redaction also cuts every field at 8 KB, about 2,700 Chinese characters. An answer keeps its length and is scrubbed of the same secrets.
+    const answered = full.messages.flatMap(({ id, reply }) => reply ? [{ id, text: reply.text }] : []);
+    if (answered.length) {
+      const texts = redactRunData(answered.map(item => item.text), { capFields: false, credentialSource: full });
+      const whole = new Map(answered.map((item, index) => [item.id, texts[index]!]));
+      for (const message of shown.messages) if (message.reply) message.reply = { ...message.reply, text: whole.get(message.id) ?? message.reply.text };
+    }
     if (owner && Array.isArray(shown.tasks)) for (const { run, task } of loaded) {
       const { action, humanStep } = run ?? {};
       const view = shown.tasks.find(item => item.id === task.id) as { pendingAction?: { reason: string }; pendingHumanStep?: { label?: string } } | undefined;

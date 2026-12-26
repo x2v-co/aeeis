@@ -465,7 +465,14 @@ describe('single-entry conversation routing', () => {
     const f = await fixture(), entry = await f.create();
     const first = await f.addTask(entry.id, '周报标题', 'execute');
     const second = await f.addTask(entry.id, '发布说明', 'execute');
+    const report = await f.addTask(entry.id, '开票流程', 'execute');
     const pending = await f.addTask(entry.id, '还在做', 'execute');
+    // A normal long report is said whole, to its last line.
+    const whole = `${'一条办税步骤。\n'.repeat(800)}password=hunter2secret\n1. 不得虚开：《发票管理办法》写明了后果。`;
+    await f.repository.mutate(report.runId, run => {
+      run.status = 'succeeded';
+      run.artifacts = [{ id: 'artifact_report', taskId: 'work', title: '开票流程', content: whole, evidenceRefs: [], hash: 'e'.repeat(64), createdAt: run.createdAt }];
+    });
     await f.repository.mutate(first.runId, run => {
       run.status = 'succeeded';
       run.artifacts = [
@@ -477,7 +484,7 @@ describe('single-entry conversation routing', () => {
     });
     await f.repository.mutate(second.runId, run => {
       run.status = 'succeeded';
-      run.artifacts = [{ id: 'artifact_long', taskId: 'work', title: '说明', content: `${'x'.repeat(2500)}\n\n## 知乎短帖\n\n同价升级到底改了哪几件事。`, evidenceRefs: [], hash: 'c'.repeat(64), createdAt: run.createdAt }];
+      run.artifacts = [{ id: 'artifact_long', taskId: 'work', title: '说明', content: `${'x'.repeat(20_500)}\n\n## 知乎短帖\n\n同价升级到底改了哪几件事。`, evidenceRefs: [], hash: 'c'.repeat(64), createdAt: run.createdAt }];
       // Work that passed its check and was published: the reply carries the draft pull request, a skipped round does not.
       run.publications = [
         { round: 0, at: run.createdAt, repo: 'sandbox', branch: 'bot/run-x', status: 'completed', pullRequest: { number: 2, url: 'https://github.com/x2v-co/aeeis-bots-repo/pull/2', draft: true } },
@@ -487,8 +494,9 @@ describe('single-entry conversation routing', () => {
     const seen = await f.fresh(entry.id);
     const reply = (runId: string) => seen.messages.find((message: any) => message.execution?.runId === runId)?.reply;
     expect(reply(first.runId)).toEqual({ text: '1. 按期上线\n2. 风险收敛', artifactId: 'artifact_titles' });
+    expect(reply(report.runId)).toEqual({ text: whole.replace('hunter2secret', '[REDACTED]'), artifactId: 'artifact_report' });
     expect(reply(second.runId)).toMatchObject({ artifactId: 'artifact_long', truncated: true, drafts: 1, pullRequest: { number: 2, url: 'https://github.com/x2v-co/aeeis-bots-repo/pull/2' } });
-    expect(reply(second.runId).text).toHaveLength(2001);
+    expect(reply(second.runId).text).toHaveLength(20_001);
     expect(reply(pending.runId)).toBeUndefined();
     expect(seen.tasks.every((task: any) => !('reply' in task))).toBe(true);
     expect(await f.store.get(entry.id, scope)).not.toHaveProperty('messages.0.reply');
