@@ -193,6 +193,10 @@ export interface RemovalTargets {
   collaborationTriggers?: Partial<PersonPurge>;
   projection?: Partial<PersonPurge>;
   rsiClaims?: Partial<PersonPurge>;
+  /** Improvement proposals: their text and reasons can quote the person's Runs. */
+  evolutionCandidates?: Partial<PersonPurge>;
+  /** The changes the person activated, with their text. */
+  evolutionActivation?: Partial<PersonPurge>;
   globalBudget?: Partial<PersonPurge>;
   personUsage?: Partial<PersonPurge>;
   personalMemories?: Partial<PersonPurge>;
@@ -305,7 +309,18 @@ export function removalSteps(targets: RemovalTargets): RemovalStep[] {
     purge('collaboration', 'aeeis_competitions, aeeis_debates', 'tenant_id + owner', targets.collaboration),
     purge('collaborationTriggers', 'aeeis_collaboration_trigger_decisions, aeeis_collaboration_trigger_policies', 'tenant_id + owner', targets.collaborationTriggers),
     purge('projection', 'aeeis_projection_events', 'tenant_id + owner', targets.projection),
-    purge('rsiClaims', 'aeeis_rsi_proposal_claims', 'tenant_id + owner', targets.rsiClaims),
+    // One step for all three: a new step would shift the numbers a job already under way is counting by.
+    { key: 'rsiClaims', tables: 'aeeis_rsi_proposal_claims, aeeis_evolution_activation (one row, edited, not deleted), aeeis_evolution_candidates',
+      by: 'claims: tenant_id + owner; activated changes and candidates: state tenantId + owner',
+      run: async (job, limit) => {
+        for (const target of [targets.rsiClaims, targets.evolutionActivation, targets.evolutionCandidates]) {
+          if (!target) continue;
+          if (!target.purgePerson) throw new Error('rsiClaims: this store cannot delete a person');
+          const dropped = await target.purgePerson(scopeOf(job), limit);
+          if (dropped) return dropped;
+        }
+        return 0;
+      } },
     purge('globalBudget', 'aeeis_global_budget_accounts', 'tenant_id + owner (shared accounts stay)', targets.globalBudget),
     purge('personUsage', 'aeeis_person_usage', 'tenant_id + principal_id', targets.personUsage),
     purge('personalMemories', 'aeeis_personal_memories', 'tenant_id + owner (their Bots\' memories carry the same owner)', targets.personalMemories),

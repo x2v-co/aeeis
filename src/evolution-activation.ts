@@ -6,6 +6,7 @@ import pg from 'pg';
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import type { Ownership } from './security/principal.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import type { PersonScope } from './person-purge.js';
 
 function matchesScope(value: { owner?: string; tenantId?: string }, scope?: Ownership): boolean {
   return scope === undefined || (value.owner ?? 'owner') === scope.owner && (value.tenantId ?? 'local') === scope.tenantId;
@@ -109,6 +110,8 @@ export interface EvolutionActivationStore {
   recordTraffic?(candidateId: string, observation: EvolutionTrafficObservation, scope?: Ownership): Promise<EvolutionTrafficRoute>;
   activate(input: Pick<ActiveEvolution, 'target' | 'candidateId' | 'baseVersion' | 'version' | 'change' | 'activationRef'> & Partial<Pick<ActiveEvolution, 'owner' | 'tenantId'>>): Promise<ActiveEvolution>;
   revoke(candidateId: string, reason: string, scope?: Ownership): Promise<void>;
+  /** Stage 4c: one state for the whole installation, so a person's part leaves in one save, whatever the limit. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close(): Promise<void>;
 }
 export function evolutionContentHash(value: Pick<ActiveEvolution, 'target' | 'version' | 'change'>): string {
@@ -131,6 +134,19 @@ function stopAffectedTraffic(state: ActivationState, affected: (route: Evolution
       route.status = 'stopped'; route.lastReason = reason; route.updatedAt = new Date().toISOString();
     }
   }
+}
+
+/** Drops a person's releases (which hold the text of the change), traffic routes, and the pointers and history of both. */
+function forgetPerson(state: ActivationState, scope: PersonScope): number {
+  const releases = state.releases.filter(release => matchesScope(release, scope)), traffic = state.traffic.filter(route => matchesScope(route, scope));
+  const gone = new Set([...releases, ...traffic].map(item => item.candidateId));
+  if (!gone.size) return 0;
+  state.releases = state.releases.filter(release => !matchesScope(release, scope));
+  state.traffic = state.traffic.filter(route => !matchesScope(route, scope));
+  state.active = state.active.filter(id => !gone.has(id));
+  state.revoked = state.revoked.filter(id => !gone.has(id));
+  state.history = state.history.filter(item => !gone.has(item.candidateId));
+  return releases.length + traffic.length;
 }
 
 function applyTrafficObservation(route: EvolutionTrafficRoute, observation: EvolutionTrafficObservation): EvolutionTrafficRoute {
@@ -327,6 +343,14 @@ export class FileEvolutionActivationStore implements EvolutionActivationStore {
       await this.save(state);
     });
   }
+  purgePerson(scope: PersonScope): Promise<number> {
+    return this.serial(async () => {
+      const state = await this.load();
+      const dropped = forgetPerson(state, scope);
+      if (dropped) await this.save(state);
+      return dropped;
+    });
+  }
   async close(): Promise<void> {
     await this.queue;
     if (!this.opened) return;
@@ -462,6 +486,7 @@ export class PostgresEvolutionActivationStore implements EvolutionActivationStor
       return undefined;
     });
   }
+  async purgePerson(scope: PersonScope): Promise<number> { return this.transaction(async (_client, state) => forgetPerson(state, scope)); }
   private async transaction<T>(operation: (client: pg.PoolClient, state: z.infer<typeof evolutionActivationStateSchema>) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
     try {

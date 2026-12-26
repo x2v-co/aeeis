@@ -33,6 +33,9 @@ import { PostgresRoomMembershipRepository } from '../src/room-membership.js';
 import { PostgresRoutineStore } from '../src/routines.js';
 import { PostgresDraftChangeStore } from '../src/draft-changes.js';
 import { PostgresRoutineMailStore } from '../src/routine-mail.js';
+import { EvolutionEngine } from '../src/evolution.js';
+import { PostgresEvolutionActivationStore } from '../src/evolution-activation.js';
+import { PostgresEvolutionRepository } from '../src/rsi.js';
 import { PostgresRsiProposalClaimStore } from '../src/rsi-proposal-claims.js';
 import { PostgresRunRepository } from '../src/runtime/repository.js';
 import { PostgresSessionEventRepository, SessionEventService } from '../src/session-events.js';
@@ -70,7 +73,7 @@ async function stores(url: string) {
     reminders: new PostgresReminderStore(url), deviceSessions: new PostgresDeviceSessionRepository(url), push: new PostgresPushStore(url), uiEvents: new PostgresUiEventCountStore(url),
     actionPolicies: new PostgresActionPolicyStore(url), workGrants: new PostgresWorkGrantStore(url), taskDispatches: new PostgresTaskDispatchRepository(url),
     collaboration: new PostgresCollaborationRepository(url), collaborationTriggers: new PostgresCollaborationTriggerStore(url), projection: new PostgresProjectionOutbox(url),
-    rsiClaims: new PostgresRsiProposalClaimStore(url), globalBudget: new PostgresGlobalBudgetLedger(url), personUsage: new PostgresPersonUsageStore(url), personalMemories: new PostgresPersonalMemoryStore(url), memoryProposals: new PostgresMemoryProposalQueue(url),
+    rsiClaims: new PostgresRsiProposalClaimStore(url), evolutionCandidates: new PostgresEvolutionRepository(url), evolutionActivation: new PostgresEvolutionActivationStore(url), globalBudget: new PostgresGlobalBudgetLedger(url), personUsage: new PostgresPersonUsageStore(url), personalMemories: new PostgresPersonalMemoryStore(url), memoryProposals: new PostgresMemoryProposalQueue(url),
     memoryUsage: new PostgresMemoryUsageStore(url), credentials: new PostgresCredentialStore(url, vaultCipher(randomBytes(32))),
   };
   const extra = { members: new PostgresTenantMemberStore(url), index: new PostgresMemberIndex(url), jobs: new PostgresMemberRemovalStore(url), brainStore: new PostgresBrainStore(url), checkpoints: new PostgresProjectSourceCheckpointStore(url) };
@@ -175,7 +178,22 @@ describe('removing a member in PostgreSQL (stage 4c)', () => {
     for (const who of [A, B, A2]) brain.addClaim({ owner: who.owner, tenantId: who.tenantId, scope: 'project', scopeRef: 'p', classification: 'internal', kind: 'fact', content: `${who.marker} claim`, sourceRefs: [], confidence: 1 }, { id: who.owner, tenantId: who.tenantId, roles: ['owner'] });
     await s.brainStore.save(brain);
 
+    // RSI: proposals and claims on installation-wide tables, and one state row that holds everybody's activated changes.
+    for (const who of [A, B, A2]) {
+      const scope = { owner: who.owner, tenantId: who.tenantId };
+      await s.rsiClaims.claim(`${who.marker}-signal`, scope, 60_000);
+      for (let index = 0; index < 2; index += 1) {
+        const candidate = new EvolutionEngine().propose({ ...scope, target: 'prompt', baseVersion: 'prompt/1', proposedVersion: 'prompt/2', change: `${who.marker} change`, reason: 'r', risk: 'low', sourceReceiptRefs: ['e'] });
+        await s.evolutionCandidates.create(candidate);
+        if (!index) await s.evolutionActivation.activate({ ...scope, target: 'prompt', candidateId: candidate.id, baseVersion: 'prompt/1', version: 'prompt/2', change: candidate.change, activationRef: `${who.marker} approved` });
+      }
+    }
+    const activated = async (who: Who) => ({ list: await s.evolutionActivation.list(who), history: await s.evolutionActivation.history(who) });
+    const othersActivated = [await activated(B), await activated(A2)];
+    expect(othersActivated.map(item => item.list.length)).toEqual([1, 1]);
+
     const before = await dump(pool);
+    for (const table of ['aeeis_rsi_proposal_claims', 'aeeis_evolution_candidates']) for (const who of [A, B, A2]) expect(before[table]!.some(row => whose(row) === who.marker), `${who.marker} has a row in ${table}`).toBe(true);
     for (const { table } of TENANT_POLICIES) if (!SPECIAL.has(table)) {
       expect(before[table]!.some(row => whose(row) === A.marker), `Alice has a row in ${table}`).toBe(true);
       expect(before[table]!.some(row => whose(row) === B.marker), `Bob has a row in ${table}`).toBe(true);
@@ -192,6 +210,7 @@ describe('removing a member in PostgreSQL (stage 4c)', () => {
     const after = await dump(pool);
 
     for (const [table, rows] of Object.entries(before)) {
+      if (table === 'aeeis_evolution_activation') continue; // One row for everyone, edited: checked below.
       for (const who of [B, A2]) expect(after[table]!.filter(row => whose(row) === who.marker), `${who.marker} in ${table}`).toEqual(rows.filter(row => whose(row) === who.marker));
       const left = after[table]!.filter(row => whose(row) === A.marker);
       if (table === 'aeeis_tenant_members') expect(left.map(row => JSON.parse(row).state.status)).toEqual(['removed']);
@@ -206,6 +225,9 @@ describe('removing a member in PostgreSQL (stage 4c)', () => {
       } else if (table === 'aeeis_change_audit') expect(left.length).toBeGreaterThan(0);
       else expect(left, `Alice's rows left in ${table}`).toEqual([]);
     }
+    expect(after.aeeis_evolution_activation).toHaveLength(1);
+    expect(after.aeeis_evolution_activation![0]).not.toContain(A.marker);
+    expect([await activated(B), await activated(A2)]).toEqual(othersActivated);
     // Alice's use of Bob's Bot stays in Bob's count.
     expect(after.aeeis_open_bot_usage!.filter(row => row.includes('usage-by-alice'))).toHaveLength(1);
     // The invite she joined with is gone; the other invites are not.

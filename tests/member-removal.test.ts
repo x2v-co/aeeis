@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, readdir, rm, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { EvolutionEngine } from '../src/evolution.js';
+import { FileEvolutionActivationStore } from '../src/evolution-activation.js';
+import { FileEvolutionRepository } from '../src/rsi.js';
 import { InMemoryStore } from '../src/adapters/in-memory-store.js';
 import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.js';
 import { InMemoryConversationStore } from '../src/adapters/conversation-store.js';
@@ -113,9 +116,9 @@ async function world(extra: Partial<MemberRemovalOptions> = {}) {
     push: new InMemoryPushStore(), uiEvents: new InMemoryUiEventCountStore(), actionPolicies: new InMemoryActionPolicyStore(), workGrants: new InMemoryWorkGrantStore(),
     taskDispatches: new InMemoryTaskDispatchRepository(), projection: new FileProjectionOutbox(join(directory, 'projection')), collaboration: new FileCollaborationRepository(join(directory, 'collaboration')),
     rsiClaims: new InMemoryRsiProposalClaimStore(), globalBudget: new InMemoryGlobalBudgetLedger(), personUsage: new InMemoryPersonUsageStore(), personalMemories: new InMemoryPersonalMemoryStore(),
-    memoryProposals: new InMemoryMemoryProposalQueue(),
+    memoryProposals: new InMemoryMemoryProposalQueue(), evolutionCandidates: new FileEvolutionRepository(join(directory, 'evolution')),
   };
-  await stores.projection.init(); await stores.collaboration.init();
+  await stores.projection.init(); await stores.collaboration.init(); await stores.evolutionCandidates.init();
   const brain = new GovernedBrain();
   const removedFiles: string[] = [];
   const log: Array<Record<string, unknown>> = [];
@@ -129,7 +132,7 @@ async function world(extra: Partial<MemberRemovalOptions> = {}) {
       setStatus: async (roomId, status, scope) => { await domain.updateRoom(roomId, { status }, undefined, scope.owner, scope.tenantId); },
     },
   });
-  cleanup.push(async () => { await stores.projection.close(); await stores.collaboration.close(); await rm(directory, { recursive: true, force: true }); });
+  cleanup.push(async () => { await stores.projection.close(); await stores.collaboration.close(); await stores.evolutionCandidates.close(); await rm(directory, { recursive: true, force: true }); });
   return { directory, members, memberStore, index, domain, domainStore, events, stores, brain, removals, jobs, log, removedFiles, targets };
 }
 type World = Awaited<ReturnType<typeof world>>;
@@ -168,6 +171,9 @@ async function seed(w: World, who: Who, peers: { group: string; botId: string })
   collaborationIndex.competitions.push({ id: competition, owner: who.owner, tenantId: who.tenantId, updatedAt: now, size: 2, mtimeMs: 1 });
   await mkdir(join(w.directory, 'collaboration', 'competitions'), { recursive: true }); await writeFile(join(w.directory, 'collaboration', 'competitions', `${competition}.json`), '{}');
   await s.rsiClaims.claim(id('signal'), who, 60_000);
+  // Three each, more than one batch.
+  for (let index = 0; index < 3; index += 1) await s.evolutionCandidates.create(new EvolutionEngine().propose({ ...who, target: 'prompt', baseVersion: 'prompt/1', proposedVersion: 'prompt/2', change: `${who.owner} 的报告里说`, reason: 'r', risk: 'low', sourceReceiptRefs: ['e'] }));
+  await s.evolutionCandidates.list();
   (s.globalBudget as unknown as { state: { accounts: Record<string, unknown> } }).state.accounts[id('account')] = { accountKey: id('account'), owner: who.owner, tenantId: who.tenantId };
   await s.personUsage.countRun({ tenantId: who.tenantId, id: id('usage'), principalId: who.owner, day: '2026-12-02', at: now });
   (s.personalMemories as unknown as { rows: unknown[] }).rows.push({ tenantId: who.tenantId, owner: who.owner, scopeRef: `person:${who.owner}`, id: id('mem'), status: 'active' });
@@ -269,6 +275,37 @@ describe('removing a member (§5): the deletion', () => {
     expect(await w.members.label('alice', T)).toBe(REMOVED_MEMBER);
     expect((await w.members.list(carol)).map(member => member.principalId)).not.toContain('alice');
     expect(await w.members.active(A)).toBe(false);
+  });
+
+  it('deletes the improvement proposals and activated changes of Alice from disk, and keeps those of others in force', async () => {
+    const w = await world();
+    const directory = join(w.directory, 'evolution');
+    const activation = new FileEvolutionActivationStore(directory);
+    await activation.init(); cleanup.push(() => activation.close());
+    w.targets.evolutionActivation = activation;
+    const removals = new MemberRemovals({ members: w.members, store: w.jobs, targets: w.targets, batchSize: 2, log: () => undefined });
+    const candidates: Record<string, string> = {};
+    for (const [name, who] of [['A', A], ['B', B], ['A2', A2]] as const) {
+      const candidate = new EvolutionEngine().propose({ ...who, target: 'prompt', baseVersion: 'prompt/1', proposedVersion: 'prompt/2', change: `秘密 ${name}`, reason: 'r', risk: 'low', sourceReceiptRefs: ['e'] });
+      await w.stores.evolutionCandidates.create(candidate);
+      await activation.activate({ ...who, target: 'prompt', candidateId: candidate.id, baseVersion: 'prompt/1', version: 'prompt/2', change: candidate.change, activationRef: `批准 ${name}` });
+      candidates[name] = candidate.id;
+    }
+    // One Alice took back: its text and the reason she gave go too.
+    await activation.revoke(candidates.A!, '撤回 A', A);
+    const others = { list: [await activation.list(B), await activation.list(A2)], history: [await activation.history(B), await activation.history(A2)] };
+    expect(others.list.map(items => items.length)).toEqual([1, 1]);
+
+    await removals.remove(carol, 'alice', { immediately: true });
+    expect(await removals.pump()).toBe(1);
+
+    const files = await readdir(directory);
+    expect(files.filter(file => file.startsWith('evo_')).sort()).toEqual([`${candidates.B}.json`, `${candidates.A2}.json`].sort());
+    const state = await readFile(join(directory, 'activations.json'), 'utf8');
+    for (const text of ['秘密 A"', '批准 A"', '撤回 A', candidates.A!]) expect(state).not.toContain(text);
+    expect({ list: [await activation.list(B), await activation.list(A2)], history: [await activation.history(B), await activation.history(A2)] }).toEqual(others);
+    await expect(w.stores.evolutionCandidates.get(candidates.A!)).rejects.toThrow('Unknown evolution candidate');
+    expect((await w.jobs.get(T, 'alice'))!.counts.rsiClaims).toBe(2);
   });
 
   it('hands Alice\'s group to the administrator: archived, read by the others, her cards and chats gone', async () => {

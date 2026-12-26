@@ -783,7 +783,7 @@ try {
       roomMemberships: roomMemberships as JsonRoomMembershipRepository | PostgresRoomMembershipRepository, runs: repository, conversations: conversationStore,
       conversationThreads, botDialogues, ownedBots, openBotUsage, routines: routineStore, routineMail: routineMailStore, draftChanges: draftChangeStore, reminders: reminderStore, deviceSessions, push: pushStore,
       uiEvents, actionPolicies, workGrants, taskDispatches: taskDispatchRepository, collaboration: collaborationRepository, collaborationTriggers: collaborationTriggerStore,
-      projection, rsiClaims: rsiProposalClaims, ...(globalBudgetLedger ? { globalBudget: globalBudgetLedger } : {}), personUsage: personUsageStore,
+      projection, rsiClaims: rsiProposalClaims, evolutionCandidates: evolutionRepository, evolutionActivation, ...(globalBudgetLedger ? { globalBudget: globalBudgetLedger } : {}), personUsage: personUsageStore,
       personalMemories: personalMemoryStore, memoryProposals: memoryProposalQueue, memoryUsage: memoryUsageStore,
       ...(credentialSetup.vault ? { credentials: credentialSetup.vault } : {}),
       // One row for the whole installation: the person's claims leave through the state's compare-and-swap save.
