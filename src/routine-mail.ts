@@ -12,6 +12,7 @@ import { ROUTINE_OWNER_SUSPENDED, RoutineNotFound, type RoutineService, type Rou
 import { heldReport } from './rejected-report.js';
 import { redactRunData } from './runtime/run-debug.js';
 import type { AgentRun } from './runtime/contracts.js';
+import type { RunProjection } from './runtime/run-projections.js';
 import type { Ownership } from './security/principal.js';
 
 /**
@@ -169,14 +170,39 @@ const LOOK_BACK_MS = 7 * 24 * 60 * 60_000;
 /** Someone who is at the page answers within this; only a Run that really waits is mailed. */
 const WAITING_AFTER_MS = 60_000;
 
+/**
+ * What the mails need of a Run, redacted. The pump looks at every recent start every 30 seconds, long after its mail
+ * went out. A routine's Run is several megabytes, and unpacking ten of them held the whole API for 2.4 seconds each time
+ * (production, 2026-12-26). This small part is remembered until the Run is written again.
+ */
+export interface RunMailView {
+  id: string; status: AgentRun['status']; updatedAt: string; privacy?: AgentRun['privacy'];
+  held?: { kind: 'rejected' | 'unfinished'; reasons: string[] };
+  error?: string;
+  /** `hash` is of the question as asked: a Run may stop twice, on different questions. */
+  question?: { text?: string; hash: string };
+}
+export const runMailProjection: RunProjection<RunMailView> = { name: 'routine-mail/1', project: run => {
+  const redacted = (text: string) => redactRunData({ text, sourceValue: run }, { capFields: false }).text;
+  const held = heldReport(run);
+  const waits = run.status === 'needs_input' || run.status === 'needs_approval';
+  const question = run.status === 'needs_input' ? run.question?.text ?? run.humanStep?.reason : '计划等你批准后才会执行。';
+  return {
+    id: run.id, status: run.status, updatedAt: run.updatedAt, ...(run.privacy ? { privacy: run.privacy } : {}),
+    ...(held ? { held: { kind: held.kind, reasons: held.reasons.map(redacted) } } : {}),
+    ...(run.status === 'failed' && run.error ? { error: redacted(run.error).slice(0, 1000) } : {}),
+    ...(waits ? { question: { ...(question ? { text: redacted(question).slice(0, 1000) } : {}), hash: createHash('sha256').update(question ?? '').digest('hex').slice(0, 12) } } : {}),
+  };
+} };
+
 export interface RoutineMailOptions {
   mailer: Mailer;
   publicAddress: string;
   address: (scope: Ownership) => Promise<string | undefined>;
-  /** Undefined when the Run is gone. */
-  run: (runId: string, scope: Ownership) => Promise<AgentRun | undefined>;
+  /** Undefined when the Run is gone. Asked for every recent start on every pass, so it must not load whole Runs. */
+  run: (runId: string, scope: Ownership) => Promise<RunMailView | undefined>;
   /** The report as its owner reads it, finished or turned down by its review, or undefined when there is none to send. */
-  report: (run: AgentRun) => Promise<string | undefined>;
+  report: (run: RunMailView, scope: Ownership) => Promise<string | undefined>;
   now?: () => string;
 }
 interface Letter { key: string; kind: RoutineMailKind; at: string; path: string; text?: () => Promise<string | undefined>; /** Why the review turned the report down, or the steps that were left. */ reasons?: string[]; private?: boolean }
@@ -253,16 +279,12 @@ export class RoutineMails {
       // What ended before mail was turned on is old news.
       if (!run || run.updatedAt < setting.since) continue;
       const base = { at, path: `/runs/${run.id}`, private: run.privacy === 'private' };
-      const plain = (text: string | undefined) => async () => text ? redactRunData({ text, sourceValue: run }, { capFields: false }).text.slice(0, 1000) : undefined;
-      if (run.status === 'succeeded') letters.push({ ...base, key: `run:${run.id}:report`, kind: 'report', text: () => this.options.report(run) });
-      else if (heldReport(run)) {
-        const held = heldReport(run)!, reasons = held.reasons.map(reason => redactRunData({ text: reason, sourceValue: run }, { capFields: false }).text);
-        letters.push({ ...base, key: `run:${run.id}:failed`, kind: held.kind, reasons, text: () => this.options.report(run) });
-      } else if (run.status === 'failed') letters.push({ ...base, key: `run:${run.id}:failed`, kind: 'failed', text: plain(run.error) });
-      else if ((run.status === 'needs_input' || run.status === 'needs_approval') && now - Date.parse(run.updatedAt) >= WAITING_AFTER_MS) {
-        const question = run.status === 'needs_input' ? run.question?.text ?? run.humanStep?.reason : '计划等你批准后才会执行。';
-        // A Run may stop twice, on different questions.
-        letters.push({ ...base, key: `run:${run.id}:${run.status}:${createHash('sha256').update(question ?? '').digest('hex').slice(0, 12)}`, kind: 'waiting', text: plain(question) });
+      if (run.status === 'succeeded') letters.push({ ...base, key: `run:${run.id}:report`, kind: 'report', text: () => this.options.report(run, scope) });
+      else if (run.held) letters.push({ ...base, key: `run:${run.id}:failed`, kind: run.held.kind, reasons: run.held.reasons, text: () => this.options.report(run, scope) });
+      else if (run.status === 'failed') letters.push({ ...base, key: `run:${run.id}:failed`, kind: 'failed', text: async () => run.error });
+      else if (run.question && now - Date.parse(run.updatedAt) >= WAITING_AFTER_MS) {
+        const { text, hash } = run.question;
+        letters.push({ ...base, key: `run:${run.id}:${run.status}:${hash}`, kind: 'waiting', text: async () => text });
       }
     }
     const problem = (await this.routines.list(scope, routine.agentId)).find(item => item.id === routine.id)?.problem;
