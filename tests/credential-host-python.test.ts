@@ -681,6 +681,43 @@ login_browser.PROTOCOL_OUT.write(json.dumps(b._browse({'steps': steps}, steps, N
   });
 });
 
+describe('a selector that steps into a frame', () => {
+  it('is judged by the site of that frame: no password goes to another site inside the credential\'s own page', () => {
+    const out = py(`
+import login_browser
+asked, typed = [], []
+login_browser.ask = lambda m: asked.append(m['need']) or {'value': 'secret'}
+class Frame:
+    def __init__(self, url): self.url = url
+class Box:
+    def __init__(self, frame): self.frame = frame
+    def evaluate(self, script): return {'tag': 'INPUT', 'type': 'password', 'autocomplete': '', 'editable': True}
+    def is_visible(self): return True
+    def owner_frame(self): return self.frame
+    def fill(self, value): typed.append(self.frame.url)
+class Page:
+    url = 'https://site.test/login'
+    def __init__(self, inside): self.inside = inside
+    @property
+    def main_frame(self): return self
+    @property
+    def frames(self): return [self]
+    def query_selector(self, s): return Box(Frame(self.inside))
+class Context:
+    def cookies(self): return []
+def fill(inside):
+    del asked[:]
+    b = login_browser.LoginBrowser()
+    b.page, b.context = Page(inside), Context()
+    b.credential = {'origins': ['https://site.test'], 'blockedPaths': [], 'hasTotp': False}
+    try: return [b.fill('password', 'iframe >> internal:control=enter-frame >> #pw'), asked[:]]
+    except login_browser.Refused as error: return ['refused', asked[:]]
+login_browser.PROTOCOL_OUT.write(json.dumps({'other': fill('https://evil.test/box'), 'own': fill('https://site.test/box'), 'typed': typed}))
+`, null);
+    expect(out).toEqual({ other: ['refused', ['report']], own: ['password', ['fill']], typed: ['https://site.test/box'] });
+  });
+});
+
 describe('open pop-ups come first in the text of a long page', () => {
   it('keeps a pop-up at the end of a long page, gives it at most half, and leaves pages without one alone', () => {
     const out = py(`
@@ -757,6 +794,7 @@ def ask(m):
 login_browser.ask = ask
 class Box:
     def evaluate(self, script): return {'tag': 'INPUT', 'type': 'password', 'editable': True}
+    def owner_frame(self): return b.page
     def is_visible(self): return True
     def fill(self, value): pass
 class Page:
@@ -995,13 +1033,17 @@ login_browser.ask = ask
 class Handle:
     def __init__(self, kind): self.kind = kind; self.value = None
     def evaluate(self, script): return {'tag': 'input', 'type': self.kind, 'editable': True}
+    def owner_frame(self): return self.owner
     def is_visible(self): return True
     def fill(self, value): self.value = value
     def bounding_box(self): return None
 class Page:
     def __init__(self, url): self.url = url; self.boxes = {'#password': Handle('password'), '#password2': Handle('password'), '#email': Handle('email')}; self.typed = {}
     def query_selector_all(self, s): return [h for h in self.boxes.values() if h.kind == 'password'] if s == 'input[type=password]' else []
-    def query_selector(self, s): return self.boxes.get(s)
+    def query_selector(self, s):
+        box = self.boxes.get(s)
+        if box: box.owner = self
+        return box
     def wait_for_load_state(self, *a, **k): pass
     def wait_for_timeout(self, ms): pass
     def wait_for_selector(self, *a, **k): pass
@@ -1214,6 +1256,7 @@ login_browser.ask = ask
 class Box:
     def __init__(self, kind, page=None): self.kind, self.page = kind, page
     def evaluate(self, script): return {'tag': 'INPUT', 'type': self.kind, 'editable': True}
+    def owner_frame(self): return self.owner
     def evaluate_handle(self, script): return self
     def as_element(self): return self.page if self.page and getattr(self.page, 'dialog', False) else None
     def is_visible(self): return True
@@ -1233,9 +1276,11 @@ class Page:
         self.links, self.slow_password = [Link(self, *link) for link in links], slow_password
     def query_selector(self, s):
         if s == 'body': return object()
-        if self.state in ('form', 'change-password') and 'password' in s: return Box('password')
-        if self.state in ('form', 'user-first') and s.startswith('input[type=email]'): return Box('email')
-        return None
+        if self.state in ('form', 'change-password') and 'password' in s: found = Box('password')
+        elif self.state in ('form', 'user-first') and s.startswith('input[type=email]'): found = Box('email')
+        else: return None
+        found.owner = self
+        return found
     def query_selector_all(self, s):
         if s == 'input[type=password]': return [Box('password', self)] if self.state in ('form', 'change-password') else []
         if s == 'a, button, [role=button]' and self.state == 'home': return self.links
