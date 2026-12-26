@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.js';
 import { MAX_REPORT_CHARS, reportHtml, routineMail } from '../src/mail/report-mail.js';
 import { formatMessage, MailError, type MailMessage } from '../src/mail/smtp-mailer.js';
-import { InMemoryRoutineMailStore, JsonRoutineMailStore, MAX_MAIL_ATTEMPTS, PostgresRoutineMailStore, RoutineMails, type RoutineMailStore } from '../src/routine-mail.js';
+import { InMemoryRoutineMailStore, JsonRoutineMailStore, MAX_MAIL_ATTEMPTS, PostgresRoutineMailStore, RoutineMails, runMailProjection, type RoutineMailStore } from '../src/routine-mail.js';
 import { InMemoryRoutineStore, RoutineService } from '../src/routines.js';
 import { AgentEngine } from '../src/runtime/engine.js';
 import { earlierAnswer } from '../src/runtime/thread-history.js';
@@ -17,6 +17,8 @@ import type { AgentRun } from '../src/runtime/contracts.js';
 import { GoogleSignIn } from '../src/security/google-signin.js';
 import { InMemoryTenantMemberStore, TenantMembers } from '../src/tenant-members.js';
 import { isolatedPostgres } from './support/postgres.js';
+import { PostgresRunRepository } from '../src/runtime/repository.js';
+import { projectRun } from '../src/runtime/run-projections.js';
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { vi.restoreAllMocks(); while (cleanup.length) await cleanup.pop()!(); });
@@ -86,7 +88,7 @@ async function setup(store: RoutineMailStore = new InMemoryRoutineMailStore()) {
   const routines = new RoutineService(new InMemoryRoutineStore(), async () => { if (startError) throw startError; return { conversationId: 'c', taskId: 't', runId: `run_${++count}` }; }, { now: () => now, runActive: async id => runs.get(id)?.status === 'running' });
   const mails = new RoutineMails(store, routines, {
     mailer: { send: async message => { if (fail) throw fail; sent.push(message); } }, publicAddress: 'https://aeeis.com', address: async () => address,
-    run: async id => runs.get(id), report: async run => { if (run.error) throw new Error(run.error); return `报告 ${run.id}`; }, now: () => now,
+    run: async id => { const run = runs.get(id); return run && runMailProjection.project(run); }, report: async ({ id }) => { const run = runs.get(id)!; if (run.error) throw new Error(run.error); return `报告 ${id}`; }, now: () => now,
   });
   const { routine } = await routines.create({ agentId: 'bot_a', name: '简报', prompt: '写', trigger: daily }, scope);
   return {
@@ -190,6 +192,44 @@ describe('sending', () => {
     expect(await f.mails.pump()).toBe(1);
     expect((await f.mails.status(scope)).on[f.routine.id]).toEqual({});
     expect(JSON.stringify(log.mock.calls)).not.toContain('alice@x2v.co');
+  });
+  it('asks again when the same Run stops on another question', async () => {
+    const f = await setup(); await f.mails.set(f.routine.id, true, scope);
+    await f.routines.runNow(f.routine.id, scope);
+    for (const [at, text] of [['00:00', '用哪个来源？'], ['01:00', '发给谁？']] as const) {
+      f.at(`2026-12-22T${at}:00.000Z`); f.run('run_1', 'needs_input', { question: { taskId: 't', text } });
+      f.at(`2026-12-22T${at}:59.000Z`); expect(await f.mails.pump()).toBe(0);
+      f.at(`2026-12-22T${at.replace(':00', ':01')}:00.000Z`); expect(await f.mails.pump()).toBe(1); expect(await f.mails.pump()).toBe(0);
+      expect(f.sent.at(-1)!.text).toContain(text);
+    }
+  });
+  it.skipIf(!process.env.AEEIS_TEST_DATABASE_URL)('unpacks a stored Run once per write, not on every pass, and still tries a failed mail again', async () => {
+    const db = await isolatedPostgres(process.env.AEEIS_TEST_DATABASE_URL!);
+    const repository = new PostgresRunRepository(db.url); await repository.init();
+    try {
+      const engine = new AgentEngine(repository, { pin: { model: 'fixture', endpoint: 'http://localhost', promptVersion: 'test' }, complete: async () => { throw new Error('not used'); } } as ModelAdapter);
+      const run = await engine.create({ goal: '写今天的简报', origin: 'routine' }, scope.owner, scope.tenantId);
+      let now = new Date().toISOString(), down = true; const sent: MailMessage[] = [];
+      const routines = new RoutineService(new InMemoryRoutineStore(), async () => ({ conversationId: 'c', taskId: 't', runId: run.id }), { now: () => now, runActive: async () => false });
+      const mails = new RoutineMails(new InMemoryRoutineMailStore(), routines, {
+        mailer: { send: async message => { if (down) throw new MailError('down', 451); sent.push(message); } }, publicAddress: 'https://aeeis.com', address: async () => 'alice@x2v.co',
+        run: (id, owned) => projectRun(repository, runMailProjection, id, owned), report: async () => '报告', now: () => now,
+      });
+      const { routine } = await routines.create({ agentId: 'bot_a', name: '简报', prompt: '写', trigger: daily }, scope);
+      await mails.set(routine.id, true, scope); await routines.runNow(routine.id, scope);
+      const loads = vi.spyOn(repository as unknown as { loadVersions(ids: string[]): Promise<unknown> }, 'loadVersions'), whole = vi.spyOn(repository, 'get');
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      await mails.pump(); await mails.pump();
+      expect(loads).toHaveBeenCalledTimes(1);
+      await repository.mutate(run.id, draft => { draft.status = 'succeeded'; });
+      whole.mockClear();
+      expect(await mails.pump()).toBe(0);
+      down = false; now = new Date(Date.parse(now) + 2 * 60_000).toISOString();
+      expect(await mails.pump()).toBe(1); expect(await mails.pump()).toBe(0);
+      expect(sent).toHaveLength(1);
+      expect(loads).toHaveBeenCalledTimes(2);
+      expect(whole).not.toHaveBeenCalled();
+    } finally { await repository.close(); await db.close(); }
   });
   it('needs an address, refuses a webhook routine, and forgets a deleted one', async () => {
     const f = await setup();
@@ -296,6 +336,13 @@ it('lets a signed-in owner turn it on, and mails the finished report through the
   expect(await app.aeeisRoutineMails!.pump()).toBe(1);
   expect(sent[1]!.text).toMatch(/复核没通过[\s\S]*只找到 1 条[\s\S]*没改好的稿子。/);
   expect(sent[1]!.text).not.toContain('Independent review');
+  // Both are sent: later passes ask for the small view of each Run and never load one whole.
+  const whole = repository.get.bind(repository), get = vi.spyOn(repository, 'get');
+  const projected = vi.fn(async (projection: { project(run: AgentRun): unknown }, id: string, owned: typeof scope) => projection.project(await whole(id, owned)));
+  Object.assign(repository, { projected });
+  expect(await app.aeeisRoutineMails!.pump()).toBe(0);
+  expect(projected).toHaveBeenCalledTimes(2);
+  expect(get).not.toHaveBeenCalled();
   const mine = { owner: 'owner', tenantId: 'x2v' };
   expect(await earlierAnswer(repository, run.id, mine, 'internal', async () => {})).toContain('有新价格。');
   expect(await earlierAnswer(repository, rejected.id, mine, 'internal', async () => {})).toBeUndefined();

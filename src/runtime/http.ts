@@ -76,7 +76,7 @@ import { MAX_DELIVERY_ATTEMPTS, RoutineConflict, RoutineNotFound, RoutineRateLim
 import type { HermesDebateIngress } from '../hermes-debate-ingress.js';
 import { collaborationTriggerEventSchema, collaborationTriggerReconcileSchema, CollaborationTriggerNotFound, type CollaborationTriggerService } from '../collaboration-triggers.js';
 import { improvementSignalsForRun } from '../rsi-proposal-pump.js';
-import { projectRuns, type RunProjection, type RunProjectionPage } from './run-projections.js';
+import { projectRun, projectRuns, type RunProjection, type RunProjectionPage } from './run-projections.js';
 import { synthesisAttempts, type DurableRsiProposalSynthesis } from '../rsi-proposal-synthesizer.js';
 import { ReminderConflict, ReminderNotFound, reminderRecurrenceSchema, type ReminderPump, type ReminderStatus, type ReminderStore } from '../reminders.js';
 import type { PrincipalDirectory } from '../security/principal-directory.js';
@@ -97,7 +97,7 @@ import type { HostWait, MachineView } from '../docker-sandbox.js';
 import { runMetrics } from './run-metrics.js';
 import { previewServerFactory, type PreviewProxy } from '../preview-proxy.js';
 import type { Mailer } from '../mail/smtp-mailer.js';
-import { RoutineMails, type RoutineMailStore } from '../routine-mail.js';
+import { RoutineMails, runMailProjection, type RoutineMailStore } from '../routine-mail.js';
 import { sendInviteMail } from '../mail/invite-mail.js';
 import { MemoryProblem, PersonalMemories, memorySecretKind, rememberedText } from '../personal-memories.js';
 import { CredentialProblem, type CredentialVault } from '../credential-vault.js';
@@ -332,11 +332,11 @@ export function buildApp(options: Options) {
   const routineMails = routines && options.routineMail && options.mailer && options.googleSignIn ? new RoutineMails(options.routineMail, routines, {
     mailer: options.mailer, publicAddress: options.googleSignIn.publicAddress(), address: scope => tenantMembers.mailAddress(scope),
     run: async (runId, scope) => {
-      try { return await options.repository.get(runId, scope); }
+      try { return await projectRun(options.repository, runMailProjection, runId, scope); }
       catch (error) { if (error instanceof NotFound) return undefined; throw error; }
     },
-    report: async run => {
-      const scope = { owner: run.owner, tenantId: run.tenantId ?? 'local' }, engine = options.engine;
+    report: async (run, scope) => {
+      const engine = options.engine;
       return engine ? earlierAnswer(options.repository, run.id, scope, run.privacy ?? 'internal', (item, access) => engine.authorizeThreadHistory(item, scope, access), { held: true }) : undefined;
     },
   }) : undefined;
