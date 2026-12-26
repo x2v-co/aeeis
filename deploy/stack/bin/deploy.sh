@@ -6,7 +6,7 @@
 # readiness, and only then record it in .current.<stack>.env.
 #   bin/deploy.sh --env-file ./stack.env             # build aeeis:<sha> from this checkout
 #   AEEIS_DEPLOY_IMAGE=registry/aeeis:<sha> bin/deploy.sh --env-file ./stack.env --no-build
-# Env: AEEIS_ALLOW_DIRTY=1, AEEIS_DEPLOY_MIN_FREE_GB (default 5, 0 skips), AEEIS_BUILD_CACHE_KEEP (default 72h). Bootstrap Temporal before the first replay gate.
+# Env: AEEIS_ALLOW_DIRTY=1, AEEIS_DEPLOY_MIN_FREE_GB (default 5, 0 skips), AEEIS_BUILD_CACHE_KEEP (default 72h), AEEIS_BUILD_CACHE_MAX (default 4GB). Bootstrap Temporal before the first replay gate.
 set -euo pipefail
 build=1
 deploy_env_file=

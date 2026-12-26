@@ -361,7 +361,9 @@ for exact limits, backups and reservation/dispatch recovery.
 - Before building or pulling, `bin/deploy.sh` removes this release repository's
   commit tags that no `.current.*`/`.previous.*` file records and no container
   (running or stopped) uses, dangling images, and build cache older than
-  `AEEIS_BUILD_CACHE_KEEP` (default `72h`). It then refuses to deploy with less
+  `AEEIS_BUILD_CACHE_KEEP` (default `72h`). Newer cache above
+  `AEEIS_BUILD_CACHE_MAX` (default `4GB`) goes too, least recently used first,
+  so several deploys in one day do not pile up. It then refuses to deploy with less
   than `AEEIS_DEPLOY_MIN_FREE_GB` (default 5; `0` skips) free where Docker keeps
   images. Every build adds about 1 GB; without this the disk filled on
   2026-12-04 and both Postgres servers stopped.

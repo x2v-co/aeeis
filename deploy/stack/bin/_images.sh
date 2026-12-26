@@ -74,7 +74,8 @@ retag_loaded_images() {
 # Disk housekeeping. Every build adds an image of about 1 GB plus BuildKit cache, and nothing else removes them:
 # on 2026-12-04 a build filled the production disk and both Postgres servers stopped. Before building or pulling,
 # remove this release repository's older commit tags that no stack records and no container uses, dangling layers,
-# and build cache older than three days; then refuse to deploy without enough free space.
+# build cache older than three days, and the least recently used cache above a size cap (several deploys in one day
+# are all newer than three days); then refuse to deploy without enough free space.
 # Never fails the deploy itself: anything it cannot work out is left alone.
 prune_release_images() { # release-ref
   local release="$1" repo keep ref file image registry="${AEEIS_IMAGE_REGISTRY:-}" removed=0
@@ -103,6 +104,7 @@ prune_release_images() { # release-ref
   echo "image cleanup: removed $removed old $repo tag(s)"
   docker image prune -f >/dev/null 2>&1 || echo "image cleanup: dangling image prune failed" >&2
   docker builder prune -f --filter "until=${AEEIS_BUILD_CACHE_KEEP:-72h}" >/dev/null 2>&1 || echo "image cleanup: build cache prune failed" >&2
+  docker builder prune -f --max-used-space "${AEEIS_BUILD_CACHE_MAX:-4GB}" >/dev/null 2>&1 || echo "image cleanup: build cache size cap failed" >&2
   return 0
 }
 
