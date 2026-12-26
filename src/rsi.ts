@@ -11,6 +11,7 @@ import type { GlobalBudgetLedger, GlobalBudgetSelector } from './global-budget.j
 import { withPostgresMigrationLock } from './adapters/postgres-migration.js';
 import { afterCollectionCursor, decodeCollectionCursor, encodeCollectionCursor, recentFirst, scopedRecent, validateCollectionLimit } from './adapters/collection-query.js';
 import { createPostgresPool } from './adapters/postgres-pool.js';
+import { batchLimit, deleteOwned, ownedBy, type PersonScope } from './person-purge.js';
 
 export type EvolutionScope = Ownership;
 export interface EvolutionPage { items: EvolutionCandidate[]; nextCursor?: string }
@@ -27,6 +28,8 @@ export interface EvolutionRepository {
   list(scope?: EvolutionScope, limit?: number): Promise<EvolutionCandidate[]>;
   listPage?(scope: EvolutionScope | undefined, limit: number, cursor?: string): Promise<EvolutionPage>;
   mutate(id: string, change: (candidate: EvolutionCandidate) => EvolutionCandidate, scope?: EvolutionScope): Promise<EvolutionCandidate>;
+  /** Stage 4c: deletes up to `limit` of one person's candidates. */
+  purgePerson?(scope: PersonScope, limit: number): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -112,6 +115,17 @@ export class FileEvolutionRepository implements EvolutionRepository {
     });
   }
   mutate(id: string, change: (candidate: EvolutionCandidate) => EvolutionCandidate, scope?: EvolutionScope): Promise<EvolutionCandidate> { return this.serial(async () => { const current = await this.get(id, scope); const next = candidateUpdate(current, change); await this.save(next); return next; }); }
+  purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return this.serial(async () => {
+      await this.ensureSummaries();
+      const ids = [...this.summaries!.values()].filter(ownedBy(scope)).slice(0, batchLimit(limit)).map(item => item.id);
+      for (const id of ids) {
+        await unlink(this.path(id)).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
+        this.summaries!.delete(id);
+      }
+      return ids.length;
+    });
+  }
   async close(): Promise<void> { await this.queue; this.summaries = undefined; await unlink(this.lockPath).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
 }
 
@@ -170,6 +184,10 @@ export class PostgresEvolutionRepository implements EvolutionRepository {
       await client.query('COMMIT'); return next;
     } catch (error) { await client.query('ROLLBACK'); throw error; }
     finally { client.release(); }
+  }
+  /** Deleted by the tenant and owner in the candidate itself, as `list` reads them. */
+  async purgePerson(scope: PersonScope, limit: number): Promise<number> {
+    return deleteOwned(this.pool, 'aeeis_evolution_candidates', scope, limit, { tenant: "COALESCE(state->>'tenantId', 'local')", owner: "COALESCE(state->>'owner', 'owner')" });
   }
   async close(): Promise<void> { await this.pool.end(); }
 }

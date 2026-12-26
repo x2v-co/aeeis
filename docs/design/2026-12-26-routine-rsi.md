@@ -89,7 +89,7 @@
 
 删除例程、移出成员时，规矩一起删。
 
-**顺带发现的旧缺口：** 移出成员时会删提议的处理记录（`aeeis_rsi_proposal_claims`），但查代码没有找到删候选本身（`aeeis_evolution_candidates`）的地方。候选的理由里会引用报告内容，所以这一处要补上，不必等 R1。
+**顺带发现的旧缺口（2026-12-26 已补上）：** 移出成员时原来只删提议的处理记录（`aeeis_rsi_proposal_claims`），候选本身（`aeeis_evolution_candidates`）和激活过的改动（`aeeis_evolution_activation`）都留着。现在同一步一起删。
 
 ## 6. 有没有用
 
