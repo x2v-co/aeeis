@@ -4435,6 +4435,29 @@ describe('entry bots and group chats', () => {
     expect(more.open).toBe(false);
   });
 
+  it('still has the message box when a group is opened again after leaving it', async () => {
+    const room = { id: 'room_back', title: '回来的群', description: '群聊', status: 'active', createdAt: date, updatedAt: date };
+    const h = harness(undefined, { handler: (url) => {
+      if (url === '/api/rooms') return response([room]);
+      if (String(url).includes('/rooms/room_back/members')) return response([]);
+      if (String(url).includes('/rooms/room_back/session-events')) return response({ items: [] });
+      return undefined;
+    } });
+    start(h.fetch);
+    await ready();
+    const open = async () => {
+      [...doc().querySelectorAll<HTMLButtonElement>('#chats .group-row')].find(button => button.textContent?.includes('回来的群'))!.click();
+      await vi.waitFor(() => expect(el('group-panel').hidden).toBe(false));
+    };
+    await open();
+    expect(el('group-composer').hidden).toBe(false);
+    // Going to the current task leaves the group, as opening one from the list does.
+    doc().querySelector<HTMLButtonElement>('#command-list [data-command="current"]')!.click();
+    await vi.waitFor(() => expect(el('group-panel').hidden).toBe(true));
+    await open();
+    expect(el('group-composer').hidden).toBe(false);
+  });
+
   it('opens the chat clicked last, even while an earlier one is still loading', async () => {
     const room = { id: 'room_slow', title: '慢的群', description: '群聊', status: 'active', createdAt: date, updatedAt: date };
     let holding = false;

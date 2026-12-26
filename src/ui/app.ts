@@ -5379,10 +5379,9 @@ function leaveGroup(): void {
   document.body.classList.remove('group-open', 'group-draft');
   const panel = $('group-panel');
   const draft = $('group-draft');
-  const composer = $('group-composer');
+  // The composer goes with its panel; hidden by itself, it stayed gone in the next group opened.
   if (panel) panel.hidden = true;
   if (draft) draft.hidden = true;
-  if (composer) composer.hidden = true;
   syncComposerHeading();
 }
 function clearOpenGroup(): void {
