@@ -3994,6 +3994,9 @@ describe('entry bots and group chats', () => {
     } });
     start(h.fetch, { local: { 'aeeis.execution-review': 'yolo' } });
     await ready();
+    // Goals are listed once 高级 settings is on screen.
+    doc().querySelector<HTMLButtonElement>('[data-computer-tab="setup"]')!.click();
+    doc().querySelector<HTMLButtonElement>('[data-settings-tab-button="advanced"]')!.click();
     await vi.waitFor(() => expect([...doc().querySelectorAll('#goals button')].map(button => button.textContent)).toEqual(expect.arrayContaining(['调度整张 DAG', '调度此任务', '直接执行此任务'])));
     expect(el<HTMLSelectElement>('execution-review').value).toBe('yolo');
     clickText('调度整张 DAG');

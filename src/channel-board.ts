@@ -1,4 +1,4 @@
-import { InMemoryTaskBoardStore, type TaskBoardStore } from './adapters/task-board-store.js';
+import { InMemoryTaskBoardStore, linkMissing, type RoomTask, type TaskBoardStore } from './adapters/task-board-store.js';
 import { applyBoardControls, assertBoardMove, authorityBoundary, boardControlInputSchema, controlAction } from './task-board-controls.js';
 import { z } from 'zod';
 import { AeeisConflict, AeeisNotFound, type AeeisService } from './application/aeeis-service.js';
@@ -96,11 +96,12 @@ export class ChannelBoardService {
     const owner = room.owner ?? 'owner';
     // Rebuild missing relations from canonical direct tasks and legacy receipts.
     // These writes carry ids only; neither path creates messages or Runs.
-    if (direct) for (const task of direct.tasks) await this.controls.link({ roomId, owner, tenantId, conversationId: direct.id, taskId: task.id, sourceId: task.sourceId ?? task.id });
+    const relations: RoomTask[] = direct ? direct.tasks.map(task => ({ roomId, owner, tenantId, conversationId: direct.id, taskId: task.id, sourceId: task.sourceId ?? task.id })) : [];
     for (const event of history) {
       const ref = eventCitation(event) ?? eventTaskAction(event);
-      if (ref) await this.controls.link({ roomId, owner, tenantId, conversationId: ref.conversationId, taskId: ref.taskId, sourceId: event.id });
+      if (ref) relations.push({ roomId, owner, tenantId, conversationId: ref.conversationId, taskId: ref.taskId, sourceId: event.id });
     }
+    await linkMissing(this.controls, relations);
     let board = await this.snapshot(roomId, actorId, tenantId, history);
     // GET is authoritative even before the notification/recovery pump runs.
     for (const card of board.cards) {

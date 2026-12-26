@@ -111,6 +111,20 @@ describe('task board controls', () => {
     expect(runBoardBoundary(run)).toBe(2);
     run.events.push({ type: 'run.paused',seq: 6 },{ type: 'run.resumed',seq: 7 },{ type: 'tool.completed',seq: 8 }); expect(runBoardBoundary(run)).toBe(7);
   });
+  it('writes a task relation once, however often the board is read',async () => {
+    const store = new InMemoryTaskBoardStore(),write = store.link.bind(store); let writes = 0;
+    store.link = async row => { writes++; await write(row); };
+    const f = await taskBoardFixture(new InMemorySessionEventRepository(),store);
+    try {
+      const read = () => f.board.board(f.room.id,scope.owner,scope.tenantId);
+      const first = await read(),after = writes;
+      expect(after).toBeGreaterThan(0); expect(await store.list(f.room.id,scope.owner,scope.tenantId)).toHaveLength(1);
+      expect(await read()).toEqual(first); expect(writes).toBe(after);
+      // A relation that went missing is still put back by the next read.
+      await store.purgePerson({ owner: scope.owner,tenantId: scope.tenantId } as never,10);
+      expect((await read()).cards).toEqual(first.cards); expect(writes).toBe(after + 1);
+    } finally { await f.close(); }
+  });
   it('keeps each channel override independent and rejects a stale snapshot after a legacy action',async () => {
     const f = await taskBoardFixture(new InMemorySessionEventRepository(),new InMemoryTaskBoardStore());
     try {

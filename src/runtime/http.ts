@@ -1,4 +1,4 @@
-import type { TaskBoardStore } from '../adapters/task-board-store.js';
+import { linkMissing, type RoomTask, type TaskBoardStore } from '../adapters/task-board-store.js';
 import { channelNoiseSettingsSchema } from '../channel-noise.js';
 import { ChangeAuditConflict, changeReasonSchema, verifyChain, type ChangeAuditApi } from '../change-audit.js';
 import { activeShare, hashShareToken, newRunShare, shareTtlConfig } from './run-shares.js';
@@ -2976,10 +2976,8 @@ export function buildApp(options: Options) {
     if (!options.conversationStore || !channelBoard || !options.domain || !options.sessionEvents) return;
     const current = await options.conversationStore.get(id,scope);
     const binding = (await dialogues?.store.list(scope))?.find(binding => binding.conversationId === id && binding.phase === 'ready');
-    for (const task of current.tasks) {
-      const source = current.messages.find(message => message.route.taskIds.includes(task.id));
-      if (binding) await channelBoard.controls.link({ ...scope,roomId: binding.roomId,conversationId: id,taskId: task.id,sourceId: source?.id ?? task.id });
-    }
+    if (binding) await linkMissing(channelBoard.controls, current.tasks.map((task): RoomTask => ({ owner: scope.owner,tenantId: scope.tenantId,roomId: binding.roomId,conversationId: id,taskId: task.id,
+      sourceId: current.messages.find(message => message.route.taskIds.includes(task.id))?.id ?? task.id })));
     for (const message of current.messages) {
       const source = message.source;
       if (source?.kind !== 'channel' || source.channel !== 'room') continue;
