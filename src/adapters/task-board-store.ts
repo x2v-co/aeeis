@@ -75,6 +75,19 @@ export interface TaskBoardStore {
   close(): Promise<void>;
 }
 const key = (row: RoomTask) => JSON.stringify([row.tenantId, row.owner, row.roomId, row.conversationId, row.taskId]);
+/**
+ * Links only the relations a store does not hold yet. `link` never changes an existing row, and boards are read every few
+ * seconds with dozens of tasks: one read finds the missing ones instead of one write each.
+ */
+export async function linkMissing(store: TaskBoardStore, relations: readonly RoomTask[]): Promise<void> {
+  const known = new Set<string>(), read = new Set<string>();
+  for (const row of relations) {
+    const board = JSON.stringify([row.tenantId, row.owner, row.roomId]);
+    if (!read.has(board)) { read.add(board); for (const held of await store.list(row.roomId, row.owner, row.tenantId)) known.add(key(held)); }
+    if (known.has(key(row))) continue;
+    await store.link(row); known.add(key(row));
+  }
+}
 export class InMemoryTaskBoardStore implements TaskBoardStore {
   protected rows: RoomTask[] = [];
   async init(): Promise<void> {}

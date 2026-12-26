@@ -277,6 +277,10 @@ let recentRunsOpen = false;
 let attentionInboxOpen = false;
 let currentRunOpen = !minimalMode || Boolean(currentId);
 let polling = false;
+/** `initialize` calls under way. The background tick waits for them: it would read everything a second time. */
+let initializing = 0;
+/** What 高级 settings lists, one or two reads per channel and goal: kept here, and read in full only while that tab shows. */
+let advancedLists: { rooms: RoomSummary[]; goals: GoalSummary[]; runs: RunSummary[] } | undefined;
 let goalViewSignature = '';
 let modelConfigured = false;
 let routinesConfigured = false;
@@ -695,6 +699,7 @@ function setComputerOpen(open: boolean, tab?: ComputerTab): void {
   }
   const title = $('gb-computer-title');
   if (title) title.textContent = COMPUTER_TITLES[computerTab];
+  showAdvancedLists();
   document.querySelectorAll<HTMLButtonElement>('[data-computer-tab]').forEach(button => {
     const selected = open && button.dataset.computerTab === computerTab;
     button.setAttribute('aria-pressed', String(selected));
@@ -2460,6 +2465,7 @@ function showSettingsTab(tab: SettingsTab, options?: { load?: boolean; focus?: b
     button.tabIndex = selected ? 0 : -1;
     if (selected && options?.focus) button.focus();
   });
+  showAdvancedLists();
   if (!options?.load) return;
   if (tab === 'memory') loadMyMemory();
   if (tab === 'logins') loadCredentials();
@@ -7885,7 +7891,8 @@ function followConversationBot(): void {
   localStorage.setItem('aeeis.bot', owner);
   renderBotRoster();
 }
-async function initializeConversations(status: RuntimeStatus): Promise<void> {
+/** `ready` settles once the tools are known: a chat that shows can be written in, and a send names its tools. */
+async function initializeConversations(status: RuntimeStatus, ready: Promise<void>): Promise<void> {
   botDialogueRouting = status.botDialogueRouting === true;
   canCreateChannels = Boolean(status.roles?.includes('owner'));
   conversationRoutingAvailable = status.conversationRouting === true;
@@ -7904,12 +7911,15 @@ async function initializeConversations(status: RuntimeStatus): Promise<void> {
     const selectedId = conversation?.id ?? localStorage.getItem(CONVERSATION_SELECTION);
     const selected = list.find(item => item.id === selectedId) ?? list[0];
     if (selected) {
-      let view = await api<ConversationView>(`/conversations/${encodeURIComponent(selected.id)}`);
-      if (botDialogueRouting && (view.agentId === 'aeeis' || view.agentId?.startsWith('bot_'))) {
-        const binding = await api<{ conversationId: string; roomId: string }>(`/bots/${encodeURIComponent(view.agentId)}/dialogue`, {});
+      // The list names the chat's Bot, so its one dialogue is found first and the chat is read once.
+      let openId = selected.id;
+      if (botDialogueRouting && (selected.agentId === 'aeeis' || selected.agentId?.startsWith('bot_'))) {
+        const binding = await api<{ conversationId: string; roomId: string }>(`/bots/${encodeURIComponent(selected.agentId)}/dialogue`, {});
         dialogueRoomIds.set(binding.conversationId, binding.roomId);
-        view = await api<ConversationView>(`/conversations/${encodeURIComponent(binding.conversationId)}`);
+        openId = binding.conversationId;
       }
+      const view = await api<ConversationView>(`/conversations/${encodeURIComponent(openId)}`);
+      await ready;
       if (epoch !== conversationEpoch) return;
       // Another chat was picked while this one was read: it stays.
       if (lifeOpening.size || conversation?.id !== shownId) return;
@@ -7933,6 +7943,7 @@ async function initializeConversations(status: RuntimeStatus): Promise<void> {
       }
     } else {
       const view = await api<ConversationView>('/conversations', {});
+      await ready;
       if (epoch !== conversationEpoch) return;
       acceptConversation(view);
       rememberAeeisHome(conversationList, view);
@@ -10210,7 +10221,8 @@ async function refreshThread(): Promise<void> {
 const SLOW_REFRESH_MS = 30_000;
 let slowRefreshAt = 0;
 let slowLists: { candidates: EvolutionSummary[]; signals: ImprovementSignalSummary[]; competitions: CompetitionSummary[]; debates: DebateSummary[]; projections: ProjectionSummary[]; agents: AgentSummary[]; triggerPolicies: TriggerPolicySummary[]; triggerDecisions: TriggerDecisionSummary[]; reminderPage: ReminderPage } | undefined;
-async function refresh(background = false): Promise<void> {
+/** `chatIsFresh`: the open chat was read a moment ago, so only the rest is read. */
+async function refresh(background = false, chatIsFresh = false): Promise<void> {
   if (readOnlyShare) {
     try {
       const view = await api<(RunView & { explanation: RunExplanation }) | ThreadShareView>(`/share/${shareToken}`);
@@ -10238,7 +10250,7 @@ async function refresh(background = false): Promise<void> {
     return;
   }
   if (linkedThreadId) { await refreshThread(); return; }
-  if (conversationEnabled) await refreshConversation().catch(error => { $('conversation-error').textContent = errorMessage(error); });
+  if (conversationEnabled && !chatIsFresh) await refreshConversation().catch(error => { $('conversation-error').textContent = errorMessage(error); });
   const reminderQuery = reminderStatusFilter ? `&status=${encodeURIComponent(reminderStatusFilter)}` : '';
   const full = !background || !slowLists || Date.now() - slowRefreshAt >= SLOW_REFRESH_MS;
   const slow = full
@@ -10282,7 +10294,7 @@ async function refresh(background = false): Promise<void> {
   await Promise.all([loadBoardHoldings(), loadTroubledRoutines()]);
   renderAttentionInbox(runs);
   if (full && openGroupId) void renderChannelUpgrades(openGroupId).catch(error => message(errorMessage(error)));
-  if (full) { await renderRooms(rooms); await renderGoals(goals, runs, rooms); renderCandidates(candidates); renderImprovementSignals(signals); renderCollaborations(competitions, debates, projections, triggerPolicies, triggerDecisions); renderAgents(agents); renderReminders(reminderItems); }
+  if (full) { advancedLists = { rooms, goals, runs }; if (advancedShown()) await renderAdvancedLists(); renderCandidates(candidates); renderImprovementSignals(signals); renderCollaborations(competitions, debates, projections, triggerPolicies, triggerDecisions); renderAgents(agents); renderReminders(reminderItems); }
   renderBotRoster();
   renderGroups(rooms);
   updateConversationControls();
@@ -10648,8 +10660,17 @@ function renderCollaborations(competitions: CompetitionSummary[], debates: Debat
     decisionList.append(item);
   }
 }
+function advancedShown(): boolean { return computerOpen && computerTab === 'setup' && settingsTab === 'advanced'; }
+async function renderAdvancedLists(): Promise<void> {
+  const lists = advancedLists;
+  if (!lists) return;
+  await renderRooms(lists.rooms); await renderGoals(lists.goals, lists.runs, lists.rooms);
+}
+/** 高级 settings came on screen: its lists are filled now. Before the first full refresh there is nothing to fill them with; that refresh does it. */
+function showAdvancedLists(): void {
+  if (advancedLists && advancedShown()) void renderAdvancedLists().catch(error => message(errorMessage(error)));
+}
 async function renderRooms(rooms: RoomSummary[]): Promise<void> {
-  const list = $('rooms'); list.replaceChildren(); $('rooms-empty').hidden = rooms.length > 0;
   const roomData = await Promise.all(rooms.map(async room => {
     const [members, events] = await Promise.all([
       api<RoomMemberSummary[]>(`/rooms/${encodeURIComponent(room.id)}/members`).catch(() => undefined),
@@ -10657,6 +10678,8 @@ async function renderRooms(rooms: RoomSummary[]): Promise<void> {
     ]);
     return { members, events };
   }));
+  // Cleared only once the new rows are here, so two reads at once cannot list every channel twice.
+  const list = $('rooms'); list.replaceChildren(); $('rooms-empty').hidden = rooms.length > 0;
   for (const [index, room] of rooms.entries()) {
     const item = element('div', '', 'fact-row room-' + room.status);
     item.append(element('strong', room.title + ' · ' + runStatusLabel(room.status)), element('small', room.id + ' · ' + formatTime(room.updatedAt)));
@@ -12816,6 +12839,10 @@ $('forget-token').onclick = () => {
   $('connect').click();
 };
 async function initialize(): Promise<void> {
+  initializing += 1;
+  try { await startUp(); } finally { initializing -= 1; }
+}
+async function startUp(): Promise<void> {
   if (linkedThreadId) { await refresh().catch(error => message(errorMessage(error))); return; }
   if (readOnlyShare) {
     $('instance-mode').textContent = '只读分享 · Read-only';
@@ -12825,7 +12852,8 @@ async function initialize(): Promise<void> {
   try {
     const status = await api<RuntimeStatus>('/status');
     const toolHelp = $('tool-config-summary');
-    try {
+    // Read beside the chat, not before it.
+    const toolsReady = (async (): Promise<void> => { try {
       const toolCatalog = await api<{ tools: { id: string }[]; defaultAllowedTools: string[] }>('/tools');
       defaultTools = Array.isArray(toolCatalog.defaultAllowedTools) ? toolCatalog.defaultAllowedTools : [];
       offeredTools = Array.isArray(toolCatalog.tools) ? toolCatalog.tools.map(tool => tool.id) : [];
@@ -12846,7 +12874,7 @@ async function initialize(): Promise<void> {
         : '尚未配置工具；本次运行只能使用提供的资料。';
     } catch (error) {
       if (toolHelp) toolHelp.textContent = `工具暂不可用：${status.toolsHealth?.detail ?? errorMessage(error)}。恢复后重新连接以加载工具。`;
-    }
+    } })();
 
     const mode = $('instance-mode');
     const modeLabels: Record<string, string> = { 'single-owner-local': '开发版 · 单用户本地模式', 'static-principal-scoped': '开发版 · Principal / Tenant 隔离', 'oidc-principal-scoped': '开发版 · OIDC Principal / Tenant 隔离', 'google-principal-scoped': 'Google 登录 · 多用户', 'principal-scoped': '开发版 · Principal / Tenant 隔离' };
@@ -12892,7 +12920,8 @@ async function initialize(): Promise<void> {
       if (!quickRunReady) quickSubmit.childNodes[0]!.textContent = '等待连接 ';
       else if (label) quickSubmit.childNodes[0]!.textContent = '发送 ';
     }
-    await initializeConversations(status);
+    await initializeConversations(status, toolsReady);
+    await toolsReady;
     // The home page opens on the chat. A Run remembered from an earlier visit would otherwise be reopened over it
     // on every refresh; Runs are opened from the chat or by their own link.
     if (conversationEnabled && currentId && !linkedRunId) {
@@ -12900,7 +12929,7 @@ async function initialize(): Promise<void> {
       localStorage.removeItem('aeeis.run');
       setCurrentRunOpen(false);
     }
-    await refresh(); message('');
+    await refresh(false, true); message('');
     await openLinkedRoom();
     openLinkedSettings();
     openLinkedReportPart();
@@ -13020,7 +13049,7 @@ if (!readOnlyShare) {
   $<HTMLInputElement>('token').value = token ?? '';
 }
 void (async () => { if (readOnlyShare || await signInChecked()) await initialize(); })();
-setInterval(() => { if (polling || document.hidden) return; polling = true; void refresh(true).catch(error => message(errorMessage(error))).finally(() => { polling = false; }); }, 2000);
+setInterval(() => { if (polling || initializing || document.hidden) return; polling = true; void refresh(true).catch(error => message(errorMessage(error))).finally(() => { polling = false; }); }, 2000);
 window.setInterval(() => {
   if (!document.hidden && current && !DONE_STATUSES.has(current.status)) updateRunActivity(current);
 }, 1000);
