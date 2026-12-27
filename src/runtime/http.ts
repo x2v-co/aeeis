@@ -86,7 +86,7 @@ import { ChannelIdentityUnavailable } from '../security/channel-identity.js';
 import type { SessionEventService } from '../session-events.js';
 import { ChannelBoardService } from '../channel-board.js';
 import type { BoardConversationView } from '../channel-task-action.js';
-import { sendPageFile } from './page-files.js';
+import { PAGE_FILES, pageHtml, sendPageFile, withFreshAddresses } from './page-files.js';
 import { ActionPolicyConflict, ownerActionPolicyChangeSchema, type ActionPolicyStore } from '../action-policy-store.js';
 import { createWorkGrantSchema, WorkGrantConflict, WorkGrantNotFound, workGrantRemaining, workGrantState, type WorkGrant, type WorkGrantStore } from '../work-grant-store.js';
 import type { GrantLedger } from '../agent-ledger.js';
@@ -864,7 +864,7 @@ export function buildApp(options: Options) {
     app.post('/auth/signout', async (_request, reply) => reply.header('set-cookie', googleSignIn.signOutCookie()).code(204).send());
   }
   // Public: what AEEIS stores, who can see it, how to delete it. No sign-in, and Google's consent screen links here.
-  app.get('/privacy', async (_request, reply) => reply.header('cache-control', 'public, max-age=3600').type('text/html; charset=utf-8').send(privacyPage({ ...options.privacy, signIn: googleSignIn ? 'google' : 'token' })));
+  app.get('/privacy', async (_request, reply) => reply.header('cache-control', 'public, max-age=3600').type('text/html; charset=utf-8').send(await withFreshAddresses(privacyPage({ ...options.privacy, signIn: googleSignIn ? 'google' : 'token' }))));
   app.get('/health', async () => ({ status: 'ok', service: 'aeeis-agent', protocol: 'aeeis-health/1' }));
   app.get('/readyz', async (_request, reply) => {
     const readiness = await readinessSnapshot();
@@ -949,11 +949,11 @@ export function buildApp(options: Options) {
       ...[agentsResult, candidatesResult, trafficResult, projectionsResult, dispatchesResult, remindersResult].flatMap(result => result ? [`aeeis_metrics_collection_success{collector="${result.name}"} ${result.ok ? 1 : 0}`] : []));
     return reply.type('text/plain; version=0.0.4; charset=utf-8').send(lines.join('\n') + '\n');
   });
-  const assets: Record<string, [string, string]> = {
-    '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/style.css': ['style.css', 'text/css; charset=utf-8'], '/theme.css': ['theme.css', 'text/css; charset=utf-8'], '/privacy.css': ['privacy.css', 'text/css; charset=utf-8'],
-  };
-  for (const [route, [file, type]] of Object.entries(assets)) {
-    app.get(route, async (request, reply) => sendPageFile(request, reply, type, file === 'app.js' ? new URL('../../dist/ui/app.js', import.meta.url) : new URL(`../../public/${file}`, import.meta.url)));
+  for (const [route, file] of Object.entries(PAGE_FILES)) {
+    app.get(route, async (request, reply) => sendPageFile(request, reply, route.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8', await readFile(file)));
+  }
+  for (const [route, file] of [['/', 'index.html'], ['/team', 'team/index.html'], ['/team/', 'team/index.html'], ['/team/index.html', 'team/index.html']] as const) {
+    app.get(route, async (request, reply) => sendPageFile(request, reply, 'text/html; charset=utf-8', await pageHtml(file)));
   }
   // Installable web app (§11.6): manifest, a service worker for push, and icons. The worker caches nothing.
   app.get('/manifest.webmanifest', async (_request, reply) => reply.type('application/manifest+json; charset=utf-8').send(await readFile(new URL('../../public/manifest.webmanifest', import.meta.url), 'utf8')));
@@ -963,16 +963,6 @@ export function buildApp(options: Options) {
     if (!icons.has(request.params.name)) return reply.code(404).send({ error: 'Not found' });
     return reply.type('image/png').header('cache-control', 'public, max-age=86400').send(await readFile(new URL(`../../public/icons/${request.params.name}`, import.meta.url)));
   });
-  const teamAssets: Record<string, [string, string]> = {
-    '/team': ['index.html', 'text/html; charset=utf-8'],
-    '/team/': ['index.html', 'text/html; charset=utf-8'],
-    '/team/index.html': ['index.html', 'text/html; charset=utf-8'],
-    '/team/styles.css': ['styles.css', 'text/css; charset=utf-8'],
-    '/team/app.js': ['app.js', 'text/javascript; charset=utf-8'],
-  };
-  for (const [route, [file, type]] of Object.entries(teamAssets)) {
-    app.get(route, async (request, reply) => sendPageFile(request, reply, type, new URL(`../../public/team/${file}`, import.meta.url)));
-  }
   app.get('/api/tools', async () => ({
     tools: options.tools ? await options.tools.listTools() : [],
     defaultAllowedTools: options.localToolDefaults ?? [],
@@ -2833,13 +2823,13 @@ export function buildApp(options: Options) {
     if (activeShare(threadShare)) return { kind: 'thread' as const, share: threadShare };
     throw new NotFound('Unknown share');
   }
-  app.get<{ Params: { id: string } }>('/runs/:id', async (_request, reply) => reply.type('text/html; charset=utf-8').send(await readFile(new URL('../../public/index.html', import.meta.url), 'utf8')));
-  app.get<{ Params: { id: string } }>('/threads/:id', async (_request, reply) => reply.type('text/html; charset=utf-8').send(await readFile(new URL('../../public/index.html', import.meta.url), 'utf8')));
+  app.get<{ Params: { id: string } }>('/runs/:id', async (_request, reply) => reply.type('text/html; charset=utf-8').send(await pageHtml('index.html')));
+  app.get<{ Params: { id: string } }>('/threads/:id', async (_request, reply) => reply.type('text/html; charset=utf-8').send(await pageHtml('index.html')));
   app.get<{ Params: { token: string } }>('/share/:token', async (request, reply) => {
     const resolved = await resolveShare(request.params.token);
     if (resolved.kind === 'run') await options.repository.get(resolved.share.runId);
     else await options.repository.getThread(resolved.share.threadId);
-    return reply.header('referrer-policy', 'no-referrer').type('text/html; charset=utf-8').send(await readFile(new URL('../../public/index.html', import.meta.url), 'utf8'));
+    return reply.header('referrer-policy', 'no-referrer').type('text/html; charset=utf-8').send(await pageHtml('index.html'));
   });
   app.post<{ Params: { id: string } }>('/api/runs/:id/share', async request => {
     const principal = principalOf(request);
