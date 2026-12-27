@@ -176,7 +176,7 @@ describe('thread shares', () => {
     const token = (await share()).json();
     for (const url of [`/threads/${thread.id}`, token.url]) {
       const response = await app.inject({ url, headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' } });
-      expect(response.statusCode).toBe(200); expect(response.body).toContain('thread-followup'); expect(response.body).toContain('src="/app.js"');
+      expect(response.statusCode).toBe(200); expect(response.body).toContain('thread-followup'); expect(response.body).toMatch(/src="\/app\.js(\?v=[\w-]{27})?"/);
       expect(response.headers['cache-control']).toBe('no-store'); expect(response.headers['content-security-policy']).toContain("frame-ancestors 'none'");
       expect((await app.inject({ url, headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'iframe' } })).statusCode).toBe(403);
     }
