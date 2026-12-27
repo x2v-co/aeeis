@@ -181,7 +181,7 @@
     if (selected.direct) {
       const execute = $('intent').value === 'execute';
       pending = { path: `/rooms/${encodeURIComponent(selected.id)}/dialogue/messages`, key: crypto.randomUUID(),
-        body: { text, expectedRevision: view.revision, intent: execute ? 'execute' : 'discuss', ...(execute ? { newTask: { title: text.slice(0, 80).padEnd(2, '。') }, runOptions: { executionReview: 'required' } } : { unassigned: true }) } };
+        body: { text, expectedRevision: view.revision, intent: execute ? 'execute' : 'discuss', ...(execute ? { newTask: { title: text.slice(0, 80).padEnd(2, '。') }, runOptions: { executionReview: 'required' }, defaultTools: ['browser'] } : { unassigned: true }) } };
     } else {
       const goals = await api(`/rooms/${encodeURIComponent(selected.id)}/goals`);
       const goal = goals.find(item => item.status === 'active') || goals[0] || await api('/goals', { title: selected.title, roomId: selected.id });

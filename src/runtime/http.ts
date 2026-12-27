@@ -237,6 +237,15 @@ export function buildApp(options: Options) {
   const personQuota = options.personQuota ?? new PersonQuota(new InMemoryPersonUsageStore(), tenantMembers);
   if (options.engine && !options.engine.personQuota) options.engine.personQuota = personQuota;
   if (conversations) conversations.ownerActive = memberActive;
+  if (conversations && options.tools) {
+    const tools = options.tools, configured = new Set(options.machineTools ?? []);
+    // Not the tool list: that may ask the remote Toolkit, and a chat message must not wait for it.
+    conversations.usableDefaultTools = async (ids, scope) => {
+      const known = ids.filter(id => configured.has(id));
+      try { if (known.length) await tools.checkTools?.(known, scope); return { usable: known, down: [] }; }
+      catch { return { usable: [], down: known }; }
+    };
+  }
   const dialogues = conversations && options.conversationStore && options.domain && options.sessionEvents
     ? new BotDialogueService(options.botDialogues ?? new InMemoryBotDialogueStore(), conversations, options.conversationStore, options.domain, options.sessionEvents, options.ownedBots, personName) : undefined;
   if (dialogues && options.memories) {

@@ -102,7 +102,12 @@ const messageSchema = z.object({
   /** Which kind of work this explicit Run is. Missing keeps the runtime default and carries no skill profile. */
   taskKind: taskKindSchema.optional(),
   runOptions: requestSchema.omit({ goal: true, goalId: true, taskExecution: true, preferredModel: true, personalMemory: true, channelMemory: true, credentials: true }).optional(),
+  /** Tools the page adds for the owner's own Bot without being asked (the browser). Unlike `runOptions.allowedTools`, one that
+   * cannot run right now is left out, so a Bot computer that is down never stops a chat that may not need it. */
+  defaultTools: z.array(z.enum(['browser'])).max(1).optional(),
 }).strict();
+/** How long a message waits to hear whether the Bot computer answers, before it goes on without the default tools. */
+const DEFAULT_TOOLS_WAIT_MS = 5000;
 /** The provider turn stays one inbound user message. This names the persona inside that request. */
 function resolveSpeaker(speaker: z.infer<typeof speakerSchema> | undefined, scope: Ownership, source?: ConversationMessageSource): ConversationSpeaker {
   // Another person is named only by the server, when it records a group line that person wrote.
@@ -466,6 +471,8 @@ function settingText(taskKind: string, skill: SkillProfileView | undefined, mode
 }
 
 export class ConversationService implements LifeThreadInbox {
+  /** Which of these default tools could run for this person now. Unset means none is configured. */
+  usableDefaultTools?: (toolIds: string[], scope: Ownership) => Promise<{ usable: string[]; down: string[] }>;
   writeGate?: <T>(id: string, scope: Ownership, work: () => Promise<T>) => Promise<T>;
   /** Whether a person may start anything now (stage 4b). Routines, webhooks, channels and Bot proposals ask here. */
   ownerActive?: (scope: Ownership) => Promise<boolean>;
@@ -1218,6 +1225,7 @@ export class ConversationService implements LifeThreadInbox {
   private async postUnchecked(id: string, input: unknown, scope: Ownership, keyInput: unknown, canExecute: boolean, actor?: Principal, source?: ConversationMessageSource, groupRoomId?: string) {
     const body = messageSchema.parse(input), key = idempotencyKeySchema.parse(keyInput);
     if (body.intent !== 'execute' && body.runOptions) throw new Conflict('Run options require an explicit execution request');
+    if (body.intent !== 'execute' && body.defaultTools) throw new Conflict('Default tools require an explicit execution request');
     const keyHash = followupHash(key), requestHash = followupHash(body);
     const snapshot = await this.store.get(id, scope);
     const previous = snapshot.messages.find(message => message.keyHash === keyHash);
@@ -1271,6 +1279,9 @@ export class ConversationService implements LifeThreadInbox {
     const taskKind = body.intent === 'execute' ? body.taskKind : undefined;
     const taskSetting = taskKind && !borrowed && this.ownerActor(actor, scope) ? await this.readTaskKind(snapshot, scope, actor, taskKind) : undefined;
     const settingContent = taskKind ? settingText(taskKind, taskSetting?.skill, taskSetting?.model) : '';
+    // Only the owner's own Bot, on the owner's own message: never a borrowed Bot, a built-in one, or a grant's fixed tools.
+    const defaults = bot && !source && this.ownerActor(actor, scope) && !body.runOptions?.workGrantId && body.runOptions?.planning !== 'direct'
+      ? await this.defaultToolsFor(body.defaultTools ?? [], body.runOptions?.allowedTools ?? [], scope) : { usable: [], down: [] };
     const preferredModel = taskSetting?.model ? { model: taskSetting.model.model, ...(taskSetting.model.provider ? { provider: taskSetting.model.provider } : {}) } : undefined;
     const updated = await this.store.mutate(id, scope, current => {
       const duplicate = current.messages.find(message => message.keyHash === keyHash);
@@ -1329,7 +1340,7 @@ export class ConversationService implements LifeThreadInbox {
         // message (like 我的记忆). Never a borrowed Bot, AEEIS's own starter, or a Bot's own start. A task handed out in a
         // group (6b) names the group: only credentials the owner opened to that group, while the owner is still in it.
         const credentials = ownMemory && bot ? { botId: bot.id, ...(groupRoom ? { roomId: groupRoom } : {}) } : undefined;
-        const request = requestSchema.parse({ ...options, goal: harnessGoal(current, task.title, body.text, speaker), materials, workingMemory: { enabled: true }, ...(preferredModel ? { preferredModel } : {}), ...(personalMemory ? { personalMemory } : {}), ...(channelMemory ? { channelMemory } : {}), ...(credentials ? { credentials } : {}) });
+        const request = requestSchema.parse({ ...options, ...(defaults.usable.length ? { allowedTools: [...(options.allowedTools as string[] | undefined ?? []), ...defaults.usable] } : {}), goal: harnessGoal(current, task.title, body.text, speaker), materials, workingMemory: { enabled: true }, ...(preferredModel ? { preferredModel } : {}), ...(personalMemory ? { personalMemory } : {}), ...(channelMemory ? { channelMemory } : {}), ...(credentials ? { credentials } : {}) });
         const runId = followupRunId(task.threadId, followupHash(message.id), scope);
         message.execution = { taskId: task.id, runId, ...(parent ? { parentRunId: parent.id } : {}), request, state: 'pending' };
         task.pendingMessageId = message.id;
@@ -1339,7 +1350,18 @@ export class ConversationService implements LifeThreadInbox {
     });
     const posted = updated.messages.find(message => message.keyHash === keyHash)!;
     if (posted.execution?.runId) onPlanned?.(posted.execution.runId);
-    return this.finish(id, posted.id, scope, actor);
+    const result = await this.finish(id, posted.id, scope, actor);
+    return defaults.down.length ? { ...result, response: `${result.response} Bot 电脑现在连不上，这次没带 ${defaults.down.join('、')}。` } : result;
+  }
+  private async defaultToolsFor(wanted: string[], chosen: string[], scope: Ownership): Promise<{ usable: string[]; down: string[] }> {
+    // One the person chose themselves stays theirs: it is asked for as before, and refused out loud if it cannot run.
+    const missing = wanted.filter(id => !chosen.some(ref => ref.split('@')[0] === id));
+    if (!missing.length || !this.usableDefaultTools) return { usable: [], down: [] };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<{ usable: string[]; down: string[] }>(resolve => { timer = setTimeout(() => resolve({ usable: [], down: missing }), DEFAULT_TOOLS_WAIT_MS); });
+    try { return await Promise.race([this.usableDefaultTools(missing, scope), late]); }
+    catch { return { usable: [], down: missing }; }
+    finally { clearTimeout(timer); }
   }
 
   /** The person's life thread, created on first use by a channel or a routine. */

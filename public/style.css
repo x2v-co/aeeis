@@ -1840,6 +1840,8 @@ body.gb.conversation-mode #conversation-status:empty, body.gb.conversation-mode 
 .memory-form-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .memory-check { display: inline-flex; gap: 4px; align-items: center; font-weight: 400; white-space: nowrap; }
 .memory-form-row > select, .memory-form-row > input, .memory-check input { width: auto; flex: 0 1 auto; margin: 0; }
+.own-bot-tools { white-space: normal; margin: 6px 0; }
+.own-bot-tools[hidden] { display: none; }
 .memory-row { grid-template-columns: 1fr; }
 .memory-row .memory-text { font-weight: 500; white-space: pre-wrap; overflow-wrap: anywhere; }
 .memory-row .member-actions { grid-column: 1; }
