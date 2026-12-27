@@ -32,3 +32,6 @@ textarea { display: block; width: 100%; resize: vertical; border: 1px solid var(
 #channelEditor label { display: block; margin: 10px 0; }
 #channelEditor input, #channelEditor select { width: 100%; box-sizing: border-box; }
 #channelManagement button { margin-right: 8px; }
+.action-detail { max-width: 1000px; margin: 12px 0; padding: 4px 16px; border: 1px solid var(--line, #ddd); border-radius: 8px; overflow-wrap: anywhere; }
+.action-detail pre { margin: 6px 0; padding: 8px 10px; max-height: 40dvh; overflow-y: auto; white-space: pre-wrap; background: var(--surface-soft, #f2f2ee); border-radius: 6px; }
+.action-detail li { margin: 8px 0; }
