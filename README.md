@@ -218,7 +218,7 @@ node scripts/fetch-run.mjs "$AEEIS_BASE_URL/share/<share-token>"
 
 本地工具可随 AEEIS 主进程启动，不需要另起 4398 服务。复制 `local-tools.example.json`，在 `.env` 中设置 `AEEIS_LOCAL_TOOLS_CONFIG=local-tools.example.json`，启动 Colima（macOS）或本机 Linux Docker Engine，运行 `npm run sandbox:up` 检查引擎，再运行 `npm run sandbox:build` 构建 Linux 工作镜像，最后运行 `npm run dev`。构建上下文仅为 `sandbox/`，不会发送项目或 `.env`。也可以指向自己保存的 JSON 配置。配置路径相对启动目录，JSON 内的 `workspaceRoot`、`stateDirectory` 相对该 JSON 文件；修改后重启生效。`npm start` 的环境变量仍由部署者显式提供。
 
-`GET /api/tools` 返回已连接工具、输入格式和 `defaultAllowedTools`。前端在连接时自动填入默认工具，可以在“更多设置 → 运行边界”调整，清空表示本次运行禁用外部工具。API 创建 Run 时仍显式传入 `allowedTools`，避免改变既有客户端的授权语义。每次 Run 冻结所选工具和配置指纹；配置改变后需创建新 Run。
+`GET /api/tools` 返回已连接工具、输入格式和 `defaultAllowedTools`。前端在连接时自动填入默认工具，可以在“更多设置 → 运行边界”调整，清空表示本次运行禁用外部工具。和自己的 Bot 对话时，页面另外带上 `browser`（消息里的 `defaultTools`，可在同一处关掉）：Bot 电脑连不上时服务端把它去掉，对话照常进行；例程、借用的 Bot、内置 Bot 和工作授权不受影响。API 创建 Run 时仍显式传入 `allowedTools`，避免改变既有客户端的授权语义。每次 Run 冻结所选工具和配置指纹；配置改变后需创建新 Run。
 
 文件和命令都在 `workspaceRoot/<runId>/` 对应的持久 Linux 容器里运行。容器不挂载宿主机目录、`.env` 或 Docker socket；Run 之间使用不同容器和专用网络。容器默认 2 CPU、1 GiB 内存、256 个进程，网络为 bridge，端口只发布到宿主机 `127.0.0.1`。可在 `sandbox` 配置中把 `network` 改成 `none`、调整资源和端口，以及设置空闲回收和最长存活时间。
 

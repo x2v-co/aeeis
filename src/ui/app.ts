@@ -4751,7 +4751,8 @@ function profileBotSections(botId: string, bot: RosterBot | undefined): ProfileS
   }
   if (bot) {
     const tools = element('div');
-    tools.append(element('p', defaultTools.length ? `默认可用：${defaultTools.join('、')}` : '运行配置里没有默认工具。'));
+    const browser = owned && offeredTools.includes('browser') && $<HTMLInputElement>('own-bot-browser')?.checked ? ['browser'] : [];
+    tools.append(element('p', defaultTools.length || browser.length ? `默认可用：${[...new Set([...defaultTools, ...browser])].join('、')}` : '运行配置里没有默认工具。'));
     const routineTools = element('p', '', 'muted');
     tools.append(routineTools);
     sections.push({ key: 'tools', title: '工具', body: tools });
@@ -8399,7 +8400,7 @@ async function sendConversation(intent: 'discuss' | 'execute', retry = false, se
       : { text, expectedRevision: conversation.revision,
         ...(lifeSpeaker ? { speaker: lifeSpeaker } : {}),
         ...(target === '__new' ? { newTask: { title: $<HTMLInputElement>('conversation-task-title').value.trim() } } : autoTitle.length >= 2 && intent === 'execute' ? { newTask: { title: autoTitle } } : { ...(target ? { taskIds: [target] } : intent === 'execute' && !conversationReplyId && focusTaskId ? { taskIds: [focusTaskId] } : {}), ...(conversationReplyId ? { replyTo: conversationReplyId } : {}) }),
-        focus: autoTitle.length >= 2 && intent === 'execute' ? 'switch' : $<HTMLSelectElement>('conversation-focus-effect').value, intent, ...(intent === 'execute' ? { ...(currentTaskKind() ? { taskKind: currentTaskKind() } : {}), runOptions: runOptions(true, conversationExecutionGoal(), onceToolsHere()) } : {}) };
+        focus: autoTitle.length >= 2 && intent === 'execute' ? 'switch' : $<HTMLSelectElement>('conversation-focus-effect').value, intent, ...(intent === 'execute' ? { ...(currentTaskKind() ? { taskKind: currentTaskKind() } : {}), runOptions: runOptions(true, conversationExecutionGoal(), onceToolsHere()), ...(ownBotTools().length ? { defaultTools: ownBotTools() } : {}) } : {}) };
     if (!body.text) return;
     conversationAttempt = { conversationId: conversation.id, scope: conversationScope, key: crypto.randomUUID(), body: JSON.stringify(body) };
     saveConversationAttempt();
@@ -8466,6 +8467,10 @@ for (const id of ['execution-review', 'model-budget-usd', 'model-budget-tokens',
   $(id)?.addEventListener('input', () => syncEntryDefaults());
   $(id)?.addEventListener('change', () => syncEntryDefaults());
 }
+$('own-bot-browser')?.addEventListener('change', () => {
+  if ($<HTMLInputElement>('own-bot-browser').checked) localStorage.removeItem('aeeis.own-bot-browser'); else localStorage.setItem('aeeis.own-bot-browser', 'off');
+  updateConversationControls(); syncEntryDefaults();
+});
 $('entry-defaults-edit')?.addEventListener('click', () => {
   setDetailsMode(true, { reveal: true });
   revealSetting('run-options');
@@ -11007,7 +11012,7 @@ function currentPlanningDecision(goal = conversationExecutionGoal(), extraTools 
   return planningDecision({
     goal,
     ...(builtinSkill ? { builtinSkill } : {}),
-    allowedTools: [...listedIds('allowed-tools'), ...extraTools],
+    allowedTools: [...listedIds('allowed-tools'), ...extraTools, ...ownBotTools()],
     allowedAgents: listedIds('allowed-agents'),
     ...(externalBudgetPresent() ? { externalBudget: { calls: 1 } } : {}),
   });
@@ -11024,6 +11029,17 @@ let groupCredentials: { roomId: string; agent: string; at: number; list: Credent
 let onceTools: { conversationId: string; tools: string[] } | undefined;
 function onceToolsHere(): string[] {
   return conversation && onceTools?.conversationId === conversation.id && rosterView() === 'bot' && !selectedWorkGrant() ? onceTools.tools : [];
+}
+/**
+ * One's own Bots get the browser on every task unless it was turned off in Settings. It is sent apart from the chosen
+ * tools: the server leaves it out while the Bot computer is down, where a chosen tool would refuse the message.
+ * A cleared tool list still means no outside tools at all.
+ */
+function ownBotTools(): string[] {
+  const listed = listedIds('allowed-tools');
+  return offeredTools.includes('browser') && $<HTMLInputElement>('own-bot-browser')?.checked && rosterView() === 'bot' && conversation && !conversation.botOwner && !selectedWorkGrant()
+    && ownedBotRecords.some(bot => bot.id === lifeAgent(conversation)) && (listed.length || !defaultTools.length)
+    && ![...listed, ...onceToolsHere()].some(tool => tool.split('@')[0] === 'browser') ? ['browser'] : [];
 }
 /** Read when the person starts on a message, at most once a minute: a key may have been added in another window. */
 function readSavedCredentials(): void {
@@ -11075,7 +11091,7 @@ function missingCredentialTools(text: string): { tool: string; why: string }[] {
   const agent = lifeAgent(conversation);
   // The vault is for the person's own Bots, not the built-in ones.
   if (!ownedBotRecords.some(bot => bot.id === agent)) return [];
-  const given = new Set(listedIds('allowed-tools').map(tool => tool.split('@')[0]));
+  const given = new Set([...listedIds('allowed-tools'), ...ownBotTools()].map(tool => tool.split('@')[0]));
   const said = text.toLowerCase();
   const found = new Map<string, string>();
   for (const credential of usableCredentials()) {
@@ -11162,8 +11178,8 @@ function entryDefaultsText(): string {
   const tokens = $<HTMLInputElement>('model-budget-tokens')?.value.trim();
   parts.push(money ? `金额上限 $${money}` : '不设金额上限');
   if (tokens) parts.push(`${Number(tokens).toLocaleString()} tokens 上限`);
-  const tools = $<HTMLInputElement>('allowed-tools') ? [...listedIds('allowed-tools'), ...onceToolsHere()] : [];
-  parts.push(!tools.length ? '不调用工具' : tools.length <= 2 ? `工具：${tools.join('、')}` : `工具：${tools.slice(0, 2).join('、')} 等 ${tools.length} 个`);
+  const tools = $<HTMLInputElement>('allowed-tools') ? [...listedIds('allowed-tools'), ...onceToolsHere(), ...ownBotTools()] : [];
+  parts.push(!tools.length ? '不调用工具' : tools.length <= 3 ? `工具：${tools.join('、')}` : `工具：${tools.slice(0, 2).join('、')} 等 ${tools.length} 个`);
   const privacy = $<HTMLSelectElement>('privacy');
   if (privacy) parts.push(`隐私：${privacy.selectedOptions[0]?.textContent ?? privacy.value}`);
   return `默认：${parts.join(' · ')}${acceptanceNote()}`;
@@ -12857,6 +12873,8 @@ async function startUp(): Promise<void> {
       const toolCatalog = await api<{ tools: { id: string }[]; defaultAllowedTools: string[] }>('/tools');
       defaultTools = Array.isArray(toolCatalog.defaultAllowedTools) ? toolCatalog.defaultAllowedTools : [];
       offeredTools = Array.isArray(toolCatalog.tools) ? toolCatalog.tools.map(tool => tool.id) : [];
+      const ownBrowser = $<HTMLInputElement>('own-bot-browser');
+      if (ownBrowser) { ownBrowser.checked = localStorage.getItem('aeeis.own-bot-browser') !== 'off'; ownBrowser.parentElement!.hidden = !offeredTools.includes('browser'); }
       const allowedTools = $<HTMLInputElement>('allowed-tools');
       if (!allowedTools.dataset.initialized) {
         if (!allowedTools.value.trim()) allowedTools.value = toolCatalog.defaultAllowedTools.join(', ');

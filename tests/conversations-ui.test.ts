@@ -931,12 +931,12 @@ describe('single-entry conversation workbench', () => {
     expect(line()).toContain('每份计划都要你批准');
     fill('model-budget-usd', '2'); el('model-budget-usd').dispatchEvent(new dom.window.Event('input', { bubbles: true }));
     fill('model-budget-tokens', '50000');
-    fill('allowed-tools', 'read, write, grep');
+    fill('allowed-tools', 'read, write, grep, glob');
     fill('privacy', 'confidential');
-    expect(line()).toBe('默认：每份计划都要你批准 · 金额上限 $2 · 50,000 tokens 上限 · 工具：read、write 等 3 个 · 隐私：机密');
+    expect(line()).toBe('默认：每份计划都要你批准 · 金额上限 $2 · 50,000 tokens 上限 · 工具：read、write 等 4 个 · 隐私：机密');
     fill('conversation-text', '按默认做'); submit();
     await vi.waitFor(() => expect(messagePosts(h)).toHaveLength(1));
-    expect(messagePosts(h)[0]?.body.runOptions).toMatchObject({ executionReview: 'required', modelBudget: { tokens: 50000, moneyUsd: 2 }, allowedTools: ['read', 'write', 'grep'], privacy: 'confidential' });
+    expect(messagePosts(h)[0]?.body.runOptions).toMatchObject({ executionReview: 'required', modelBudget: { tokens: 50000, moneyUsd: 2 }, allowedTools: ['read', 'write', 'grep', 'glob'], privacy: 'confidential' });
     el('entry-defaults-edit').click();
     await vi.waitFor(() => expect(el('conversation-status').textContent).toContain('系统回执'));
     expect(doc().body.classList.contains('computer-open')).toBe(true);

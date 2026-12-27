@@ -1157,6 +1157,7 @@
 <label for="allowed-tools">允许使用的 Tool</label>
 <input id="allowed-tools" maxlength="2000" placeholder="例如：read, write, glob, grep, python">
 <p id="tool-config-summary" class="muted">多个 Tool 用逗号分隔。只会冻结本次明确批准的版本；留空表示禁止外部 Tool。web-fetch 只读取网页，不会发送消息或修改外部系统。</p>
+<label class="memory-check own-bot-tools" hidden><input id="own-bot-browser" type="checkbox" checked> 我自己的 Bot 每次都带上 browser（能打开网页、填表）</label>
 <label for="allowed-agents">可选：允许委托的 Agent</label>
 <input id="allowed-agents" maxlength="2000" placeholder="例如：agent.research, agent.review">
 <p class="muted">只填写已批准的 Agent ID，多个 ID 用逗号分隔。</p>

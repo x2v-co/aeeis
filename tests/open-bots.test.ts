@@ -61,7 +61,7 @@ async function fixture() {
     { email: 'carol@a.test', principalId: 'carol', tenantId: 'team-a' }, { email: 'dan@b.test', principalId: 'dan', tenantId: 'team-b' },
   ]);
   const app = buildApp({ repository: runs, conversationStore: aggregates, botDialogues: new InMemoryBotDialogueStore(), taskBoardControls: new InMemoryTaskBoardStore(), domain, sessionEvents: events, ownedBots: bots, engine, tools,
-    machineTools: ['shell'], openBotUsage: usage, tenantMembers, routines: new InMemoryRoutineStore(),
+    machineTools: ['shell', 'browser'], openBotUsage: usage, tenantMembers, routines: new InMemoryRoutineStore(),
     dispatcher: { notify: async () => undefined, close: async () => undefined }, principalTokens: {
       alice: { id: 'alice', tenantId: 'team-a', roles: ['owner'] }, bob: { id: 'bob', tenantId: 'team-a', roles: ['owner'] }, carol: { id: 'carol', tenantId: 'team-a', roles: ['owner'] },
       dan: { id: 'dan', tenantId: 'team-b', roles: ['owner'] }, bobElsewhere: { id: 'bob', tenantId: 'team-b', roles: ['owner'] },
@@ -207,7 +207,7 @@ describe('someone else\'s chat with an opened Bot (§4, §5)', () => {
     const f = await fixture();
     await f.open('alice', { tools: ['web-search', 'mail-send'], confirmWrite: true });
     const binding = await f.chat('bob');
-    const sent = await f.say('bob', binding, { text: '查一下', newTask: { title: '查资料' }, intent: 'execute', runOptions: { allowedTools: ['web-search@1', 'web-fetch@1', 'shell@3', 'lookup-x@1'], executionReview: 'yolo', brainScope: 'owner-brain', memoryQuery: 'alice', allowedAgents: ['agent_x'] } });
+    const sent = await f.say('bob', binding, { text: '查一下', newTask: { title: '查资料' }, intent: 'execute', defaultTools: ['browser'], runOptions: { allowedTools: ['web-search@1', 'web-fetch@1', 'shell@3', 'lookup-x@1'], executionReview: 'yolo', brainScope: 'owner-brain', memoryQuery: 'alice', allowedAgents: ['agent_x'] } });
     expect(sent.statusCode, sent.body).toBe(202);
     const runId = sent.json().runId as string;
     const run = await f.runs.get(runId, bob);
