@@ -288,6 +288,73 @@
     if (runId) await showRun(runId);
     else panel.append(element('p', '这件事还没有 Run。'));
   }
+  /** Characters that show as nothing, or reorder the text around them, are written out: the owner approves what is really sent. */
+  function plainly(value) {
+    return String(value).replace(/[\u0000-\u0009\u000B-\u001F\u007F-\u009F\u00AD\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u2028-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\u{E0000}-\u{E0FFF}]/gu,
+      char => `[U+${char.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}]`);
+  }
+  /** What the page itself calls a field or button: from the last time this Run read that same page. A selector like `button >> nth=5` says little. */
+  function labelsSeen(run, input) {
+    const labels = new Map();
+    for (const step of run.steps || []) for (const seen of step.observations || []) {
+      if (seen.tool !== 'browser') continue;
+      let asked; try { asked = JSON.parse(seen.argument); } catch { continue; }
+      if (asked?.url !== input.url || asked?.session !== input.session) continue;
+      const form = seen.result?.output?.form;
+      for (const line of Array.isArray(form) ? form : []) {
+        const [selector, , label] = String(line).split(' | ');
+        if (label?.trim()) labels.set(selector, label.trim());
+      }
+    }
+    return labels;
+  }
+  const HUMAN_STEPS = { captcha: '人机验证', sms: '短信验证码', app_confirm: 'App 里确认', email: '邮件验证', other: '其他' };
+  /** One browser step: what it does, and the exact text it types or chooses. A step this page does not know is shown as it is. */
+  function browserStep(step, labels) {
+    const where = selector => `${plainly(selector)}${labels.has(selector) ? `（页面上写着「${plainly(labels.get(selector))}」）` : ''}`;
+    switch (step.action) {
+      case 'type': return [`在 ${where(step.selector)} 里填：`, step.text === '' ? '（清空）' : step.text];
+      case 'click': return [`点击 ${where(step.selector)}`];
+      case 'select': return [`在 ${where(step.selector)} 里选：`, [step.option].flat().join('\n')];
+      case 'check': return [`${step.checked === false ? '取消勾选' : '勾选'} ${where(step.selector)}`];
+      case 'press': return [`按键 ${plainly(step.key)}`];
+      case 'wait': return [`等待${step.selector ? ` ${where(step.selector)} 出现` : ''}${step.ms === undefined ? '' : ` ${step.ms} 毫秒`}`];
+      case 'fill_credential': return [`在 ${where(step.selector)} 里填存下的${{ username: '用户名', password: '密码', totp: '动态验证码' }[step.field] || step.field}（内容不会显示）`];
+      case 'sign_in': return ['用存下的登录信息登录'];
+      case 'ask_human': return [`请人处理：${HUMAN_STEPS[step.kind] || plainly(step.kind)}`, ...(step.reason ? [step.reason] : [])];
+      default: return ['其他步骤：', JSON.stringify(step, null, 2)];
+    }
+  }
+  /** The one call waiting for a yes: where it goes and what it types or clicks, then why it is asked. */
+  function actionNode(run) {
+    const action = run.actionApproval, box = element('section', undefined, 'action-detail');
+    box.setAttribute('aria-label', '等你批准的动作');
+    const exact = text => element('pre', plainly(text));
+    const call = action.kind === 'agent' ? run.pendingDelegation : run.pendingTool;
+    box.append(element('h3', '这次要做什么'));
+    // The yes goes to the call with this key: never describe another one.
+    if (!call || call.idempotencyKey !== action.idempotencyKey) box.append(element('p', `${action.ref}：读不到这次动作的具体内容，请到主页核对后再决定。`));
+    else if (action.kind === 'agent') box.append(element('p', `交给外部代理 ${call.agentId}：`), exact(typeof call.taskBrief === 'string' ? call.taskBrief : JSON.stringify(call.taskBrief ?? {}, null, 2)));
+    else if (call.toolId === 'browser' && call.input && typeof call.input === 'object') {
+      const input = call.input, steps = Array.isArray(input.steps) ? input.steps : [], labels = labelsSeen(run, input);
+      box.append(element('p', input.url ? '用浏览器打开：' : '在这个登录已打开的页面上继续：'));
+      if (input.url) box.append(exact(input.url));
+      if (input.session) box.append(element('p', input.session === 'new' ? '用一个新的登录浏览器（注册账号）' : `用存下的登录 ${plainly(input.session)}`));
+      if (steps.length) {
+        const list = element('ol');
+        for (const step of steps) {
+          const [what, text] = browserStep(step, labels), item = element('li', what);
+          if (text !== undefined) item.append(exact(text));
+          list.append(item);
+        }
+        box.append(list);
+      } else box.append(element('p', '只打开看，不填写、不点击。'));
+    } else box.append(element('p', `调用工具 ${call.toolId}：`), exact(typeof call.input === 'string' ? call.input : JSON.stringify(call.input ?? {}, null, 2)));
+    const why = String(action.reason || action.ref).replace(/^\S+ is not read-only and is not on the owner's allow list/, '这个动作不是只读的，也不在你的允许清单里');
+    const reason = element('p', `为什么要问：${why}`, 'muted'); reason.style.whiteSpace = 'pre-line';
+    box.append(reason);
+    return box;
+  }
   async function showRun(runId) {
     const run = await api(`/runs/${encodeURIComponent(runId)}`), panel = $('taskDetail');
     if (panel.dataset.run !== runId) return;
@@ -300,7 +367,7 @@
     const command = async (action, body) => { await api(`/runs/${encodeURIComponent(run.id)}/${action}`, body); await refresh(); await showRun(run.id); };
     if (run.canEdit !== false && run.status === 'needs_approval') {
       if (run.actionApproval?.status === 'pending') {
-        panel.append(element('p', run.actionApproval.reason || run.actionApproval.ref));
+        panel.append(actionNode(run));
         for (const [label, decision] of [['批准一次', 'once'], ['拒绝动作', 'deny']]) panel.append(button(label, () => command('approve-action', { idempotencyKey: run.actionApproval.idempotencyKey, decision })));
       } else if (plan) {
         panel.append(button('批准并执行', () => command('approve', { planVersion: plan.version, planHash: plan.hash })), button('拒绝 / 取消', () => command('cancel', { reason: '主人在工作室拒绝计划' })));

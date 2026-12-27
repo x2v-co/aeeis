@@ -132,6 +132,69 @@ describe('multi-bot professional API view', () => {
 
 });
 
+describe('the action waiting for a yes', () => {
+  const key = 'call-1';
+  async function shown(change: (run: any) => void, check: (detail: Element, b: Awaited<ReturnType<typeof browser>>, runId: string, f: Awaited<ReturnType<typeof dialogueFixture>>) => Promise<void> | void) {
+    const f = await dialogueFixture(); const binding = await f.ensure();
+    const before = await f.conversations.get(binding.conversationId, dialogueScope);
+    const sent = await f.request(`/conversations/${binding.conversationId}/messages`, { text: '填一下表单', intent: 'execute', newTask: { title: '填表任务' }, runOptions: { executionReview: 'required' }, expectedRevision: before.revision }, 'action-fixture');
+    expect(sent.statusCode, sent.body).toBe(202);
+    const run = (await f.runs.list(dialogueScope))[0]!; await f.engine.advance(run.id);
+    await f.runs.mutate(run.id, current => {
+      current.status = 'needs_approval';
+      current.actionApproval = { status: 'pending', kind: 'tool', ref: 'browser@3', taskId: 'work', idempotencyKey: key, inputHash: 'hash', reason: "browser@3 is not read-only and is not on the owner's allow list", requestedAt: '2026-12-27T00:00:00.000Z' };
+      change(current);
+    });
+    const b = await browser(f);
+    try {
+      await waitFor(() => Boolean(b.doc.querySelector(`[data-bot="${f.bot.id}"]`))); b.doc.querySelector<HTMLButtonElement>(`[data-bot="${f.bot.id}"]`)!.click();
+      await waitFor(() => !b.doc.querySelector<HTMLButtonElement>('#openBoard')!.disabled); b.doc.querySelector<HTMLButtonElement>('#openBoard')!.click();
+      await waitFor(() => Boolean(b.doc.querySelector('[data-task]'))); b.doc.querySelector<HTMLButtonElement>('[data-task]')!.click();
+      await waitFor(() => Boolean(b.doc.querySelector('.action-detail')));
+      await check(b.doc.querySelector('.action-detail')!, b, run.id, f);
+    } finally { b.dom.window.close(); await f.close(); }
+  }
+  const call = (input: unknown, toolId = 'browser', idempotencyKey = key) => ({ toolId, toolVersion: '3', taskId: 'work', input, idempotencyKey, requestedAt: '2026-12-27T00:00:00.000Z' });
+
+  it('names the address, what is typed and clicked, and still asks for this one call', async () => {
+    const url = 'https://example.com/form';
+    await shown(run => {
+      run.steps[0].observations.push({ tool: 'browser', argument: JSON.stringify({ url }), result: { output: { form: ['#in | textarea | 粘贴内容 | empty', 'button >> nth=5 | button | 提交订单'] } } });
+      run.pendingTool = call({ url, steps: [{ action: 'type', selector: '#in', text: '第一行\n<b>a1</b>\u202Eb2' }, { action: 'select', selector: '#size', option: ['大', '中'] }, { action: 'check', selector: '#agree', checked: false }, { action: 'click', selector: 'button >> nth=5' }, { action: 'fly', to: '月球' }] });
+    }, async (detail, b, runId, f) => {
+      expect(detail.querySelector('pre')!.textContent).toBe(url);
+      const steps = [...detail.querySelectorAll('li')].map(item => item.textContent);
+      expect(steps).toEqual(['在 #in（页面上写着「粘贴内容」） 里填：第一行\n<b>a1</b>[U+202E]b2', '在 #size 里选：大\n中', '取消勾选 #agree', '点击 button >> nth=5（页面上写着「提交订单」）', expect.stringContaining('月球')]);
+      expect(detail.querySelector('b')).toBeNull();
+      expect(detail.textContent).toContain('为什么要问：这个动作不是只读的，也不在你的允许清单里'); expect(detail.textContent).not.toContain('read-only');
+      const once = [...b.doc.querySelectorAll<HTMLButtonElement>('#taskDetail button')].find(node => node.textContent === '批准一次')!;
+      await waitFor(() => !b.doc.querySelector<HTMLButtonElement>('#refresh')!.disabled); once.click();
+      await waitFor(() => b.requests.some(request => request.path === `/api/runs/${runId}/approve-action`));
+      expect(JSON.parse(b.requests.find(request => request.path.endsWith('/approve-action'))!.body)).toEqual({ idempotencyKey: key, decision: 'once' });
+      await waitFor(() => !b.doc.querySelector('.action-detail'));
+      expect((await f.runs.get(runId, dialogueScope)).actionApproval).toMatchObject({ status: 'approved', decision: 'once' });
+    });
+  });
+  it('says so when a call only looks at a page, and does not borrow labels from another page', async () => {
+    await shown(run => { run.pendingTool = call({ url: 'https://example.com/' }); }, detail => { expect(detail.textContent).toContain('只打开看，不填写、不点击。'); });
+    await shown(run => {
+      run.steps[0].observations.push({ tool: 'browser', argument: JSON.stringify({ url: 'https://other.example/' }), result: { output: { form: ['#go | button | 取消'] } } });
+      run.pendingTool = call({ url: 'https://example.com/', steps: [{ action: 'click', selector: '#go' }] });
+    }, detail => { expect(detail.querySelector('li')!.textContent).toBe('点击 #go'); });
+  });
+  it('shows a saved login without its values, and any other tool as it will be called', async () => {
+    await shown(run => { run.pendingTool = call({ session: 'cred_1', steps: [{ action: 'fill_credential', field: 'password', selector: '#pw' }] }); }, detail => {
+      expect(detail.textContent).toContain('用存下的登录 cred_1'); expect(detail.querySelector('li')!.textContent).toBe('在 #pw 里填存下的密码（内容不会显示）');
+    });
+    await shown(run => { run.pendingTool = call({ command: 'rm notes.txt' }, 'shell'); }, detail => { expect(detail.textContent).toContain('调用工具 shell'); expect(detail.textContent).toContain('rm notes.txt'); });
+  });
+  it('never describes a different call than the one the yes is for', async () => {
+    await shown(run => { run.pendingTool = call({ url: 'https://wrong.example/' }, 'browser', 'another-call'); }, detail => {
+      expect(detail.textContent).toContain('读不到这次动作的具体内容'); expect(detail.textContent).not.toContain('wrong.example');
+    });
+  });
+});
+
 describe('professional channel management', () => {
   it('creates, detects stale edits, renames, archives and restores the exact Room shared with the homepage', async () => {
     const f = await dialogueFixture(), b = await browser(f);
