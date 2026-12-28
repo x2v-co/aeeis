@@ -330,7 +330,7 @@
       default: return ['其他步骤：', JSON.stringify(step, null, 2)];
     }
   }
-  /** The one call waiting for a yes: where it goes and what it types or clicks, then why it is asked. */
+  /** The one call waiting for a yes: where it goes and what it types or clicks, then why it is asked. The homepage's copy is `src/ui/pending-call.ts`: change the two together. */
   function actionNode(run) {
     const action = run.actionApproval, box = element('section', undefined, 'action-detail');
     box.setAttribute('aria-label', '等你批准的动作');
