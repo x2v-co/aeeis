@@ -1683,6 +1683,43 @@ describe('single-entry conversation routing', () => {
     await f.repository.mutate(runId, run => { run.status = 'failed'; run.error = 'failed again'; });
     expect(await presence()).toMatchObject({ state: 'blocked', label: '卡住' });
   });
+  it('ends a task that was only discussed, and brings it back when it is talked about, focused or run', async () => {
+    const f = await fixture();
+    const release = (await f.app.inject({ method: 'POST', url: '/api/conversations', headers: f.headers, payload: { title: '发布', agentId: 'bot_release01' } })).json();
+    await f.addTask(release.id, '发布口径');
+    const taskId = (await f.fresh(release.id)).tasks[0].id as string;
+    const task = async () => (await f.fresh(release.id)).tasks[0];
+    const count = async () => (await f.app.inject({ method: 'GET', url: '/api/conversations', headers: f.headers })).json().find((item: { id: string }) => item.id === release.id).taskCount;
+    const end = async (revision?: number) => f.app.inject({ method: 'POST', url: `/api/conversations/${release.id}/tasks/${taskId}/put-down`, headers: f.headers, payload: { expectedRevision: revision ?? (await f.fresh(release.id)).revision } });
+    const say = async (key: string, body: Record<string, unknown>) => f.app.inject({ method: 'POST', url: `/api/conversations/${release.id}/messages`, headers: { ...f.headers, 'idempotency-key': key }, payload: { expectedRevision: (await f.fresh(release.id)).revision, intent: 'discuss', ...body } });
+    expect((await end((await f.fresh(release.id)).revision - 1)).statusCode).toBe(409);
+    expect(await count()).toBe(1);
+    const ended = await end();
+    expect(ended.statusCode, ended.body).toBe(200);
+    expect(ended.json().tasks[0]).toMatchObject({ status: 'discussion', putDown: true });
+    expect(ended.json().tasks[0]).not.toHaveProperty('endedAt');
+    // The next message must not fall into it through the focus.
+    expect(ended.json()).not.toHaveProperty('focusTaskId');
+    expect(await count()).toBe(0);
+    const general = await say('end-general', { text: '早上好' });
+    expect(general.statusCode, general.body).toBeLessThan(300);
+    expect(await task()).toMatchObject({ putDown: true });
+    const again = await say('end-again', { text: '还有一点要补', taskIds: [taskId] });
+    expect(again.statusCode, again.body).toBeLessThan(300);
+    expect(await task()).not.toHaveProperty('putDown');
+    expect(await count()).toBe(1);
+    expect((await end()).statusCode).toBe(200);
+    const focus = await f.app.inject({ method: 'POST', url: `/api/conversations/${release.id}/focus`, headers: f.headers, payload: { taskId, expectedRevision: (await f.fresh(release.id)).revision } });
+    expect(focus.statusCode, focus.body).toBe(200);
+    expect(await task()).not.toHaveProperty('putDown');
+    expect((await end()).statusCode).toBe(200);
+    const run = await say('end-run', { text: '现在做', taskIds: [taskId], intent: 'execute' });
+    expect(run.statusCode, run.body).toBeLessThan(300);
+    expect((await task()).latestRunId).toBeTruthy();
+    expect(await task()).not.toHaveProperty('putDown');
+    // Once it runs it is cancelled, not ended.
+    expect((await end()).statusCode).toBe(409);
+  });
   it('does not expose the internal put-down mark when the Run cannot be read', async () => {
     const f = await fixture();
     const release = (await f.app.inject({ method: 'POST', url: '/api/conversations', headers: f.headers, payload: { title: '发布', agentId: 'bot_release01' } })).json();

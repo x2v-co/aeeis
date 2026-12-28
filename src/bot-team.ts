@@ -431,7 +431,7 @@ export class BotTeam {
     const to = await this.named(handoff.to, scope);
     if (!to || to.id === from.id || to.autonomy === 'quiet') return;
     const chat = await this.options.conversations.handoffChat(actions.conversationId, scope);
-    const open = chat.tasks.filter(task => task.handoff?.state !== 'accepted');
+    const open = chat.tasks.filter(task => task.handoff?.state !== 'accepted' && !task.endedAt);
     // A named task is that task, or a new one by that name; only an unnamed handoff means the focus or the only task.
     let taskId = handoff.task
       ? open.find(task => sameName(task.title, handoff.task!))?.id
