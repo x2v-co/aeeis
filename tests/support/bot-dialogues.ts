@@ -13,6 +13,7 @@ import { InMemoryRunRepository } from '../../src/adapters/in-memory-run-reposito
 import { InMemoryOwnedBotStore, JsonOwnedBotStore } from '../../src/owned-bots.js';
 import { AeeisService } from '../../src/application/aeeis-service.js';
 import { buildApp } from '../../src/runtime/http.js';
+import type { ToolGateway } from '../../src/integrations.js';
 import { AgentEngine } from '../../src/runtime/engine.js';
 import { ConversationService } from '../../src/application/conversation-service.js';
 import { ThreadService } from '../../src/application/thread-service.js';
@@ -20,7 +21,7 @@ import { BotDialogueService } from '../../src/application/bot-dialogue-service.j
 
 export const dialogueScope = { owner: 'alice', tenantId: 'team-a' };
 export const dialogueHeaders = { authorization: 'Bearer alice' };
-export async function dialogueFixture(options: { file?: string; url?: string; storage?: BotDialogueStore; replies?: boolean; reply?: () => Promise<unknown>; model?: (request: { system: string; input: any }) => unknown } = {}) {
+export async function dialogueFixture(options: { file?: string; url?: string; storage?: BotDialogueStore; replies?: boolean; reply?: () => Promise<unknown>; model?: (request: { system: string; input: any }) => unknown; tools?: ToolGateway } = {}) {
   const boardControls = options.url ? new PostgresTaskBoardStore(options.url) : options.file ? new FileTaskBoardStore(join(options.file,'board-relations.json')) : new InMemoryTaskBoardStore(); await boardControls.init();
   const storage = options.storage ?? (options.url ? new PostgresBotDialogueStore(options.url) : options.file ? new FileBotDialogueStore(join(options.file, 'dialogues.json')) : new InMemoryBotDialogueStore());
   const aggregates = options.url ? new PostgresConversationStore(options.url) : options.file ? new FileConversationStore(join(options.file, 'conversations')) : new InMemoryConversationStore();
@@ -35,13 +36,13 @@ export async function dialogueFixture(options: { file?: string; url?: string; st
   const runs = options.file ? new FileRunRepository(join(options.file, 'runs')) : new InMemoryRunRepository();
   if (runs instanceof FileRunRepository) await runs.init();
   const calls: unknown[] = [], notified: string[] = [];
-  const engine = new AgentEngine(runs, { pin: { model: 'dialogue-test', endpoint: 'http://localhost', promptVersion: 'fixture/1' }, complete: async request => {
+  const engine = new AgentEngine(runs, { ...(options.tools ? { tools: options.tools } : {}), model: { pin: { model: 'dialogue-test', endpoint: 'http://localhost', promptVersion: 'fixture/1' }, complete: async request => {
     calls.push(request);
     const scripted = options.model?.(request);
     if (scripted !== undefined) return { value: scripted };
     if (request.system.includes('只讨论，不执行')) return { value: options.reply ? await options.reply() : { reply: '这是服务端的真实回复。' } };
     return { value: { summary: '执行计划', nodes: [{ id: 'work', title: '核对', instruction: '核对公开资料', dependsOn: [] }] } };
-  } });
+  } } });
   const app = buildApp({ repository: runs, conversationStore: aggregates, botDialogues: storage, taskBoardControls: boardControls, domain, sessionEvents: events, ownedBots: bots, engine,
     dispatcher: { notify: async id => { notified.push(id); }, close: async () => undefined }, principalTokens: {
       alice: { id: 'alice', tenantId: 'team-a', roles: ['owner'] }, bob: { id: 'bob', tenantId: 'team-a', roles: ['owner'] }, elsewhere: { id: 'alice', tenantId: 'team-b', roles: ['owner'] }, viewer: { id: 'alice', tenantId: 'team-a', roles: ['agent'] },

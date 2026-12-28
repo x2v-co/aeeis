@@ -176,12 +176,17 @@
     }
     renderMessages(selected.direct && !selected.legacyReadOnly ? view.messages : view.items);
   }
+  /** Searching and reading pages, when this server gives tasks those by default, as on the homepage. Any other default tool is chosen there. */
+  async function webTools() {
+    const { defaultAllowedTools } = await api('/tools');
+    return (Array.isArray(defaultAllowedTools) ? defaultAllowedTools : []).filter(ref => ['web-search', 'web-fetch'].includes(ref.split('@')[0]));
+  }
   async function sendMessage() {
     const text = $('composerInput').value.trim(); if (!text || !selected) return;
     if (selected.direct) {
       const execute = $('intent').value === 'execute';
       pending = { path: `/rooms/${encodeURIComponent(selected.id)}/dialogue/messages`, key: crypto.randomUUID(),
-        body: { text, expectedRevision: view.revision, intent: execute ? 'execute' : 'discuss', ...(execute ? { newTask: { title: text.slice(0, 80).padEnd(2, '。') }, runOptions: { executionReview: 'required' }, defaultTools: ['browser'] } : { unassigned: true }) } };
+        body: { text, expectedRevision: view.revision, intent: execute ? 'execute' : 'discuss', ...(execute ? { newTask: { title: text.slice(0, 80).padEnd(2, '。') }, runOptions: { executionReview: 'required', allowedTools: await webTools() }, defaultTools: ['browser'] } : { unassigned: true }) } };
     } else {
       const goals = await api(`/rooms/${encodeURIComponent(selected.id)}/goals`);
       const goal = goals.find(item => item.status === 'active') || goals[0] || await api('/goals', { title: selected.title, roomId: selected.id });
