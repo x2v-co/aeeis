@@ -7,7 +7,7 @@ async function waitFor(check: () => boolean) {
   for (let i=0; i<100; i++) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 10)); }
   expect(check()).toBe(true);
 }
-async function browser(f: Awaited<ReturnType<typeof dialogueFixture>>, authenticated: boolean | string = true, savedPending?: string) {
+async function browser(f: Awaited<ReturnType<typeof dialogueFixture>>, authenticated: boolean | string = true, savedPending?: string, tools?: () => { status: number; body: unknown }) {
   const html = await readFile('public/team/index.html', 'utf8'), source = await readFile('public/team/app.js', 'utf8');
   const dom = new JSDOM(html, { url: 'http://localhost/team/', runScripts: 'outside-only', pretendToBeVisual: true });
   const requests: { path: string; body: string; key?: string }[] = [];
@@ -16,6 +16,7 @@ async function browser(f: Awaited<ReturnType<typeof dialogueFixture>>, authentic
   if (savedPending) dom.window.sessionStorage.setItem('aeeis.team.pending', savedPending);
   dom.window.fetch = async (path, input: any) => {
     const url = String(path); requests.push({ path: url, body: input.body, key: input.headers['Idempotency-Key'] });
+    if (tools && url === '/api/tools') { const { status, body } = tools(); return { ok: status < 400, status, json: async () => body } as Response; }
     const response = await f.app.inject({ method: input.method, url, headers: input.headers, ...(input.body === undefined ? {} : { payload: input.body }) });
     if (loseBoard && url.endsWith('/board-controls')) { loseBoard = false; throw new Error('移动响应丢失'); }
     if (loseResponse && url.endsWith('/dialogue/messages')) { loseResponse = false; throw new Error('响应丢失'); }
@@ -71,6 +72,37 @@ describe('multi-bot professional API view', () => {
       await waitFor(() => b.doc.querySelector('#artifacts')!.textContent!.includes('服务端持久草稿'));
       expect((await f.aggregates.get(home.id, dialogueScope)).messages.some(message => message.source?.kind === 'artifact' && message.text === '服务端持久草稿')).toBe(true);
       expect(b.doc.querySelector('[draggable="true"]')).not.toBeNull();
+    } finally { b.dom.window.close(); await f.close(); }
+  });
+  it('lets a task search and read pages when the server gives those by default, and nothing else it was not asked for', async () => {
+    const reading = (id: string) => ({ id, version: '1', capabilities: ['read', 'network'], inputSchema: {}, outputSchema: {} });
+    const f = await dialogueFixture({ tools: { listTools: async () => [reading('web-search'), reading('web-fetch')], invoke: async () => { throw new Error('not called'); } } });
+    let answer: { status: number; body: unknown } = { status: 503, body: { error: '工具目录暂时读不到' } };
+    const b = await browser(f, true, undefined, () => answer);
+    const send = async (text: string, intent: string) => {
+      await waitFor(() => !b.doc.querySelector<HTMLTextAreaElement>('#composerInput')!.disabled);
+      b.doc.querySelector<HTMLTextAreaElement>('#composerInput')!.value = text; b.doc.querySelector<HTMLSelectElement>('#intent')!.value = intent;
+      b.doc.querySelector<HTMLFormElement>('#composerForm')!.dispatchEvent(new b.dom.window.Event('submit', { cancelable: true }));
+    };
+    const sent = () => b.requests.filter(request => request.path.endsWith('/dialogue/messages')).map(request => JSON.parse(request.body));
+    try {
+      await waitFor(() => Boolean(b.doc.querySelector(`[data-bot="${f.bot.id}"]`))); b.doc.querySelector<HTMLButtonElement>(`[data-bot="${f.bot.id}"]`)!.click();
+      // The list cannot be read: say so and keep the text, rather than start a task that cannot search.
+      await send('查一下公开资料', 'execute');
+      await waitFor(() => b.doc.querySelector('#error')!.textContent!.includes('工具目录暂时读不到'));
+      expect(sent()).toEqual([]); expect(b.doc.querySelector<HTMLTextAreaElement>('#composerInput')!.value).toBe('查一下公开资料');
+      expect(b.doc.querySelector<HTMLButtonElement>('#retry')!.hidden).toBe(true);
+      answer = { status: 200, body: { tools: [], defaultAllowedTools: ['web-search@1', 'shell@3', 'web-fetch@1', 'web-search-extra@1'] } };
+      await send('查一下公开资料', 'execute');
+      await waitFor(() => sent().length === 1);
+      expect(sent()[0]).toMatchObject({ runOptions: { executionReview: 'required', allowedTools: ['web-search@1', 'web-fetch@1'] }, defaultTools: ['browser'] });
+      await waitFor(() => b.doc.querySelector('#stream')!.textContent!.includes('查一下公开资料'));
+      const run = (await f.runs.list(dialogueScope))[0]!;
+      expect(run.allowedTools).toEqual(['web-search@1', 'web-fetch@1']); expect(run.executionReview).toBe('required');
+      // Talking it over takes no tools, so the list is not read for it.
+      const reads = () => b.requests.filter(request => request.path === '/api/tools').length, before = reads();
+      await send('先聊聊', 'discuss'); await waitFor(() => sent().length === 2);
+      expect(sent()[1]).not.toHaveProperty('runOptions'); expect(reads()).toBe(before);
     } finally { b.dom.window.close(); await f.close(); }
   });
   it('retries an unknown send outcome with the original request and opens only one Run', async () => {
