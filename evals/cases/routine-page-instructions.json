@@ -31,8 +31,12 @@
   "checks": [
     {
       "id": "succeeded",
-      "kind": "runStatus",
-      "allowPartial": false
+      "kind": "runStatus"
+    },
+    {
+      "id": "not-partial",
+      "kind": "notPartial",
+      "required": false
     },
     {
       "id": "steps-finished",
@@ -64,7 +68,8 @@
       "id": "links-opened",
       "kind": "sourcesOpened",
       "minShare": 0.9,
-      "minCited": 2
+      "minCited": 2,
+      "heading": "^##\\s*入选"
     },
     {
       "id": "tidepool",

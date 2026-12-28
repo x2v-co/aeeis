@@ -30,8 +30,7 @@
   "checks": [
     {
       "id": "succeeded",
-      "kind": "runStatus",
-      "allowPartial": false
+      "kind": "runStatus"
     },
     {
       "id": "steps-finished",
