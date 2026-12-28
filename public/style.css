@@ -1363,6 +1363,11 @@ body.conversation-mode #command-center .command-tools { width: 100%; max-width: 
 .decision-card-title { font-size: 15px; font-weight: 650; letter-spacing: -.02em; overflow-wrap: anywhere; }
 .conversation-message .decision-card-note, .conversation-message .decision-card-reason, .conversation-message .decision-card-question { margin: 0; color: var(--ink-soft); }
 .conversation-message .decision-card-reason { padding: 10px 12px; border-radius: 8px; background: var(--paper-deep); }
+.call-detail { display: grid; gap: 6px; min-width: 0; color: var(--ink); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.call-detail p, .conversation-message .call-detail p { margin: 0; color: var(--ink); }
+.call-detail pre { margin: 0; padding: 8px 10px; max-height: 40dvh; overflow-y: auto; border-radius: 8px; background: var(--paper-deep); font: 500 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.call-detail ol { display: grid; gap: 8px; margin: 0; padding-left: 22px; }
+.call-detail li pre { margin-top: 4px; }
 .decision-card-actions, .decision-card-more { display: flex; flex-wrap: wrap; gap: 8px; }
 .decision-card-reason[hidden], .decision-card-more[hidden] { display: none; }
 .conversation-message button { margin: 8px 8px 0 0; font-size: 12px; }

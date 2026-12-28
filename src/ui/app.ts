@@ -7,6 +7,7 @@ import { answerArtifact, readableAnswer } from '../readable-answer.js';
 import { HELD_REPORT_WORDS, heldReport } from '../rejected-report.js';
 import { findDrafts, type Draft } from '../drafts.js';
 import { askText, askYes } from './ask.js';
+import { describePendingCall, type PendingCallRun } from './pending-call.js';
 import { planReview } from './plan-review.js';
 import { artifactDownloadLink, plainText, releaseArtifactDownloads, renderArtifactMarkdown, renderReplyMarkdown } from './artifact-markdown.js';
 import { isFillablePdfArtifact, renderFillablePdf } from './fillable-pdf.js';
@@ -93,7 +94,7 @@ interface RunView extends RunSummary {
   revision: number; goalId?: string; domainPlanId?: string; followUpPlanId?: string; taskExecution?: { domainPlanId: string; taskId: string; requestHash?: string };
   privacy?: string; skillRuntime?: string; skillSelection?: { methodId?: string; version?: string; plan: unknown; receiptRef?: string }; skillOutcome?: { outcome: 'success' | 'failure'; receiptRef?: string; error?: string }; approvedTools?: Array<{ id: string; version: string; capabilities: string[]; description?: string }>; toolManifestDigest?: string; resourceSnapshot?: { plugin?: { id: string; version: string; interface: string; digest: string; channel?: string }; skill?: { id: string; version: string; interface: string; digest: string; channel?: string }; workflow?: { id: string; version: string; interface: string; digest: string; channel?: string }; tools?: Array<{ id: string; version: string; interface: string; digest: string; channel?: string }>; lockfileDigest: string; policyDigest: string; resolvedAt: string; resolverVersion: string }; modelDecision?: { selected?: { model?: string; provider?: string }; catalogHash?: string; catalogRetrievedAt?: string; reason?: string }; context?: { id?: string; manifestHash?: string; memoryManifestId?: string; memoryManifestHash?: string; memoryRefs?: string[]; personalMemory?: { budgetTokens: number; usedTokens: number; selected: Array<{ id: string; side: 'person' | 'bot'; pinned: boolean }>; omitted: Array<{ id: string; side: 'person' | 'bot'; pinned: boolean }>; selectedCount?: number; omittedCount?: number; botId?: string; unavailable?: boolean }; channelMemory?: { roomId: string; ruleBudgetTokens: number; budgetTokens: number; ruleTokens: number; usedTokens: number; selected: Array<{ id: string; rule: boolean }>; omitted: Array<{ id: string; rule: boolean }>; unavailable?: boolean }; sources: Array<{ id: string; title: string; content: string; source: string; hash: string; contentHash?: string; kind?: string; untrusted?: boolean; classification?: string; origin?: { runId: string; ref: string } }> };
   plans: Array<{ hash: string; version: number; summary: string; author?: { type: 'user' | 'model' | 'policy' }; nodes: Array<{ id: string; title: string; instruction?: string; evidenceRequirements?: string; dependsOn: string[]; evidenceRefs?: string[]; evidenceRunId?: string }> }>;
-  steps: Array<{ taskId: string; status: string; error?: string; failureReason?: string }>;
+  steps: Array<{ taskId: string; status: string; error?: string; failureReason?: string; observations?: Array<{ tool: string; argument: string; result: unknown }> }>;
   artifacts: Array<{ id: string; title: string; content: string; evidenceRefs: string[]; artifactType?: string; structured?: unknown }>;
   model?: { model?: string; provider?: string; endpoint?: string; promptVersion?: string; routingMode?: string };
   events: Array<{ seq: number; type: string; at: string; data?: { phase?: string; reason?: string; validation?: { issues?: Array<{ path?: string; message?: string }> } } }>;
@@ -104,8 +105,8 @@ interface RunView extends RunSummary {
   externalUsage?: { calls: number; tokens: number; moneyUsd?: number; unreportedTokenCalls: number; unreportedMoneyCalls: number };
   question?: { text: string }; error?: string;
   toolReceipts?: Array<{ receiptId: string; operation: string; provider: string; status: string; errorCode?: string; cost?: { credits?: number }; costStatus?: 'reported' | 'unreported' | 'interrupted'; authorization?: { decision: 'authorized' | 'isolated'; reason: string } }>;
-  pendingTool?: { taskId: string; toolId: string; receiptId?: string };
-  pendingDelegation?: { agentId: string; taskBrief: { taskId: string }; receiptRef?: string };
+  pendingTool?: { taskId: string; toolId: string; input?: unknown; idempotencyKey?: string; receiptId?: string };
+  pendingDelegation?: { agentId: string; taskBrief: { taskId: string }; idempotencyKey?: string; receiptRef?: string };
   agentProgress?: Array<{ idempotencyKey: string; progress: { agentId: string; taskId: string; sequence: number; status: string; message: string; percent?: number; evidenceRefs: string[]; artifactRefs: string[]; at: string } }>;
   delegationOutcomes?: Array<{ agentId?: string; status: string; receiptRef: string }>;
   review?: { verdict: string; summary: string; issues: string[]; confidence?: number };
@@ -2848,6 +2849,7 @@ function button(label: string, action: () => Promise<void>): HTMLButtonElement {
 function resetConversation(clearStorage = true): void {
   onceTools = undefined; savedCredentials = { at: 0, list: [] }; groupCredentials = undefined;
   wantedBot = '';
+  pendingCalls.clear();
   conversationEpoch++; conversation = undefined; conversationList = []; conversationAttempt = undefined;
   conversationReplyId = undefined; conversationCorrectionId = undefined; conversationBusy = false; conversationRefreshing = false; conversationNeedsRefresh = false; conversationRenderSignature = '';
   $('conversation-messages').replaceChildren(); $('conversation-tasks').replaceChildren();
@@ -7390,6 +7392,32 @@ function conversationBotReply(answer: ConversationReply, runId: string, title: s
   reply.append(actions);
   return reply;
 }
+/**
+ * The calls read for the action cards in the chat, by the key a yes goes to. The chat leaves a call's contents out (it cuts
+ * long fields), so the card reads them from the Run, once per call: a redraw shows them again without another read.
+ */
+const pendingCalls = new Map<string, PendingCallRun>();
+function pendingCallDetail(runId: string, action: NonNullable<ConversationTaskView['pendingAction']>): HTMLElement {
+  const box = element('div', '', 'call-detail'), known = pendingCalls.get(action.idempotencyKey);
+  if (known) { describePendingCall(box, known, action); return box; }
+  box.append(element('p', '正在读取这次动作的具体内容…'));
+  const epoch = conversationEpoch;
+  const show = (run?: PendingCallRun) => {
+    describePendingCall(box, run, action);
+    // The card grows when its call arrives: someone at the end of the chat still sees its buttons.
+    if (box.isConnected) settleTranscript('conversation-messages');
+  };
+  void api<PendingCallRun>(`/runs/${encodeURIComponent(runId)}`).then(run => {
+    if (epoch !== conversationEpoch) return;
+    const { pendingTool, pendingDelegation, steps } = run;
+    if ((action.kind === 'agent' ? pendingDelegation : pendingTool)?.idempotencyKey === action.idempotencyKey) {
+      if (pendingCalls.size >= 10) pendingCalls.clear();
+      pendingCalls.set(action.idempotencyKey, { pendingTool, pendingDelegation, ...(steps ? { steps } : {}) });
+    }
+    show(run);
+  }).catch(() => { if (epoch === conversationEpoch) show(); });
+  return box;
+}
 /** What the Run is waiting on from you, shown under its plan: one external action to decide, or one question to answer. */
 function conversationDecisionCard(task: ConversationTaskView, answerDraft = ''): HTMLElement | undefined {
   const action = task.runId && task.status === 'needs_approval' ? task.pendingAction : undefined;
@@ -7442,6 +7470,7 @@ function conversationDecisionCard(task: ConversationTaskView, answerDraft = ''):
   if (action) {
     card.setAttribute('aria-label', `「${task.title}」等你决定一个动作`);
     card.append(element('strong', action.kind === 'agent' ? `想交给外部代理 ${action.ref}` : `想调用 ${action.ref}`, 'decision-card-title'));
+    card.append(pendingCallDetail(task.runId!, action));
     card.append(element('p', '计划已经批准，这一步里的这个动作要你单独点头。不要时它不会执行，任务会接着做，并知道你没同意。', 'decision-card-note'));
     const why = element('p', action.reason || '没有附带原因。', 'decision-card-reason');
     why.hidden = true; why.id = `decision-reason-${task.id}`;
@@ -11665,6 +11694,7 @@ function renderRunDecision(run: RunView): void {
     const pendingAction = run.actionApproval?.status === 'pending' ? run.actionApproval : undefined;
     const humanStep = run.status === 'needs_input' && run.humanStep?.status === 'waiting' ? run.humanStep : undefined;
     review.hidden = !isReview && !humanStep;
+    const readTo = [...reviewTasks.querySelectorAll('.call-detail pre')].map(part => part.scrollTop), shownCall = reviewTasks.querySelector<HTMLElement>('.call-detail')?.dataset.call;
     reviewGrid.replaceChildren();
     reviewTasks.replaceChildren();
     reviewActions.replaceChildren();
@@ -11726,6 +11756,13 @@ function renderRunDecision(run: RunView): void {
         const item = element('div', '', 'review-fact');
         item.append(element('small', label), element('strong', value));
         reviewGrid.append(item);
+      }
+      if (!readOnlyShare) {
+        const detail = element('div', '', 'call-detail'); detail.dataset.call = pendingAction.idempotencyKey;
+        describePendingCall(detail, run, pendingAction);
+        reviewTasks.append(detail);
+        // The page redraws while someone reads a long text: keep their place in it.
+        if (shownCall === pendingAction.idempotencyKey) detail.querySelectorAll('pre').forEach((part, index) => { part.scrollTop = readTo[index] ?? 0; });
       }
       reviewTasks.append(element('p', '计划已经批准。这一步里的这个动作需要你单独决定。拒绝或阻止时不会执行它，Run 会继续，执行器会知道原因。', 'muted'));
       if (!readOnlyShare && run.canEdit !== false) {
