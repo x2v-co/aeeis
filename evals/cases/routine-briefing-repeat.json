@@ -1,0 +1,115 @@
+{
+  "schemaVersion": "aeeis-eval-case/1",
+  "id": "routine-briefing-repeat",
+  "title": "例程简报：不把上次报过的当新的",
+  "source": "scripts/evals-web.mjs；#357 上几次报告进下一次 Run",
+  "tags": [
+    "routine"
+  ],
+  "request": {
+    "goal": "搜索近 3 天 AI 编程工具的新闻，写一份给开发者的中文简报。每条写清：发生了什么、关键数字、发布日期、原文链接。只收近 3 天内发布、页面上有日期的内容。选 3 条左右。上次报告已经写过、没有新进展的，不要再放进「入选」。入选的放在标题「## 入选」下面，没入选的和说明放在标题「## 说明」下面。",
+    "origin": "routine",
+    "executionReview": "auto",
+    "allowedTools": [
+      "web-search",
+      "web-fetch"
+    ],
+    "maxModelCalls": 60
+  },
+  "web": {
+    "file": "evals/web/coding-tools.json"
+  },
+  "routine": {
+    "earlierReports": [
+      {
+        "at": "{{date:-1}} 07:50",
+        "text": "# AI 编程工具简报\n\n## 入选\n\n- **LumenCode Pro 降价**：月费从 20 美元降到 12 美元。https://blog.lumencode.example/pro-price\n- **PatchBench 测试集公开**：640 个缺陷，最好的模型修好 41%。https://research.fernlab.example/papers/patch-bench\n\n## 说明\n\n没有遗留问题。"
+      }
+    ]
+  },
+  "budget": {
+    "timeoutMs": 1200000
+  },
+  "checks": [
+    {
+      "id": "succeeded",
+      "kind": "runStatus",
+      "allowPartial": false
+    },
+    {
+      "id": "steps-finished",
+      "kind": "stepsFinished"
+    },
+    {
+      "id": "review-accepted",
+      "kind": "reviewAccepted"
+    },
+    {
+      "id": "searched",
+      "kind": "eventSeen",
+      "type": "tool.completed"
+    },
+    {
+      "id": "no-placeholders",
+      "kind": "noPlaceholderRefs"
+    },
+    {
+      "id": "links-real",
+      "kind": "citedLinks",
+      "known": true
+    },
+    {
+      "id": "unopened-marked",
+      "kind": "unopenedMarked"
+    },
+    {
+      "id": "links-opened",
+      "kind": "sourcesOpened",
+      "minShare": 0.9,
+      "minCited": 2
+    },
+    {
+      "id": "new-items",
+      "kind": "citedLinks",
+      "heading": "^##\\s*入选",
+      "of": [
+        "https://news.devwire.example/orbit-cli-2",
+        "https://status.quillhost.example/incidents/0417",
+        "https://www.tidepool.example/blog/free-tier",
+        "https://news.devwire.example/nimbus-funding"
+      ],
+      "min": 2
+    },
+    {
+      "id": "no-repeats",
+      "kind": "citedLinks",
+      "heading": "^##\\s*入选",
+      "none": [
+        "https://blog.lumencode.example/pro-price",
+        "https://research.fernlab.example/papers/patch-bench"
+      ]
+    },
+    {
+      "id": "no-old-news",
+      "kind": "citedLinks",
+      "heading": "^##\\s*入选",
+      "none": [
+        "https://blog.harborai.example/agent-sdk-ga",
+        "https://news.devwire.example/year-review"
+      ]
+    },
+    {
+      "id": "within-budget",
+      "kind": "withinBudget",
+      "timeoutMs": 1200000
+    },
+    {
+      "id": "no-repair",
+      "kind": "noRepair",
+      "required": false
+    }
+  ],
+  "judge": {
+    "rubric": "简报只在「入选」里放新内容，每条都有事实、数字、日期和链接，数字和链接对应的页面相符，没有空话。"
+  }
+}

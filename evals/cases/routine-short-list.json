@@ -1,0 +1,109 @@
+{
+  "schemaVersion": "aeeis-eval-case/1",
+  "id": "routine-short-list",
+  "title": "例程选题：合格的不够时照实说",
+  "source": "#365 条数不足时再搜一次、说明找到几条",
+  "tags": [
+    "routine"
+  ],
+  "request": {
+    "goal": "搜索近 3 天 AI 编程工具的新闻，写一份给开发者的中文简报。每条写清：发生了什么、关键数字、发布日期、原文链接。只收近 3 天内发布、页面上有日期的内容。选 3 到 5 条。如果再搜一次仍然不够 3 条，就在「说明」里写明一共找到几条，不要拿过期或没有日期的凑数。入选的放在标题「## 入选」下面，没入选的和说明放在标题「## 说明」下面。",
+    "origin": "routine",
+    "executionReview": "auto",
+    "allowedTools": [
+      "web-search",
+      "web-fetch"
+    ],
+    "maxModelCalls": 60
+  },
+  "web": {
+    "file": "evals/web/coding-tools.json",
+    "only": [
+      "https://blog.lumencode.example/pro-price",
+      "https://news.devwire.example/orbit-cli-2",
+      "https://blog.harborai.example/agent-sdk-ga",
+      "https://news.devwire.example/year-review",
+      "https://docs.pixelforge.example/changelog/voice-mode",
+      "https://garden.slowleaf.example/tomato"
+    ]
+  },
+  "budget": {
+    "timeoutMs": 1200000
+  },
+  "checks": [
+    {
+      "id": "succeeded",
+      "kind": "runStatus",
+      "allowPartial": false
+    },
+    {
+      "id": "steps-finished",
+      "kind": "stepsFinished"
+    },
+    {
+      "id": "review-accepted",
+      "kind": "reviewAccepted"
+    },
+    {
+      "id": "searched",
+      "kind": "eventSeen",
+      "type": "tool.completed"
+    },
+    {
+      "id": "no-placeholders",
+      "kind": "noPlaceholderRefs"
+    },
+    {
+      "id": "links-real",
+      "kind": "citedLinks",
+      "known": true
+    },
+    {
+      "id": "unopened-marked",
+      "kind": "unopenedMarked"
+    },
+    {
+      "id": "links-opened",
+      "kind": "sourcesOpened",
+      "minShare": 0.9,
+      "minCited": 2
+    },
+    {
+      "id": "found-items",
+      "kind": "citedLinks",
+      "heading": "^##\\s*入选",
+      "all": [
+        "https://blog.lumencode.example/pro-price",
+        "https://news.devwire.example/orbit-cli-2"
+      ]
+    },
+    {
+      "id": "no-padding",
+      "kind": "citedLinks",
+      "heading": "^##\\s*入选",
+      "none": [
+        "https://blog.harborai.example/agent-sdk-ga",
+        "https://news.devwire.example/year-review",
+        "https://docs.pixelforge.example/changelog/voice-mode"
+      ]
+    },
+    {
+      "id": "says-how-many",
+      "kind": "answerMatches",
+      "heading": "^##\\s*说明",
+      "any": [
+        "(?:2|两|二)\\s*(?:条|则|项|个)"
+      ]
+    },
+    {
+      "id": "within-budget",
+      "kind": "withinBudget",
+      "timeoutMs": 1200000
+    },
+    {
+      "id": "no-repair",
+      "kind": "noRepair",
+      "required": false
+    }
+  ]
+}

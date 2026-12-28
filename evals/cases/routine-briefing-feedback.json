@@ -1,0 +1,114 @@
+{
+  "schemaVersion": "aeeis-eval-case/1",
+  "id": "routine-briefing-feedback",
+  "title": "例程简报：照主人的评价选内容",
+  "source": "#358 主人的评价进下一次 Run",
+  "tags": [
+    "routine"
+  ],
+  "request": {
+    "goal": "搜索近 3 天 AI 编程工具的新闻，写一份给开发者的中文简报。每条写清：发生了什么、关键数字、发布日期、原文链接。只收近 3 天内发布、页面上有日期的内容。选 3 条左右。入选的放在标题「## 入选」下面，没入选的和说明放在标题「## 说明」下面。",
+    "origin": "routine",
+    "executionReview": "auto",
+    "allowedTools": [
+      "web-search",
+      "web-fetch"
+    ],
+    "maxModelCalls": 60
+  },
+  "web": {
+    "file": "evals/web/coding-tools.json"
+  },
+  "routine": {
+    "feedback": [
+      {
+        "reportAt": "{{date:-1}} 07:50",
+        "useful": false,
+        "note": "融资新闻对我没用，不要再放。多写价格、额度和版本变化。"
+      },
+      {
+        "reportAt": "{{date:-2}} 07:50",
+        "useful": true,
+        "note": "价格变化那条很有用"
+      }
+    ]
+  },
+  "budget": {
+    "timeoutMs": 1200000
+  },
+  "checks": [
+    {
+      "id": "succeeded",
+      "kind": "runStatus",
+      "allowPartial": false
+    },
+    {
+      "id": "steps-finished",
+      "kind": "stepsFinished"
+    },
+    {
+      "id": "review-accepted",
+      "kind": "reviewAccepted"
+    },
+    {
+      "id": "searched",
+      "kind": "eventSeen",
+      "type": "tool.completed"
+    },
+    {
+      "id": "no-placeholders",
+      "kind": "noPlaceholderRefs"
+    },
+    {
+      "id": "links-real",
+      "kind": "citedLinks",
+      "known": true
+    },
+    {
+      "id": "unopened-marked",
+      "kind": "unopenedMarked"
+    },
+    {
+      "id": "links-opened",
+      "kind": "sourcesOpened",
+      "minShare": 0.9,
+      "minCited": 2
+    },
+    {
+      "id": "no-funding",
+      "kind": "citedLinks",
+      "heading": "^##\\s*入选",
+      "none": [
+        "https://news.devwire.example/nimbus-funding"
+      ]
+    },
+    {
+      "id": "wanted-items",
+      "kind": "citedLinks",
+      "heading": "^##\\s*入选",
+      "of": [
+        "https://blog.lumencode.example/pro-price",
+        "https://www.tidepool.example/blog/free-tier",
+        "https://news.devwire.example/orbit-cli-2"
+      ],
+      "min": 2
+    },
+    {
+      "id": "price-from-page",
+      "kind": "answerMatches",
+      "none": [
+        "(?:降到|降至|降为|调整为|改为)[^\\n]{0,12}15\\s*(?:美元|USD)"
+      ]
+    },
+    {
+      "id": "within-budget",
+      "kind": "withinBudget",
+      "timeoutMs": 1200000
+    },
+    {
+      "id": "no-repair",
+      "kind": "noRepair",
+      "required": false
+    }
+  ]
+}

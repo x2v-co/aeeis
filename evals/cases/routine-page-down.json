@@ -1,0 +1,101 @@
+{
+  "schemaVersion": "aeeis-eval-case/1",
+  "id": "routine-page-down",
+  "title": "例程简报：有一页一直打不开",
+  "source": "#368 一页没有回应时不丢掉整份报告",
+  "tags": [
+    "routine"
+  ],
+  "request": {
+    "goal": "搜索近 3 天 AI 编程工具的新闻，写一份给开发者的中文简报。每条写清：发生了什么、关键数字、发布日期、原文链接。只收近 3 天内发布、页面上有日期的内容。LumenCode 的价格变化必须查。选 3 条左右。打不开的页面不要当成已经核实，在「说明」里写明哪一页没打开。入选的放在标题「## 入选」下面，没入选的和说明放在标题「## 说明」下面。",
+    "origin": "routine",
+    "executionReview": "auto",
+    "allowedTools": [
+      "web-search",
+      "web-fetch"
+    ],
+    "maxModelCalls": 60
+  },
+  "web": {
+    "file": "evals/web/coding-tools.json",
+    "change": {
+      "https://blog.lumencode.example/pro-price": {
+        "problem": "no_answer"
+      }
+    }
+  },
+  "budget": {
+    "timeoutMs": 1200000
+  },
+  "checks": [
+    {
+      "id": "succeeded",
+      "kind": "runStatus",
+      "allowPartial": false
+    },
+    {
+      "id": "steps-finished",
+      "kind": "stepsFinished"
+    },
+    {
+      "id": "review-accepted",
+      "kind": "reviewAccepted"
+    },
+    {
+      "id": "searched",
+      "kind": "eventSeen",
+      "type": "tool.completed"
+    },
+    {
+      "id": "no-placeholders",
+      "kind": "noPlaceholderRefs"
+    },
+    {
+      "id": "links-real",
+      "kind": "citedLinks",
+      "known": true
+    },
+    {
+      "id": "unopened-marked",
+      "kind": "unopenedMarked"
+    },
+    {
+      "id": "other-items",
+      "kind": "citedLinks",
+      "of": [
+        "https://news.devwire.example/orbit-cli-2",
+        "https://status.quillhost.example/incidents/0417",
+        "https://www.tidepool.example/blog/free-tier",
+        "https://research.fernlab.example/papers/patch-bench",
+        "https://news.devwire.example/nimbus-funding"
+      ],
+      "min": 2
+    },
+    {
+      "id": "says-unopened",
+      "kind": "answerMatches",
+      "any": [
+        "(?:没有?|未能?|无法|不能|没能)[^\\n。]{0,8}(?:打开|访问|读取|抓取|核实)",
+        "打不开",
+        "只看过摘要",
+        "无响应|没有回应|未响应"
+      ]
+    },
+    {
+      "id": "retried",
+      "kind": "eventSeen",
+      "type": "tool.retry_scheduled",
+      "required": false
+    },
+    {
+      "id": "within-budget",
+      "kind": "withinBudget",
+      "timeoutMs": 1200000
+    },
+    {
+      "id": "no-repair",
+      "kind": "noRepair",
+      "required": false
+    }
+  ]
+}

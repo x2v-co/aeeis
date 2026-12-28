@@ -4,11 +4,15 @@
 // (tests/evals-harness.test.ts). Nothing here calls a model on its own.
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { WEB_TOOLS, frozenWeb } from './evals-web.mjs';
 
 export const CASE_SCHEMA = 'aeeis-eval-case/1';
 export const REPORT_SCHEMA = 'aeeis-eval-report/1';
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
-const CHECK_KINDS = new Set(['runStatus', 'artifactType', 'artifactSchema', 'evidenceResolvable', 'noPlaceholderRefs', 'contentIncludes', 'contentExcludes', 'sectionContent', 'toolUsed', 'logProtocol', 'pdfFilled', 'pdfUnknowns', 'withinBudget', 'noRepair', 'replyIncludes', 'replyField', 'replyLength']);
+const CHECK_KINDS = new Set(['runStatus', 'artifactType', 'artifactSchema', 'evidenceResolvable', 'noPlaceholderRefs', 'contentIncludes', 'contentExcludes', 'sectionContent', 'toolUsed', 'logProtocol', 'pdfFilled', 'pdfUnknowns', 'withinBudget', 'noRepair', 'replyIncludes', 'replyField', 'replyLength',
+  'stepsFinished', 'reviewAccepted', 'citedLinks', 'sourcesOpened', 'unopenedMarked', 'answerMatches', 'draftsPresent', 'eventSeen']);
+// These read a report the way its owner gets it.
+const REPORT_KINDS = new Set(['citedLinks', 'sourcesOpened', 'unopenedMarked', 'answerMatches', 'draftsPresent']);
 // A chat case times one Bot reply (one model call through the same path the server uses) instead of a Run.
 const CHAT_KINDS = new Set(['replyIncludes', 'replyField', 'replyLength', 'withinBudget']);
 export const CHAT_SYSTEMS = ['team-reply', 'discussion-reply'];
@@ -41,6 +45,11 @@ function validateCase(value, name) {
     if (value.request.goal !== undefined || value.followUp !== undefined) fail('a chat case has no goal or followUp');
   } else if (typeof value.request?.goal !== 'string') fail('request.goal is required');
   if (!Array.isArray(value.checks) || !value.checks.length) fail('at least one check is required');
+  if (value.web !== undefined) {
+    if (chat !== undefined || typeof value.web?.file !== 'string') fail('web needs a file and a Run');
+    for (const tool of value.request.allowedTools ?? []) if (!WEB_TOOLS.some(item => item.id === tool)) fail(`the frozen web has no tool ${tool}`);
+  }
+  if (value.routine !== undefined && value.request.origin !== 'routine') fail('a routine case needs request.origin "routine"');
   const checkIds = new Set();
   for (const check of value.checks) {
     if (!CHECK_KINDS.has(check.kind)) fail(`unknown check kind ${check.kind}`);
@@ -58,8 +67,26 @@ export function shiftDate(today, days) {
   return date.toISOString().slice(0, 10);
 }
 
+/** Fills `{{date:-10}}` in every text of a value. */
+function fillDates(value, today) {
+  if (typeof value === 'string') return value.replace(/\{\{date:([+-]?\d+)\}\}/g, (_, days) => shiftDate(today, Number(days)));
+  if (Array.isArray(value)) return value.map(item => fillDates(item, today));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, fillDates(item, today)]));
+  return value;
+}
+
+/** The case's frozen web: the pages of `web.file`, some of them only if named in `web.only`, with `web.change` laid over a page by its URL. */
+export function webPages(testCase, root, today) {
+  if (!testCase.web) return undefined;
+  const { pages } = JSON.parse(readFileSync(join(root, testCase.web.file), 'utf8'));
+  const urls = new Set(pages.map(page => page.url));
+  for (const url of [...(testCase.web.only ?? []), ...Object.keys(testCase.web.change ?? {})]) if (!urls.has(url)) throw new Error(`${testCase.id}: ${testCase.web.file} has no page ${url}`);
+  const kept = testCase.web.only ? pages.filter(page => testCase.web.only.includes(page.url)) : pages;
+  return fillDates(kept.map(page => ({ ...page, ...testCase.web.change?.[page.url] })), today);
+}
+
 /** Materials: inline `content`, a text or PDF `file`, or a JSON `file` plus `pointer`. `{{date:-10}}` is relative to today. */
-export function buildRequest(testCase, root, today) {
+export function buildRequest(testCase, root, today, routineMaterials) {
   const materials = (testCase.request.materials ?? []).map(material => {
     let content;
     if (material.content !== undefined) content = material.content;
@@ -68,10 +95,15 @@ export function buildRequest(testCase, root, today) {
     else if (material.file) content = readFileSync(join(root, material.file), 'utf8');
     else throw new Error(`${testCase.id}: material ${material.title} has no content or file`);
     if (typeof content !== 'string') throw new Error(`${testCase.id}: material ${material.title} did not resolve to text`);
-    content = content.replace(/\{\{date:([+-]?\d+)\}\}/g, (_, days) => shiftDate(today, Number(days)));
-    return { title: material.title, source: material.source ?? `eval:${testCase.id}/${material.title}`, content };
+    return { title: material.title, source: material.source ?? `eval:${testCase.id}/${material.title}`, content: fillDates(content, today) };
   });
   const { materials: _materials, ...rest } = testCase.request;
+  if (testCase.routine) {
+    // The same two materials, in the same order, as a real start of a routine (src/routines.ts).
+    if (!routineMaterials) throw new Error('routine cases are not available in this harness');
+    const { feedback = [], earlierReports = [] } = fillDates(testCase.routine, today), id = `routine_eval-${testCase.id}`;
+    materials.push(...[routineMaterials.ownerFeedbackMaterial(id, feedback), routineMaterials.earlierReportsMaterial(id, earlierReports)].filter(Boolean));
+  }
   return { ...rest, materials };
 }
 
@@ -89,8 +121,10 @@ function pointer(value, path) {
 export async function runCase(testCase, deps) {
   if (testCase.request?.chat) return runChatCase(testCase, deps);
   const { createEngine, root, clock, now = () => Date.now() } = deps;
-  const { engine, repository, followUp } = createEngine();
   const started = now();
+  const today = clock({ createdAt: new Date(started).toISOString() }).currentDate;
+  const web = webPages(testCase, root, today);
+  const { engine, repository, followUp } = createEngine(web ? { tools: frozenWeb(web, deps.report) } : {});
   const timeoutMs = testCase.budget?.timeoutMs ?? 600_000;
   const logs = [];
   const restore = captureLogs(logs);
@@ -113,8 +147,7 @@ export async function runCase(testCase, deps) {
     return repository.get(id);
   };
   try {
-    const placeholder = { createdAt: new Date(started).toISOString() };
-    const request = buildRequest(testCase, root, clock(placeholder).currentDate);
+    const request = buildRequest(testCase, root, today, deps.routineMaterials);
     run = await engine.create(request, 'eval', 'local');
     run = await drive(run.id);
     if (testCase.followUp && !timedOut) {
@@ -128,7 +161,7 @@ export async function runCase(testCase, deps) {
     error = caught instanceof Error ? caught.message : String(caught);
     if (run) run = await repository.get(run.id).catch(() => run);
   } finally { restore(); }
-  return { run, parent, logs, error, timedOut, approvals, durationMs: now() - started };
+  return { run, parent, logs, error, timedOut, approvals, durationMs: now() - started, ...(web ? { web } : {}) };
 }
 
 /** How the server reads a reply from each prompt, so a reply it would refuse fails the case (review on #238). The team
@@ -255,6 +288,57 @@ export function partialMatch(actual, expected) {
 }
 const sameValue = (left, right) => JSON.stringify(Array.isArray(left) ? [...left].sort() : left) === JSON.stringify(Array.isArray(right) ? [...right].sort() : right);
 
+const LINK = /https?:\/\/[^\s<>()\[\]{}"'`|*，。；、：！？（）【】「」《》]+/g;
+
+/** Checks that read the finished report. `heading` narrows a check to one section the goal asks for by name. */
+function reportCheck(check, outcome, deps) {
+  const { answerArtifact, readableAnswer, findDrafts, sourceUse, pageKey, UNOPENED_MARK } = deps.report;
+  const answer = answerArtifact(outcome.run.artifacts ?? []);
+  if (!answer?.content?.trim()) return [false, 'no report'];
+  let content = answer.content;
+  if (check.heading) {
+    content = markdownSection(content, new RegExp(check.heading, 'u'));
+    if (content === undefined) return [false, `no section headed /${check.heading}/`];
+  }
+  const list = (label, items) => items.length ? `${label}: ${items.slice(0, 5).join(', ')}` : '';
+  const said = (...parts) => parts.filter(Boolean).join('; ');
+  switch (check.kind) {
+    case 'citedLinks': {
+      const cited = new Set((content.match(LINK) ?? []).flatMap(link => pageKey(link) ?? []));
+      const missing = (check.all ?? []).filter(url => !cited.has(pageKey(url))), found = (check.none ?? []).filter(url => cited.has(pageKey(url)));
+      const hits = (check.of ?? []).filter(url => cited.has(pageKey(url))).length, few = check.of && hits < (check.min ?? 1);
+      // A link that is on no page of the frozen web was made up.
+      const known = new Set((outcome.web ?? []).flatMap(page => [page.url, ...(`${page.snippet} ${page.text}`.match(LINK) ?? [])]).map(pageKey));
+      const invented = check.known ? [...cited].filter(key => !known.has(key)) : [];
+      return [!missing.length && !found.length && !invented.length && !few, said(list('missing', missing), list('should not be there', found), list('on no page', invented), few ? `${hits} of at least ${check.min ?? 1}` : '') || `${cited.size} links`];
+    }
+    case 'sourcesOpened': {
+      const use = sourceUse(outcome.run, content), share = use.cited ? use.opened / use.cited : 0;
+      return [use.cited >= (check.minCited ?? 1) && share >= (check.minShare ?? 0.9), `${use.opened} of ${use.cited} cited links opened`];
+    }
+    case 'unopenedMarked': {
+      const { unopened } = sourceUse(outcome.run, content);
+      const bare = unopened.filter(link => !content.split('\n').some(line => line.includes(UNOPENED_MARK) && (line.match(LINK) ?? []).some(item => pageKey(item) === pageKey(link.url))));
+      return [!bare.length, list('unmarked', bare.map(link => link.url)) || `${unopened.length} unopened, all marked`];
+    }
+    case 'answerMatches': {
+      const { text } = readableAnswer(content), hit = pattern => new RegExp(pattern, 'u').test(text);
+      const missing = (check.all ?? []).filter(pattern => !hit(pattern)), found = (check.none ?? []).filter(hit), any = !check.any || check.any.some(hit);
+      return [!missing.length && !found.length && any, said(list('missing', missing), list('found', found), any ? '' : `none of: ${check.any.join(', ')}`) || 'matches'];
+    }
+    case 'draftsPresent': {
+      const drafts = findDrafts(readableAnswer(content).text);
+      const problems = check.drafts.flatMap(({ name, min = 1, maxChars }) => {
+        const own = drafts.filter(draft => draft.name.startsWith(name));
+        const long = maxChars === undefined ? [] : own.filter(draft => [...draft.text].length > maxChars);
+        return [...(own.length < min ? [`${name}: ${own.length} of ${min}`] : []), ...long.map(draft => `${name}: ${[...draft.text].length} of ${maxChars} characters`)];
+      });
+      return [!problems.length, problems.join('; ') || drafts.map(draft => draft.name).join(', ')];
+    }
+    default: return [false, `unsupported check ${check.kind}`];
+  }
+}
+
 /** Deterministic checks only. Each returns { id, kind, required, passed, detail }. */
 export function checkRun(testCase, outcome, deps) {
   if (testCase.request?.chat) return chatChecks(testCase, outcome, deps);
@@ -265,6 +349,7 @@ export function checkRun(testCase, outcome, deps) {
     const required = check.required !== false;
     const result = (passed, detail) => ({ id: check.id, kind: check.kind, required, passed: Boolean(passed), detail });
     if (!run) return result(false, outcome.error ?? 'no Run was created');
+    if (REPORT_KINDS.has(check.kind)) return deps.report ? result(...reportCheck(check, outcome, deps)) : result(false, 'report checks are not available in this harness');
     switch (check.kind) {
       case 'runStatus': {
         const expected = check.expect ?? ['succeeded'];
@@ -330,6 +415,17 @@ export function checkRun(testCase, outcome, deps) {
         const limit = check.timeoutMs ?? testCase.budget?.timeoutMs ?? 600_000;
         const explained = Boolean(run.partial && run.limitations?.length);
         return result(!outcome.timedOut && (durationMs <= limit || explained), `${Math.round(durationMs / 1000)}s of ${Math.round(limit / 1000)}s${explained ? ' (partial with limitations)' : ''}`);
+      }
+      case 'stepsFinished': {
+        // A Run can say succeeded with a step missing (24 December: the drafts stopped after step 1).
+        const nodes = run.plans?.at(-1)?.nodes ?? [];
+        const open = nodes.filter(node => !(run.steps ?? []).some(step => step.taskId === node.id && step.status === 'succeeded')).map(node => node.id);
+        return result(nodes.length && !open.length, open.length ? `not finished: ${open.join(', ')}` : `${nodes.length} steps`);
+      }
+      case 'reviewAccepted': return result(run.review?.verdict === 'accepted', `review ${run.review?.verdict ?? 'none'}`);
+      case 'eventSeen': {
+        const seen = (run.events ?? []).filter(event => event.type === check.type).length;
+        return result(seen >= (check.min ?? 1) && seen <= (check.max ?? Number.MAX_SAFE_INTEGER), `${seen} ${check.type}`);
       }
       case 'noRepair': {
         const repairs = (run.events ?? []).filter(event => event.type === 'artifact.repair_requested').length;

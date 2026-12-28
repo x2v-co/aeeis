@@ -9,6 +9,7 @@ import { REPLY_SYSTEM, replySchema, replyTasks } from '../src/bot-team.js';
 import { DISCUSSION_REPLY_SYSTEM } from '../src/runtime/http.js';
 import { HttpModelAdapter } from '../src/runtime/model.js';
 import { fillablePdfArtifactSchema, projectPulseArtifactSchema, requestSchema } from '../src/runtime/contracts.js';
+import { earlierReportsMaterial, ownerFeedbackMaterial } from '../src/runtime/earlier-reports.js';
 import { baseEvidenceRef } from '../src/runtime/evidence-refs.js';
 // @ts-expect-error plain ESM helper shared with scripts/evals.mjs
 import { buildRequest, caseResult, chatReplyParsers, checkRun, compareReports, loadCases, partialMatch, runCase, shiftDate } from '../scripts/evals-lib.mjs';
@@ -25,7 +26,7 @@ describe('eval cases', () => {
     expect(cases.filter((item: any) => item.tags?.includes('pdf')).length).toBe(6);
     for (const item of cases.filter((entry: any) => !entry.request.chat)) {
       for (const material of item.request.materials ?? []) if (material.file) expect(existsSync(join(root, material.file)), material.file).toBe(true);
-      const request = buildRequest(item, root, '2026-10-29');
+      const request = buildRequest(item, root, '2026-10-29', { earlierReportsMaterial, ownerFeedbackMaterial });
       expect(requestSchema.safeParse(request).success, item.id).toBe(true);
       expect(JSON.stringify(request)).not.toContain('{{date:');
     }
