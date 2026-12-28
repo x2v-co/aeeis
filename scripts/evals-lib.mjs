@@ -10,7 +10,7 @@ export const CASE_SCHEMA = 'aeeis-eval-case/1';
 export const REPORT_SCHEMA = 'aeeis-eval-report/1';
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 const CHECK_KINDS = new Set(['runStatus', 'artifactType', 'artifactSchema', 'evidenceResolvable', 'noPlaceholderRefs', 'contentIncludes', 'contentExcludes', 'sectionContent', 'toolUsed', 'logProtocol', 'pdfFilled', 'pdfUnknowns', 'withinBudget', 'noRepair', 'replyIncludes', 'replyField', 'replyLength',
-  'stepsFinished', 'reviewAccepted', 'citedLinks', 'sourcesOpened', 'unopenedMarked', 'answerMatches', 'draftsPresent', 'eventSeen']);
+  'stepsFinished', 'reviewAccepted', 'citedLinks', 'sourcesOpened', 'unopenedMarked', 'answerMatches', 'draftsPresent', 'eventSeen', 'notPartial']);
 // These read a report the way its owner gets it.
 const REPORT_KINDS = new Set(['citedLinks', 'sourcesOpened', 'unopenedMarked', 'answerMatches', 'draftsPresent']);
 // A chat case times one Bot reply (one model call through the same path the server uses) instead of a Run.
@@ -290,6 +290,13 @@ const sameValue = (left, right) => JSON.stringify(Array.isArray(left) ? [...left
 
 const LINK = /https?:\/\/[^\s<>()\[\]{}"'`|*，。；、：！？（）【】「」《》]+/g;
 
+/** A post's length as X counts it: a link is 23, a Chinese character, its punctuation or an emoji 2, a Latin character 1. */
+export function xLength(text) {
+  const light = code => code <= 0x10FF || (code >= 0x2000 && code <= 0x200D) || (code >= 0x2010 && code <= 0x201F) || (code >= 0x2032 && code <= 0x2037);
+  const plain = text.normalize('NFC').replace(LINK, 'x'.repeat(23)).replace(/\p{RGI_Emoji}/gv, '\u5B57');
+  return [...plain].reduce((sum, char) => sum + (light(char.codePointAt(0)) ? 1 : 2), 0);
+}
+
 /** Checks that read the finished report. `heading` narrows a check to one section the goal asks for by name. */
 function reportCheck(check, outcome, deps) {
   const { answerArtifact, readableAnswer, findDrafts, sourceUse, pageKey, UNOPENED_MARK } = deps.report;
@@ -328,10 +335,11 @@ function reportCheck(check, outcome, deps) {
     }
     case 'draftsPresent': {
       const drafts = findDrafts(readableAnswer(content).text);
-      const problems = check.drafts.flatMap(({ name, min = 1, maxChars }) => {
+      const problems = check.drafts.flatMap(({ name, min = 1, maxChars, count }) => {
+        const length = draft => count === 'x' ? xLength(draft.text) : [...draft.text].length;
         const own = drafts.filter(draft => draft.name.startsWith(name));
-        const long = maxChars === undefined ? [] : own.filter(draft => [...draft.text].length > maxChars);
-        return [...(own.length < min ? [`${name}: ${own.length} of ${min}`] : []), ...long.map(draft => `${name}: ${[...draft.text].length} of ${maxChars} characters`)];
+        const long = maxChars === undefined ? [] : own.filter(draft => length(draft) > maxChars);
+        return [...(own.length < min ? [`${name}: ${own.length} of ${min}`] : []), ...long.map(draft => `${name}: ${length(draft)} of ${maxChars} characters`)];
       });
       return [!problems.length, problems.join('; ') || drafts.map(draft => draft.name).join(', ')];
     }
@@ -427,6 +435,7 @@ export function checkRun(testCase, outcome, deps) {
         const seen = (run.events ?? []).filter(event => event.type === check.type).length;
         return result(seen >= (check.min ?? 1) && seen <= (check.max ?? Number.MAX_SAFE_INTEGER), `${seen} ${check.type}`);
       }
+      case 'notPartial': return result(!run.partial, run.partial ? `marked partial: ${run.limitations?.length ?? 0} limitations` : 'not partial');
       case 'noRepair': {
         const repairs = (run.events ?? []).filter(event => event.type === 'artifact.repair_requested').length;
         return result(repairs === 0, `${repairs} repair requests`);
@@ -461,6 +470,12 @@ function chatUsage(calls) {
   return { modelCalls: calls.length, byPhase: calls.length ? { chat: calls.length } : {}, inputTokens, outputTokens, tokens: inputTokens + outputTokens, moneyUsd: null, unpricedCalls: 0 };
 }
 
+/** What a routine case searched, opened and wrote, so a failed check can be read against the report itself. Its web is invented, so nothing private is kept. */
+function webTrace(run) {
+  const calls = (run.steps ?? []).flatMap(step => step.observations.filter(item => item.tool === 'web-search' || item.tool === 'web-fetch').map(item => `${item.tool} ${item.argument}${item.result?.error ? ' (failed)' : ''}`));
+  return { webCalls: calls, answer: run.artifacts?.at(-1)?.content ?? null, ...(run.review ? { review: run.review } : {}), ...(run.limitations?.length ? { limitations: run.limitations } : {}) };
+}
+
 export function caseResult(testCase, outcome, checks, judge) {
   const status = outcome.error && !outcome.run && !outcome.chat?.reply ? 'error' : outcome.timedOut ? 'timeout' : checks.every(check => check.passed || !check.required) ? 'passed' : 'failed';
   const protocols = {};
@@ -470,6 +485,7 @@ export function caseResult(testCase, outcome, checks, judge) {
     runId: outcome.run?.id ?? null, runStatus: outcome.run?.status ?? null, partial: Boolean(outcome.run?.partial),
     ...(outcome.parent ? { parentRunId: outcome.parent.id } : {}), durationMs: outcome.durationMs, approvals: outcome.approvals, usage: outcome.chat ? chatUsage(outcome.chat.usage) : usageOf(outcome.run, outcome.parent), protocols,
     ...(outcome.chat?.reply !== undefined ? { reply: outcome.chat.reply } : {}),
+    ...(outcome.web && outcome.run ? webTrace(outcome.run) : {}),
     ...(outcome.error ? { error: outcome.error } : {}), checks, ...(judge ? { judge } : {}),
   };
 }

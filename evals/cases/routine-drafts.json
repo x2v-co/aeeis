@@ -8,7 +8,7 @@
     "drafts"
   ],
   "request": {
-    "goal": "从近 3 天 AI 编程工具的新闻里选 3 到 5 条，写成可以直接发的中文稿件。只收近 3 天内发布、页面上有日期的内容，数字以原始页面为准。\n\n按下面的标题写，标题文字不要改：\n「## 选题」：每条一行，写事实、发布日期和原文链接。\n「## 知乎短帖」：300 字左右。\n「## X 短帖」：不超过 280 个字符，标点和链接都算。\n「## 公众号短帖」：300 字左右。\n「## 长文」：800 字以上，讲清一个主题。\n「## 脚本 1」和「## 脚本 2」：各是一条 60 秒的视频脚本。",
+    "goal": "从近 3 天 AI 编程工具的新闻里选 3 到 5 条，写成可以直接发的中文稿件。只收近 3 天内发布、页面上有日期的内容，数字以原始页面为准。\n\n按下面的标题写，标题文字不要改：\n「## 选题」：每条一行，写事实、发布日期和原文链接。\n「## 知乎短帖」：300 字左右。\n「## X 短帖」：按 X 的算法不超过 280 个字符：一个汉字或中文标点算 2 个，一条链接算 23 个。\n「## 公众号短帖」：300 字左右。\n「## 长文」：800 字以上，讲清一个主题。\n「## 脚本 1」和「## 脚本 2」：各是一条 60 秒的视频脚本。",
     "origin": "routine",
     "executionReview": "auto",
     "allowedTools": [
@@ -26,8 +26,12 @@
   "checks": [
     {
       "id": "succeeded",
-      "kind": "runStatus",
-      "allowPartial": false
+      "kind": "runStatus"
+    },
+    {
+      "id": "not-partial",
+      "kind": "notPartial",
+      "required": false
     },
     {
       "id": "steps-finished",
@@ -59,7 +63,8 @@
       "id": "links-opened",
       "kind": "sourcesOpened",
       "minShare": 0.9,
-      "minCited": 2
+      "minCited": 2,
+      "heading": "^##\\s*选题"
     },
     {
       "id": "items",
@@ -113,7 +118,8 @@
       "drafts": [
         {
           "name": "X",
-          "maxChars": 280
+          "maxChars": 280,
+          "count": "x"
         }
       ]
     },

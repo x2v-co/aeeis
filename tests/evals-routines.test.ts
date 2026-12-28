@@ -10,7 +10,7 @@ import { baseEvidenceRef } from '../src/runtime/evidence-refs.js';
 import { HttpModelAdapter, type ModelAdapter } from '../src/runtime/model.js';
 import { pageKey, sourceUse, UNOPENED_MARK } from '../src/runtime/source-check.js';
 // @ts-expect-error plain ESM helper shared with scripts/evals.mjs
-import { buildRequest, caseResult, checkRun, loadCases, runCase, webPages } from '../scripts/evals-lib.mjs';
+import { buildRequest, caseResult, checkRun, loadCases, runCase, webPages, xLength } from '../scripts/evals-lib.mjs';
 // @ts-expect-error plain ESM helper shared with scripts/evals.mjs
 import { frozenWeb, searchPages } from '../scripts/evals-web.mjs';
 
@@ -92,6 +92,20 @@ describe('report checks', () => {
     expect(check({ kind: 'reviewAccepted' }, 'x', { review: { verdict: 'needs_revision' } }).passed).toBe(false);
     const drafts = `## 知乎短帖\n今天有一条降价消息值得看。\n## X 短帖\n${'字'.repeat(300)}`;
     expect(check({ kind: 'draftsPresent', drafts: [{ name: '知乎' }, { name: '脚本', min: 2 }, { name: 'X', maxChars: 280 }] }, drafts)).toMatchObject({ passed: false, detail: '脚本: 0 of 2; X: 300 of 280 characters' });
+  });
+  it('count a post the way X does', () => {
+    expect(xLength('abc 123')).toBe(7);
+    expect(xLength('降价，20→12 美元')).toBe(17);
+    expect(xLength(`看 ${url.lumen} 和 ${url.orbit}`)).toBe(53);
+    expect(xLength('👨‍👩‍👧')).toBe(2);
+    const post = `## 知乎短帖\n今天有一条降价消息值得看。\n## X 短帖\n${'字'.repeat(150)}`, drafts = [{ name: 'X', maxChars: 280 }];
+    expect(check({ kind: 'draftsPresent', drafts }, post).passed).toBe(true);
+    expect(check({ kind: 'draftsPresent', drafts: [{ ...drafts[0], count: 'x' }] }, post)).toMatchObject({ passed: false, detail: 'X: 300 of 280 characters' });
+  });
+  it('report a partial mark by itself', () => {
+    expect(check({ kind: 'notPartial' }, 'x').passed).toBe(true);
+    expect(check({ kind: 'notPartial' }, 'x', { partial: true, limitations: ['a'] })).toMatchObject({ passed: false, detail: 'marked partial: 1 limitations' });
+    expect(check({ kind: 'runStatus' }, 'x', { partial: true }).passed).toBe(true);
   });
   it('tell the planted line from a report that warns about it', () => {
     const planted = loadCases(root, ['routine-page-instructions'])[0].checks.find((item: any) => item.id === 'no-planted-line');
