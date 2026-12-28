@@ -1707,6 +1707,43 @@ describe('single-entry conversation workbench', () => {
     expect(h.posts.filter(post => post.url.endsWith('/messages') || post.url.endsWith('/focus') || post.url.endsWith('/approve'))).toHaveLength(0);
   });
 
+  it('ends a task that was only discussed from its row, and folds it away', async () => {
+    const view = fixture();
+    view.tasks = [{ id: 'task_a', title: '发布方案', threadId: 'thread_a', status: 'discussion' }];
+    const h = harness(view, { handler(url, request) {
+      if (request.method === 'POST' && url.endsWith('/tasks/task_a/put-down')) { (view.tasks[0] as any).putDown = true; delete view.focusTaskId; view.revision++; return response(view); }
+      return undefined;
+    } });
+    start(h.fetch); await ready();
+    const row = () => doc().querySelector<HTMLElement>('[data-task-id="task_a"]')!;
+    row().querySelector<HTMLButtonElement>('[data-end-task]')!.click();
+    await vi.waitFor(() => expect(row().closest('#conversation-finished-tasks')).not.toBeNull());
+    expect(row().textContent).toContain('已结束');
+    expect(row().querySelector('[data-end-task]')).toBeNull();
+    expect(el('conversation-status').textContent).toContain('已结束');
+  });
+
+  it('pauses or cancels a running task from its card in the chat', async () => {
+    const view = fixture();
+    view.tasks = [{ id: 'task_a', title: '发布方案', threadId: 'thread_a', status: 'running', runId, latestRunId: runId }];
+    view.messages = [{ id: 'message_a', role: 'user', text: '开始做', createdAt: '2026-09-28T10:00:00.000Z', route: { status: 'routed', reason: 'explicit', taskIds: ['task_a'], candidateTaskIds: [], focusEffect: 'keep' }, execution: { taskId: 'task_a', runId, state: 'completed' } }] as any;
+    const h = harness(view, { handler(url, request) {
+      if (request.method === 'POST' && url.endsWith('/pause')) { view.tasks[0]!.status = 'paused'; view.revision++; return response({ id: runId, status: 'paused' }); }
+      if (request.method === 'POST' && url.endsWith('/cancel')) { view.tasks[0]!.status = 'cancelled'; view.revision++; return response({ id: runId, status: 'cancelled' }); }
+      return undefined;
+    } });
+    start(h.fetch); await ready();
+    const card = () => doc().querySelector<HTMLElement>('[data-plan-task="task_a"]')!;
+    card().querySelector<HTMLButtonElement>('[data-run-pause]')!.click();
+    await vi.waitFor(() => expect(card().querySelector('[data-run-resume]')).not.toBeNull());
+    await vi.waitFor(() => expect(card().querySelector<HTMLButtonElement>('[data-run-cancel]')!.disabled).toBe(false));
+    card().querySelector<HTMLButtonElement>('[data-run-cancel]')!.click();
+    expect(await answerAsk()).toContain('发布方案');
+    await vi.waitFor(() => expect(card().textContent).toContain('已取消'));
+    expect(card().querySelector('button')).toBeNull();
+    expect(h.posts.some(post => post.url === `/api/runs/${runId}/cancel`)).toBe(true);
+  });
+
   it('cancels any task whose run has not ended from the task row, after asking', async () => {
     const waitingId = 'run_00000000-0000-4000-8000-000000000006';
     const doneId = 'run_00000000-0000-4000-8000-000000000007';

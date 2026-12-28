@@ -212,6 +212,10 @@ function putDown(task: { putDownRun?: { id: string; eventSeq: number } }, run: T
   if (!run || !mark || mark.id !== run.id || run.status !== 'failed') return false;
   return run.putDownEndSeq <= mark.eventSeq;
 }
+/** Ended by the owner without ever running. */
+function endedInDiscussion(task: ConversationTask): boolean {
+  return Boolean(task.endedAt && !task.latestRunId && !task.pendingMessageId);
+}
 export function lifePresence(items: ReadonlyArray<{ id: string; title: string; status: string }>): LifePresence {
   const rank = (status: string) => status === 'needs_approval' || status === 'needs_input' || status === 'waiting_external' ? 0
     : status === 'unknown' ? 1
@@ -548,7 +552,7 @@ export class ConversationService implements LifeThreadInbox {
   private async taskStatuses(tasks: readonly ConversationTask[], scope: Ownership) {
     const runs = await this.latestRuns(tasks, scope);
     const statusOf = (task: ConversationTask): string => {
-      if (!task.latestRunId) return task.pendingMessageId ? 'preparing' : 'discussion';
+      if (!task.latestRunId) return task.pendingMessageId ? 'preparing' : endedInDiscussion(task) ? 'put_down' : 'discussion';
       try {
         const run = runs.value(task.latestRunId);
         // A failed task the owner put down no longer holds the Bot's status.
@@ -572,7 +576,7 @@ export class ConversationService implements LifeThreadInbox {
       if (task.latestRunId) {
         try { run = runs.value(task.latestRunId); }
         catch (error) {
-          const { putDownRun: _hidden, ...readable } = task;
+          const { putDownRun: _hidden, endedAt: _hiddenEnd, ...readable } = task;
           return { run: undefined, task: { ...readable, status: 'unreadable' } };
         }
       }
@@ -582,8 +586,8 @@ export class ConversationService implements LifeThreadInbox {
         try { machine = machineView(await this.machines(task.latestRunId)); }
         catch { machine = { state: 'unknown', ready: false }; }
       }
-      const { putDownRun: _putDownRun, ...stored } = task;
-      return { run, task: { ...stored, ...(putDown(task, run) ? { putDown: true as const } : {}), sourceId: conversation.messages.find(message => message.route.taskIds.includes(task.id))?.id ?? task.id, status: run?.status ?? (task.pendingMessageId ? 'preparing' : 'discussion'), ...(run ? { runId: run.id, runRevision: run.revision, runBoundary: run.boundary } : {}), ...(memory ? { memory } : {}), ...(approval ? { pendingApproval: approval } : {}), ...(question ? { pendingQuestion: question } : {}), ...(action ? { pendingAction: action } : {}), ...(humanStep ? { pendingHumanStep: humanStep } : {}), ...(takenOver ? { takenOver } : {}), ...(machine ? { machine } : {}), ...(execution ? { execution } : {}), ...(failure ? { failure } : {}) } };
+      const { putDownRun: _putDownRun, endedAt: _endedAt, ...stored } = task;
+      return { run, task: { ...stored, ...(putDown(task, run) || endedInDiscussion(task) ? { putDown: true as const } : {}), sourceId: conversation.messages.find(message => message.route.taskIds.includes(task.id))?.id ?? task.id, status: run?.status ?? (task.pendingMessageId ? 'preparing' : 'discussion'), ...(run ? { runId: run.id, runRevision: run.revision, runBoundary: run.boundary } : {}), ...(memory ? { memory } : {}), ...(approval ? { pendingApproval: approval } : {}), ...(question ? { pendingQuestion: question } : {}), ...(action ? { pendingAction: action } : {}), ...(humanStep ? { pendingHumanStep: humanStep } : {}), ...(takenOver ? { takenOver } : {}), ...(machine ? { machine } : {}), ...(execution ? { execution } : {}), ...(failure ? { failure } : {}) } };
     }));
     const tasks = loaded.map(item => item.task);
     const replies = owner ? await this.messageReplies(conversation, scope, loaded.map(item => item.run)) : new Map<string, NonNullable<ReturnType<typeof runReply>>>();
@@ -1041,13 +1045,24 @@ export class ConversationService implements LifeThreadInbox {
   /**
    * Puts a failed task down: it stays in the list with its Run, but no longer reads as stuck or waiting on the owner.
    * Only the failed Run it is given for is put down, so retrying the task later shows the new Run as usual.
+   * A task that never ran is ended instead: it leaves the focus, so the next message does not bring it straight back.
    */
   async putDown(id: string, taskId: string, input: unknown, scope: Ownership, actor?: Principal) {
     const body = z.object({ expectedRevision: z.number().int().nonnegative() }).strict().parse(input);
     const current = await this.store.get(id, scope);
     const task = current.tasks.find(item => item.id === taskId);
     if (!task) throw new NotFound('Unknown task');
-    if (!task.latestRunId) throw new Conflict('这件任务还没有执行过，不需要放下');
+    if (!task.latestRunId) {
+      const ended = await this.store.mutate(id, scope, draft => {
+        if (draft.revision !== body.expectedRevision) throw new Conflict('对话已变化，请先刷新再结束');
+        const target = draft.tasks.find(item => item.id === taskId)!;
+        if (target.pendingMessageId || target.latestRunId) throw new Conflict('这件任务已经开始执行，请先刷新');
+        if (target.handoff?.state === 'negotiating') throw new Conflict('正在和对方商量交接，等有了结果再结束');
+        target.endedAt = new Date().toISOString();
+        if (draft.focusTaskId === taskId) delete draft.focusTaskId;
+      });
+      return this.view(ended, scope, actor);
+    }
     const run = await this.runs.get(task.latestRunId, scope);
     if (run.status !== 'failed') throw new Conflict('只有失败的任务可以放下');
     const updated = await this.store.mutate(id, scope, draft => {
@@ -1108,6 +1123,7 @@ export class ConversationService implements LifeThreadInbox {
       if (!receiver) throw new Conflict('还没有要交给谁');
       if (receiver.id === giver) throw new Conflict('不能交给自己');
       task.handoff = { offerId: `handoff_${randomUUID()}`, from: giver, to: receiver.id, toName: receiver.name, ...(current?.note ? { note: current.note } : {}), state: 'negotiating', at: new Date().toISOString() };
+      delete task.endedAt;
     });
   }
   /** The owner says go: 「交给 X」 on the task. */
@@ -1225,6 +1241,7 @@ export class ConversationService implements LifeThreadInbox {
   }
   private setFocus(conversation: Conversation, taskId: string) {
     conversation.focusTaskId = taskId;
+    delete conversation.tasks.find(task => task.id === taskId)?.endedAt;
     conversation.recentTaskIds = [taskId, ...conversation.recentTaskIds.filter(id => id !== taskId)].slice(0, 10);
   }
 
@@ -1356,6 +1373,8 @@ export class ConversationService implements LifeThreadInbox {
         task.pendingMessageId = message.id;
       }
       current.messages.push(message);
+      // Talking about an ended task again, or running it, brings it back. A Bot's own late line does not.
+      if (route.status === 'routed' && (body.intent === 'execute' || speaker.role !== 'agent')) for (const item of current.tasks) if (route.taskIds.includes(item.id)) delete item.endedAt;
       if (route.status === 'routed' && route.focusEffect === 'switch' && route.taskIds.length === 1) this.setFocus(current, route.taskIds[0]!);
     });
     const posted = updated.messages.find(message => message.keyHash === keyHash)!;

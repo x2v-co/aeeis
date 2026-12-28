@@ -372,7 +372,7 @@ export function projectChannelBoard(roomId: string, events: readonly BoardEvent[
       ...(ownerId && home && ownerId !== home ? { movedFrom: home } : {}),
       ...(task ? { title: task.title } : {}),
       status,
-      ...(task?.putDown && status === 'failed' ? { putDown: true as const } : {}),
+      ...(task?.putDown && (status === 'failed' || status === 'discussion') ? { putDown: true as const } : {}),
       ...(runId ? { runId } : {}),
       column: boardColumn(status, decision, runId),
       ...(task?.runRevision !== undefined ? { runRevision: task.runRevision } : {}),

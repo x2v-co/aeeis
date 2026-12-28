@@ -13,6 +13,9 @@ export interface ConversationTask {
   /** The owner put this task down after this Run failed, when it had this many events. A retry of the Run after
    * that, or a new Run, brings the task back on its own. */
   putDownRun?: { id: string; eventSeq: number };
+  /** The owner ended this task while it was only being discussed. Saying more about it, making it the focus, handing
+   * it over or running it clears this. */
+  endedAt?: string;
   /** Handing this task to another Bot from a private chat (no group needed). The two Bots talk it over in their side
    * thread; an accepted handoff puts a new task in the receiver's chat and links it here. */
   handoff?: TaskHandoff;
@@ -40,7 +43,7 @@ export function conversationTaskOrder<T extends { priority?: number }>(tasks: re
     return leftRank - rightRank || left.index - right.index;
   }).map(item => item.task);
 }
-/** Nothing is left to do here: it succeeded, was cancelled, its failure was put down, or another Bot took it over
+/** Nothing is left to do here: it succeeded, was cancelled, was ended or put down by the owner, or another Bot took it over
  * before it ran. A new execution being prepared brings the task back. Such tasks are folded away and not counted. */
 export function conversationTaskFinished(task: { status: string; putDown?: boolean; pendingMessageId?: string; handoff?: { state: string } }): boolean {
   if (task.pendingMessageId) return false;

@@ -2988,7 +2988,7 @@ function updateConversationControls(): void {
   for (const id of ['conversation-new', 'conversation-select', 'conversation-clear-focus']) ($<HTMLButtonElement | HTMLSelectElement>(id)).disabled = locked;
   for (const id of ['conversation-refresh', 'conversation-sync']) $<HTMLButtonElement>(id).disabled = conversationBusy || conversationRefreshing || !conversation;
   $<HTMLButtonElement>('conversation-clear-focus').disabled ||= !conversation?.focusTaskId;
-  document.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>('#conversation-tasks-strip button[data-change-focus], #conversation-tasks-strip button[data-priority], #conversation-tasks-strip button[data-approve], #conversation-tasks-strip button[data-approve-once], #conversation-tasks-strip button[data-reject-submit], #conversation-tasks-strip button[data-answer-submit], #conversation-tasks-strip button[data-retry], #conversation-tasks-strip button[data-run-pause], #conversation-tasks-strip button[data-run-resume], #conversation-tasks-strip button[data-reconcile-submit], #conversation-tasks-strip textarea[data-answer], #conversation-tasks-strip textarea[data-reconcile], #conversation-tasks-strip textarea[data-reject], #group-transcript button[data-approve], #group-transcript button[data-approve-once], #group-transcript button[data-reject-submit], #group-transcript button[data-answer-submit], #group-transcript textarea[data-reject], #group-transcript textarea[data-answer], #conversation-messages button[data-plan-start], #conversation-messages button[data-plan-revise], #conversation-messages button[data-plan-cancel], #conversation-messages button[data-plan-revise-submit], #conversation-messages textarea[data-plan-feedback], #conversation-messages button[data-card-decision], #conversation-messages button[data-question-submit], #conversation-messages textarea[data-question-answer]').forEach(control => {
+  document.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>('#conversation-tasks-strip button[data-change-focus], #conversation-tasks-strip button[data-priority], #conversation-tasks-strip button[data-approve], #conversation-tasks-strip button[data-approve-once], #conversation-tasks-strip button[data-reject-submit], #conversation-tasks-strip button[data-answer-submit], #conversation-tasks-strip button[data-retry], #conversation-tasks-strip button[data-run-pause], #conversation-tasks-strip button[data-run-resume], #conversation-tasks-strip button[data-run-cancel], #conversation-tasks-strip button[data-end-task], #conversation-messages button[data-run-pause], #conversation-messages button[data-run-resume], #conversation-messages button[data-run-cancel], #conversation-tasks-strip button[data-reconcile-submit], #conversation-tasks-strip textarea[data-answer], #conversation-tasks-strip textarea[data-reconcile], #conversation-tasks-strip textarea[data-reject], #group-transcript button[data-approve], #group-transcript button[data-approve-once], #group-transcript button[data-reject-submit], #group-transcript button[data-answer-submit], #group-transcript textarea[data-reject], #group-transcript textarea[data-answer], #conversation-messages button[data-plan-start], #conversation-messages button[data-plan-revise], #conversation-messages button[data-plan-cancel], #conversation-messages button[data-plan-revise-submit], #conversation-messages textarea[data-plan-feedback], #conversation-messages button[data-card-decision], #conversation-messages button[data-question-submit], #conversation-messages textarea[data-question-answer]').forEach(control => {
     control.disabled = control.dataset.boundary === 'true' || locked || (Boolean(control.dataset.priority) && conversationNeedsRefresh);
   });
   const surface = rosterView();
@@ -4097,7 +4097,7 @@ function blockedCaption(status: string): string {
   return '';
 }
 function taskStateLabel(task: ConversationTaskView): string {
-  if (task.putDown) return '已放下';
+  if (task.putDown) return task.status === 'discussion' ? '已结束' : '已放下';
   if (task.status === 'discussion') return '仅讨论，未执行';
   if (task.status === 'preparing') return '正在准备执行';
   return runStatusLabel(task.status);
@@ -7103,6 +7103,24 @@ function taskActivity(task: ConversationTaskView): string {
     default: return '';
   }
 }
+const ENDED_RUN = ['succeeded', 'failed', 'cancelled'];
+/** 暂停 or 继续, whichever the Run can take now. Nothing while a person has taken it over. */
+function pauseButton(task: ConversationTaskView): HTMLButtonElement | undefined {
+  if (['queued', 'planning', 'running', 'reviewing'].includes(task.status)) {
+    const pause = dashboardButton('暂停', () => controlConversationRun(task, 'pause'));
+    pause.dataset.runPause = task.id;
+    return pause;
+  }
+  if (task.status !== 'paused' || task.takenOver) return undefined;
+  const resume = dashboardButton('继续', () => controlConversationRun(task, 'resume'));
+  resume.dataset.runResume = task.id;
+  return resume;
+}
+function cancelButton(task: ConversationTaskView): HTMLButtonElement {
+  const cancel = dashboardButton('取消任务', () => cancelConversationTask(task, 'list'));
+  cancel.dataset.runCancel = task.id; cancel.className = 'decision-danger';
+  return cancel;
+}
 /** A task's Run, shown in the transcript under the message that started it: status, what it is doing, progress and the plan. Its buttons use the same Run commands as the task table. */
 function conversationPlanCard(task: ConversationTaskView, feedbackDraft = ''): HTMLElement {
   const card = element('section', '', 'plan-card');
@@ -7160,6 +7178,12 @@ function conversationPlanCard(task: ConversationTaskView, feedbackDraft = ''): H
     revision.hidden = !feedbackDraft;
     revise.addEventListener('click', () => revise.setAttribute('aria-expanded', String(!revision.hidden)));
     card.append(actions, revision);
+  } else if (task.runId && !ENDED_RUN.includes(task.status) && task.status !== 'unreadable') {
+    const actions = element('div', '', 'plan-card-actions');
+    const pauseOrResume = pauseButton(task);
+    if (pauseOrResume) actions.append(pauseOrResume);
+    actions.append(cancelButton(task));
+    card.append(actions);
   }
   return card;
 }
@@ -7728,17 +7752,14 @@ function renderConversation(): void {
         give.title = '两位 Bot 在它们的侧线程里商量，对方接下才转过去';
         actions.append(give);
       }
-      if (runId && ['queued', 'planning', 'running', 'reviewing'].includes(task.status)) {
-        const pause = dashboardButton('暂停', () => controlConversationRun(task, 'pause'));
-        pause.dataset.runPause = task.id;
-        actions.append(pause);
+      if (!done && task.status === 'discussion' && task.handoff?.state !== 'negotiating') {
+        const end = dashboardButton('结束', () => putDownConversationTask(task.id));
+        end.dataset.endTask = task.id; end.title = '做完了或不做了，收进「已完成」。再聊到它时会自己回来';
+        actions.append(end);
       }
-      if (runId && task.status === 'paused' && task.takenOver) actions.append(element('small', '人已接管。做完后在工作台写说明交还。'));
-      else if (runId && task.status === 'paused') {
-        const resume = dashboardButton('继续', () => controlConversationRun(task, 'resume'));
-        resume.dataset.runResume = task.id;
-        actions.append(resume);
-      }
+      const pauseOrResume = runId ? pauseButton(task) : undefined;
+      if (pauseOrResume) actions.append(pauseOrResume);
+      else if (runId && task.status === 'paused') actions.append(element('small', '人已接管。做完后在工作台写说明交还。'));
       if (runId && (task.status === 'unknown' || task.status === 'waiting_external')) {
         const field = document.createElement('textarea');
         field.className = 'conversation-answer'; field.maxLength = 2000; field.rows = 2;
@@ -7750,11 +7771,7 @@ function renderConversation(): void {
         submit.dataset.reconcileSubmit = task.id;
         actions.append(field, submit);
       }
-      if (runId && !['succeeded', 'failed', 'cancelled'].includes(task.status)) {
-        const cancel = dashboardButton('取消任务', () => cancelConversationTask(task, 'list'));
-        cancel.dataset.runCancel = task.id; cancel.className = 'decision-danger';
-        actions.append(cancel);
-      }
+      if (runId && !ENDED_RUN.includes(task.status)) actions.append(cancelButton(task));
       if (runId) { const view = button('查看运行', async () => openConversationRun(runId)); view.type = 'button'; actions.append(view); }
       if (runId && task.memory?.activeSummaries) { const memory = button('查看任务记忆', async () => openConversationMemory(runId)); memory.type = 'button'; actions.append(memory); }
       row.append(rank, name, status, actions); (done ? finishedBody : taskBody)?.append(row);
@@ -8021,7 +8038,7 @@ function prepareConversationReply(item: ConversationMessageView): void {
   $('conversation-reply-label').textContent = `回复：${item.text.slice(0, 160)}`;
   updateConversationControls(); $<HTMLTextAreaElement>('conversation-text').focus();
 }
-/** Puts a failed task down: it stays listed with its Run, but stops counting as stuck or waiting on you. */
+/** Puts a failed task down, or ends one that was only discussed: it stays listed, but stops counting as in hand. */
 async function putDownConversationTask(taskId: string): Promise<void> {
   if (!conversation || conversationBusy || conversationAttempt || conversationNeedsRefresh) return;
   const epoch = conversationEpoch, id = conversation.id;
@@ -8030,7 +8047,9 @@ async function putDownConversationTask(taskId: string): Promise<void> {
     const view = await api<ConversationView>(`/conversations/${encodeURIComponent(id)}/tasks/${encodeURIComponent(taskId)}/put-down`, { expectedRevision: conversation.revision });
     if (epoch === conversationEpoch) {
       acceptConversation(view);
-      $('conversation-status').textContent = '已放下。它留在任务列表里，运行记录也还在；想再做时点“重试”。';
+      $('conversation-status').textContent = view.tasks.find(task => task.id === taskId)?.status === 'discussion'
+        ? '已结束，收进了「已完成」。再聊到它时会自己回来。'
+        : '已放下。它留在任务列表里，运行记录也还在；想再做时点“重试”。';
     }
   } catch (error) {
     if (epoch === conversationEpoch) {
