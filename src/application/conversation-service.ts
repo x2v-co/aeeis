@@ -5,7 +5,7 @@ import { countDrafts } from '../drafts.js';
 export { readableReply } from '../readable-answer.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { visibleConversationMessages, conversationTaskOrder, type Conversation, type ConversationMessage, type ConversationMessageSource, type ConversationRoute, type ConversationSpeaker, type ConversationStore, type ConversationTask, type TaskHandoff } from '../conversations.js';
+import { visibleConversationMessages, conversationTaskFinished, conversationTaskOrder, type Conversation, type ConversationMessage, type ConversationMessageSource, type ConversationRoute, type ConversationSpeaker, type ConversationStore, type ConversationTask, type TaskHandoff } from '../conversations.js';
 import { BrainAccessDenied, brainClaimInputSchema, type BrainClaim, type GovernedBrain } from '../brain.js';
 import type { Ownership, Principal } from '../security/principal.js';
 import { requestSchema, type AgentRun } from '../runtime/contracts.js';
@@ -524,19 +524,8 @@ export class ConversationService implements LifeThreadInbox {
   async list(scope: Ownership) {
     const conversations = await this.store.list(scope);
     return Promise.all(conversations.map(async ({ id, title, revision, updatedAt, focusTaskId, tasks, agentId, standingInstruction, botOwner }) => {
-      const runs = await this.latestRuns(tasks, scope);
-      const items = tasks.map(task => {
-        if (!task.latestRunId) return { id: task.id, title: task.title, status: task.pendingMessageId ? 'preparing' : 'discussion' };
-        try {
-          const run = runs.value(task.latestRunId);
-          // A failed task the owner put down no longer holds the Bot's status.
-          return { id: task.id, title: task.title, status: putDown(task, run) ? 'put_down' : run.status };
-        } catch (error) {
-          if (error instanceof NotFound) return { id: task.id, title: task.title, status: 'discussion' };
-          return { id: task.id, title: task.title, status: 'unreadable' };
-        }
-      });
-      return { id, title, revision, updatedAt, focusTaskId, taskCount: tasks.length, presence: lifePresence(items), ...(agentId ? { agentId } : {}), ...(botOwner ? { botOwner } : {}), ...(standingInstruction ? { hasStandingInstruction: true } : {}) };
+      const items = await this.taskStatuses(tasks, scope);
+      return { id, title, revision, updatedAt, focusTaskId, taskCount: items.filter(item => !item.finished).length, presence: lifePresence(items), ...(agentId ? { agentId } : {}), ...(botOwner ? { botOwner } : {}), ...(standingInstruction ? { hasStandingInstruction: true } : {}) };
     }));
   }
   async get(id: string, scope: Ownership, actor?: Principal, before?: string) {
@@ -554,6 +543,22 @@ export class ConversationService implements LifeThreadInbox {
 
   private ownerActor(actor: Principal | undefined, scope: Ownership): actor is Principal {
     return Boolean(actor && actor.id === scope.owner && actor.tenantId === scope.tenantId && actor.roles.includes('owner'));
+  }
+  /** Each task's status on the roster, and whether it is finished: finished tasks are not counted and hold no rank. */
+  private async taskStatuses(tasks: readonly ConversationTask[], scope: Ownership) {
+    const runs = await this.latestRuns(tasks, scope);
+    const statusOf = (task: ConversationTask): string => {
+      if (!task.latestRunId) return task.pendingMessageId ? 'preparing' : 'discussion';
+      try {
+        const run = runs.value(task.latestRunId);
+        // A failed task the owner put down no longer holds the Bot's status.
+        return putDown(task, run) ? 'put_down' : run.status;
+      } catch (error) { return error instanceof NotFound ? 'discussion' : 'unreadable'; }
+    };
+    return tasks.map(task => {
+      const status = statusOf(task);
+      return { id: task.id, title: task.title, status, finished: conversationTaskFinished({ ...task, status }) };
+    });
   }
   /** Every task's latest Run in one read. */
   private latestRuns(tasks: readonly ConversationTask[], scope: Ownership) {
@@ -1177,12 +1182,17 @@ export class ConversationService implements LifeThreadInbox {
   }
   async priority(id: string, taskId: string, input: unknown, scope: Ownership, actor?: Principal) {
     const body = z.object({ expectedRevision: z.number().int().nonnegative(), direction: z.enum(['higher', 'lower']) }).strict().parse(input);
+    const statuses = await this.taskStatuses((await this.store.get(id, scope)).tasks, scope);
+    const finished = new Set(statuses.filter(item => item.finished).map(item => item.id));
     const updated = await this.store.mutate(id, scope, current => {
       if (current.revision !== body.expectedRevision) throw new Conflict('对话已变化，请先刷新再调整优先级');
       if (!current.tasks.some(task => task.id === taskId)) throw new NotFound('Unknown task');
       const ordered = conversationTaskOrder(current.tasks);
       const index = ordered.findIndex(task => task.id === taskId);
-      const swap = body.direction === 'higher' ? index - 1 : index + 1;
+      // Finished tasks are folded away on the page, so a move trades places with the next task still in the list.
+      const step = body.direction === 'higher' ? -1 : 1;
+      let swap = index + step;
+      while (ordered[swap] && finished.has(ordered[swap]!.id)) swap += step;
       if (swap < 0 || swap >= ordered.length) throw new Conflict('这项任务的优先级已经到头');
       const next = ordered.slice();
       const moving = next[index]!;
