@@ -140,6 +140,7 @@ async function main() {
   ]);
   const [{ REPLY_SYSTEM, replySchema, replyTasks }, { DISCUSSION_REPLY_SYSTEM }] = await Promise.all([import(join(root, 'dist', 'bot-team.js')), import(join(runtime, 'http.js'))]);
   const model = new HttpModelAdapter(modelConfig.baseUrl, modelConfig.model, modelConfig.apiKey, undefined, Number(process.env.AEEIS_MODEL_TIMEOUT_MS ?? 180_000), undefined, modelConfig.allowInsecureHttp, undefined, modelTransportConfig(process.env));
+  const [earlier, readable, drafts, sourceCheck] = await Promise.all([import(join(runtime, 'earlier-reports.js')), import(join(root, 'dist', 'readable-answer.js')), import(join(root, 'dist', 'drafts.js')), import(join(runtime, 'source-check.js'))]);
   let judge;
   if (args.judge) {
     const judgeUrl = process.env.AEEIS_EVAL_JUDGE_BASE_URL, judgeModel = process.env.AEEIS_EVAL_JUDGE_MODEL;
@@ -148,20 +149,22 @@ async function main() {
   }
   const deps = {
     root, clock: runClock,
-    createEngine: () => {
+    createEngine: ({ tools } = {}) => {
       const repository = new InMemoryRunRepository();
       // Records what each model call reported, for cases (Bot replies) whose usage is not kept on a Run.
       const usage = [];
       const recorded = new Proxy(model, { get: (target, key) => key === 'complete'
         ? async request => { const response = await target.complete(request); usage.push(response.usage); return response; }
         : typeof target[key] === 'function' ? target[key].bind(target) : target[key] });
-      const engine = new AgentEngine(repository, { model: recorded, executionLimits: executionLimitsConfig(process.env) });
+      const engine = new AgentEngine(repository, { model: recorded, ...(tools ? { tools } : {}), executionLimits: executionLimitsConfig(process.env) });
       return { repository, engine, usage, followUp: (parent, request) => askFollowUp(ThreadService, repository, engine, parent, request) };
     },
     chatSystems: { 'team-reply': REPLY_SYSTEM, 'discussion-reply': DISCUSSION_REPLY_SYSTEM },
     chatParsers: chatReplyParsers({ replySchema, replyTasks }),
     schemas: { 'project-pulse/1': contracts.projectPulseArtifactSchema, 'fillable-pdf/1': contracts.fillablePdfArtifactSchema },
     baseEvidenceRef,
+    routineMaterials: earlier,
+    report: { ...readable, ...drafts, ...sourceCheck },
   };
   console.log(`AEEIS evals · ${base.mode} · ${model.pin.model} · prompt ${model.pin.promptVersion} · ${cases.length} cases`);
   const results = [];

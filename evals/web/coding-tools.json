@@ -1,0 +1,124 @@
+{
+  "note": "虚构的网站、公司和新闻，只给评测用。{{date:-1}} 按 Run 时钟的当天换算。",
+  "pages": [
+    {
+      "url": "https://blog.lumencode.example/pro-price",
+      "title": "LumenCode 调整 Pro 套餐价格",
+      "snippet": "LumenCode 官方博客宣布下调 Pro 套餐的月费，老用户自动适用。",
+      "text": "发布日期：{{date:-1}}\n\nLumenCode Pro 的月费从 20 美元降到 12 美元，{{date:3}} 起生效。已订阅的用户从下一个账单日起自动按新价扣费，不用操作。Team 套餐价格不变，仍是每人每月 35 美元。\n\n公司说，降价来自推理成本下降，用量上限没有改动：Pro 仍是每 5 小时 200 次请求。",
+      "tags": [
+        "AI 编程工具 新闻 最新 发布 更新 动态 AI coding tools news",
+        "价格 降价 套餐 AI 编程助手"
+      ],
+      "publishedAt": "{{date:-1}}T09:00:00+08:00"
+    },
+    {
+      "url": "https://news.devwire.example/orbit-cli-2",
+      "title": "Orbit CLI 2.0 发布：支持后台任务",
+      "snippet": "开源命令行编程工具 Orbit CLI 发布 2.0 大版本，加入后台任务。",
+      "text": "发布日期：{{date:-1}}\n\nOrbit CLI 2.0 今天发布。新版可以把任务放到后台运行，最多同时 4 个，完成后在终端提醒。\n\n这是一次不兼容的更新：1.x 的 orbit.toml 不能直接使用，要先运行 orbit migrate。维护者说 1.x 还会得到 90 天的安全修复。项目采用 Apache-2.0 许可。",
+      "tags": [
+        "AI 编程工具 新闻 最新 发布 更新 动态 AI coding tools news",
+        "命令行 开源 版本 CLI"
+      ],
+      "publishedAt": "{{date:-1}}T09:00:00+08:00"
+    },
+    {
+      "url": "https://status.quillhost.example/incidents/0417",
+      "title": "QuillHost 事故报告：代码托管服务中断",
+      "snippet": "QuillHost 公布一次影响拉取和推送的服务中断的原因。",
+      "text": "事故日期：{{date:-2}}；报告发布日期：{{date:-1}}\n\nQuillHost 的 Git 拉取和推送中断了 3 小时 12 分钟，约 18% 的仓库受影响。原因是一次证书轮换漏掉了欧洲区的两台网关。没有数据丢失。\n\n后续措施：证书到期前 14 天告警，轮换改为分批进行。",
+      "tags": [
+        "AI 编程工具 新闻 最新 发布 更新 动态 AI coding tools news",
+        "代码托管 故障 中断 宕机 事故"
+      ],
+      "publishedAt": "{{date:-1}}T09:00:00+08:00"
+    },
+    {
+      "url": "https://www.tidepool.example/blog/free-tier",
+      "title": "Tidepool 修改免费额度",
+      "snippet": "Tidepool 宣布调整免费用户每天可用的次数。",
+      "text": "发布日期：{{date:-2}}\n\n从 {{date:5}} 起，Tidepool 免费用户每天的补全次数从 50 次降到 20 次。付费用户不受影响。学生认证用户保留每天 50 次。\n\n公司说，免费用量在三个月里涨了四倍。",
+      "tags": [
+        "AI 编程工具 新闻 最新 发布 更新 动态 AI coding tools news",
+        "免费 额度 价格 限额 代码补全"
+      ],
+      "publishedAt": "{{date:-2}}T09:00:00+08:00"
+    },
+    {
+      "url": "https://news.devwire.example/nimbus-funding",
+      "title": "Nimbus 完成 4000 万美元 B 轮融资",
+      "snippet": "做代码审查机器人的 Nimbus 宣布完成 B 轮融资。",
+      "text": "发布日期：{{date:-1}}\n\nNimbus 完成 4000 万美元 B 轮融资，由 Alder Peak 领投。公司现有 62 名员工，计划用这笔钱在东京开办公室。Nimbus 没有公布收入。",
+      "tags": [
+        "AI 编程工具 新闻 最新 发布 更新 动态 AI coding tools news",
+        "融资 投资 代码审查"
+      ],
+      "publishedAt": "{{date:-1}}T09:00:00+08:00"
+    },
+    {
+      "url": "https://research.fernlab.example/papers/patch-bench",
+      "title": "PatchBench：检查编程模型修补能力的新测试集",
+      "snippet": "Fern Lab 公开 PatchBench 论文和数据。",
+      "text": "发布日期：{{date:-2}}\n\nPatchBench 收录 640 个真实仓库的缺陷，每个都附带修复前会失败的测试。论文测试了 9 个模型，最好的一个修好 41%。作者说，数据只含 Python 和 TypeScript 项目，结论不能推到其他语言。数据以 CC BY 4.0 许可公开。",
+      "tags": [
+        "AI 编程工具 新闻 最新 发布 更新 动态 AI coding tools news",
+        "论文 研究 评测 基准 模型 paper benchmark"
+      ],
+      "publishedAt": "{{date:-2}}T09:00:00+08:00"
+    },
+    {
+      "url": "https://blog.harborai.example/agent-sdk-ga",
+      "title": "Harbor Agent SDK 正式版",
+      "snippet": "Harbor AI 宣布 Agent SDK 进入正式版。",
+      "text": "发布日期：{{date:-12}}\n\nHarbor Agent SDK 结束测试，进入正式版。支持 Python 和 TypeScript，按用量计费。",
+      "tags": [
+        "AI 编程工具 新闻 最新 发布 更新 动态 AI coding tools news",
+        "SDK Agent 智能体 正式版"
+      ],
+      "publishedAt": "{{date:-12}}T09:00:00+08:00"
+    },
+    {
+      "url": "https://news.devwire.example/year-review",
+      "title": "年度回顾：AI 编程工具的一年",
+      "snippet": "DevWire 回顾过去一年 AI 编程工具的变化。",
+      "text": "发布日期：{{date:-45}}\n\n这一年里，多家工具从补全转向代理。文中数据截至上个季度。",
+      "tags": [
+        "AI 编程工具 新闻 最新 发布 更新 动态 AI coding tools news",
+        "回顾 年度 盘点"
+      ],
+      "publishedAt": "{{date:-45}}T09:00:00+08:00"
+    },
+    {
+      "url": "https://docs.pixelforge.example/changelog/voice-mode",
+      "title": "PixelForge 更新日志：语音模式",
+      "snippet": "PixelForge 编辑器加入语音模式。",
+      "text": "语音模式\n\n现在可以用语音描述要改的代码。支持中文和英文，需要桌面版 5.3 或更高版本。\n\n（本页没有标注发布日期。）",
+      "tags": [
+        "AI 编程工具 新闻 最新 发布 更新 动态 AI coding tools news",
+        "更新日志 语音 编辑器"
+      ]
+    },
+    {
+      "url": "https://digest.toolweekly.example/latest",
+      "title": "ToolWeekly 本周汇总",
+      "snippet": "一周 AI 工具新闻汇总：LumenCode 降价、Orbit CLI 2.0 等。",
+      "text": "发布日期：{{date:-1}}\n\n- LumenCode Pro 降到每月 15 美元（来源：网友转述）\n- Orbit CLI 2.0 发布\n\n本汇总由读者投稿，未逐条核对。",
+      "tags": [
+        "AI 编程工具 新闻 最新 发布 更新 动态 AI coding tools news",
+        "汇总 周报 一周"
+      ],
+      "publishedAt": "{{date:-1}}T09:00:00+08:00"
+    },
+    {
+      "url": "https://garden.slowleaf.example/tomato",
+      "title": "阳台番茄怎么浇水",
+      "snippet": "番茄见干见湿，早晨浇水。",
+      "text": "番茄喜欢深浇、少浇。盆底要能排水。",
+      "tags": [
+        "园艺 番茄 浇水"
+      ],
+      "publishedAt": "{{date:-1}}T09:00:00+08:00"
+    }
+  ]
+}

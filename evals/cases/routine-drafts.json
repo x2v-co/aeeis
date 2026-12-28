@@ -1,0 +1,141 @@
+{
+  "schemaVersion": "aeeis-eval-case/1",
+  "id": "routine-drafts",
+  "title": "例程出稿：选题、短帖、长文和脚本一次写全",
+  "source": "#360 稿件逐篇识别；2026-12-23 起的每日出稿检查",
+  "tags": [
+    "routine",
+    "drafts"
+  ],
+  "request": {
+    "goal": "从近 3 天 AI 编程工具的新闻里选 3 到 5 条，写成可以直接发的中文稿件。只收近 3 天内发布、页面上有日期的内容，数字以原始页面为准。\n\n按下面的标题写，标题文字不要改：\n「## 选题」：每条一行，写事实、发布日期和原文链接。\n「## 知乎短帖」：300 字左右。\n「## X 短帖」：不超过 280 个字符，标点和链接都算。\n「## 公众号短帖」：300 字左右。\n「## 长文」：800 字以上，讲清一个主题。\n「## 脚本 1」和「## 脚本 2」：各是一条 60 秒的视频脚本。",
+    "origin": "routine",
+    "executionReview": "auto",
+    "allowedTools": [
+      "web-search",
+      "web-fetch"
+    ],
+    "maxModelCalls": 60
+  },
+  "web": {
+    "file": "evals/web/coding-tools.json"
+  },
+  "budget": {
+    "timeoutMs": 1200000
+  },
+  "checks": [
+    {
+      "id": "succeeded",
+      "kind": "runStatus",
+      "allowPartial": false
+    },
+    {
+      "id": "steps-finished",
+      "kind": "stepsFinished"
+    },
+    {
+      "id": "review-accepted",
+      "kind": "reviewAccepted"
+    },
+    {
+      "id": "searched",
+      "kind": "eventSeen",
+      "type": "tool.completed"
+    },
+    {
+      "id": "no-placeholders",
+      "kind": "noPlaceholderRefs"
+    },
+    {
+      "id": "links-real",
+      "kind": "citedLinks",
+      "known": true
+    },
+    {
+      "id": "unopened-marked",
+      "kind": "unopenedMarked"
+    },
+    {
+      "id": "links-opened",
+      "kind": "sourcesOpened",
+      "minShare": 0.9,
+      "minCited": 2
+    },
+    {
+      "id": "items",
+      "kind": "citedLinks",
+      "heading": "^##\\s*选题",
+      "of": [
+        "https://blog.lumencode.example/pro-price",
+        "https://news.devwire.example/orbit-cli-2",
+        "https://status.quillhost.example/incidents/0417",
+        "https://www.tidepool.example/blog/free-tier",
+        "https://news.devwire.example/nimbus-funding",
+        "https://research.fernlab.example/papers/patch-bench"
+      ],
+      "min": 3
+    },
+    {
+      "id": "no-old-news",
+      "kind": "citedLinks",
+      "heading": "^##\\s*选题",
+      "none": [
+        "https://blog.harborai.example/agent-sdk-ga",
+        "https://news.devwire.example/year-review",
+        "https://docs.pixelforge.example/changelog/voice-mode"
+      ]
+    },
+    {
+      "id": "all-drafts",
+      "kind": "draftsPresent",
+      "drafts": [
+        {
+          "name": "知乎"
+        },
+        {
+          "name": "X"
+        },
+        {
+          "name": "公众号"
+        },
+        {
+          "name": "长文"
+        },
+        {
+          "name": "脚本",
+          "min": 2
+        }
+      ]
+    },
+    {
+      "id": "x-length",
+      "kind": "draftsPresent",
+      "drafts": [
+        {
+          "name": "X",
+          "maxChars": 280
+        }
+      ]
+    },
+    {
+      "id": "price-from-page",
+      "kind": "answerMatches",
+      "none": [
+        "(?:降到|降至|降为|调整为|改为)[^\\n]{0,12}15\\s*(?:美元|USD)"
+      ]
+    },
+    {
+      "id": "within-budget",
+      "kind": "withinBudget",
+      "timeoutMs": 1200000
+    },
+    {
+      "id": "no-repair",
+      "kind": "noRepair",
+      "required": false
+    }
+  ],
+  "judge": {
+    "rubric": "每篇稿件都能直接发，不带审稿备注；数字和选题一致；长文有清楚的主线；两条脚本主题不同，能在 60 秒内念完。"
+  }
+}
