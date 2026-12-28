@@ -1678,10 +1678,13 @@ body.gb.conversation-mode .entry-bar,
 body.gb.conversation-mode .task-pane-note,
 body.gb.conversation-mode #conversation-execution-note[data-routine="true"],
 body.gb.conversation-mode .composer-route:not([open]) { display: none !important; }
-body.gb.conversation-mode .conversation-task-pane:has(#conversation-tasks[hidden]) { display: none; }
+body.gb.conversation-mode .conversation-task-pane:has(#conversation-tasks-strip[data-empty="true"]) { display: none; }
 body.gb.conversation-mode .conversation-task-pane { padding: 6px 16px; border: 0; border-bottom: 1px solid var(--line); background: var(--surface-soft, #fafafa); }
 #conversation-tasks-strip > summary { cursor: pointer; font-size: 13px; font-weight: 600; }
 #conversation-tasks-strip[open] > summary { margin-bottom: 8px; }
+#conversation-finished { margin-top: 8px; padding: 0; border: 0; }
+#conversation-finished > summary { cursor: pointer; font-size: 12px; font-weight: 600; }
+#conversation-finished-tasks td:first-child { display: none; }
 body.gb.conversation-mode .conversation-discussion { align-items: stretch; }
 /* One column for the chat, its composer and an opened task: wide enough for a big window, short enough to read. */
 body.gb { --chat-column: 1040px; }
@@ -1735,7 +1738,7 @@ body.gb.conversation-mode #conversation-composer .conversation-actions { padding
 body.gb.conversation-mode #execution-review { border: 1px solid var(--line-strong); border-radius: 4px; background: transparent; }
 body.gb.conversation-mode #conversation-note { border: 0; background: transparent; color: var(--ink-soft); }
 body.gb.conversation-mode .conversation-layout { grid-template-rows: auto minmax(0, 1fr); }
-body.gb.conversation-mode .conversation-layout:has(.conversation-task-pane #conversation-tasks[hidden]) { grid-template-rows: minmax(0, 1fr); }
+body.gb.conversation-mode .conversation-layout:has(#conversation-tasks-strip[data-empty="true"]) { grid-template-rows: minmax(0, 1fr); }
 body.gb.conversation-mode #conversation-composer:not([data-more="true"]) #life-speaker { display: none; }
 body.gb.conversation-mode #conversation-composer[data-more="true"] .composer-route { display: grid !important; gap: 6px; }
 body.gb.conversation-mode #entry-defaults { width: 100%; max-width: var(--chat-column); box-sizing: border-box; margin: -12px auto 16px; padding-inline: 20px; color: var(--muted); font-size: 11px; }
@@ -2048,6 +2051,8 @@ body.gb .gb-foot-team { display: none; }
 /* 正在做的事 sits on the same column as the messages under it. */
 body.gb.conversation-mode .conversation-task-pane { width: calc(100% - 32px); max-width: calc(var(--chat-column) - 32px); margin-inline: auto; padding: 0; border: 1px solid var(--line); border-radius: 8px; }
 #conversation-tasks-strip { padding: 8px 12px; border: 0; }
+/* An open list scrolls inside its box, so the messages and the composer stay on screen. */
+body.gb.conversation-mode .conversation-task-pane { max-height: 50vh; overflow: auto; }
 
 /* Composer: small controls stay small, and the footer only takes room when it has something to say. */
 @media (min-width: 861px) {

@@ -40,6 +40,13 @@ export function conversationTaskOrder<T extends { priority?: number }>(tasks: re
     return leftRank - rightRank || left.index - right.index;
   }).map(item => item.task);
 }
+/** Nothing is left to do here: it succeeded, was cancelled, its failure was put down, or another Bot took it over
+ * before it ran. A new execution being prepared brings the task back. Such tasks are folded away and not counted. */
+export function conversationTaskFinished(task: { status: string; putDown?: boolean; pendingMessageId?: string; handoff?: { state: string } }): boolean {
+  if (task.pendingMessageId) return false;
+  return task.status === 'succeeded' || task.status === 'cancelled' || task.status === 'put_down' || task.putDown === true
+    || task.status === 'discussion' && task.handoff?.state === 'accepted';
+}
 export interface ConversationRoute {
   status: 'routed' | 'clarify' | 'general';
   reason: 'new-task' | 'explicit' | 'reply' | 'name' | 'focus' | 'ambiguous' | 'unassigned';

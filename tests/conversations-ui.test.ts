@@ -1148,6 +1148,7 @@ describe('single-entry conversation workbench', () => {
   it('reorders the task dashboard and approves the visible plan without moving focus', async () => {
     const view = fixture();
     view.tasks[0] = { ...view.tasks[0]!, status: 'needs_approval', runId, latestRunId: runId, pendingApproval: { planVersion: 1, planHash: 'plan-hash', summary: '<img src=x onerror=alert(1)>发布计划' } };
+    view.tasks[1] = { ...view.tasks[1]!, status: 'paused' };
     const h = harness(view, { handler(url, request) {
       if (url.includes('/priority')) {
         const id = url.split('/tasks/')[1]?.split('/')[0];
@@ -1433,6 +1434,38 @@ describe('single-entry conversation workbench', () => {
     expect(h.posts.find(post => post.url.endsWith('/retry'))?.body).toEqual({});
     expect(el('conversation-focus').textContent).toContain('发布方案');
     expect(h.posts.filter(post => post.url.endsWith('/messages') || post.url.endsWith('/focus'))).toHaveLength(0);
+  });
+
+  it('folds finished tasks into a closed 已完成 section and counts only the ones still in hand', async () => {
+    const view = fixture();
+    const task = (id: string, status: string, more: object = {}) => ({ id, title: id, threadId: `thread_${id}`, status, runId, latestRunId: runId, ...more }) as any;
+    view.tasks = [task('t_done', 'succeeded', { createdAt: '2026-01-01T00:00:00.000Z' }), task('task_a', 'running', { title: '发布方案' }), task('t_cancelled', 'cancelled', { createdAt: '2026-01-02T00:00:00.000Z' }), task('t_failed', 'failed'),
+      task('t_down', 'failed', { putDown: true, createdAt: '2026-01-03T00:00:00.000Z' }), task('t_again', 'succeeded', { pendingMessageId: 'm_1' })];
+    const h = harness(view); start(h.fetch); await ready();
+    const ids = (table: string) => [...doc().querySelectorAll<HTMLElement>(`#${table} [data-task-id]`)].map(row => row.dataset.taskId);
+    await vi.waitFor(() => expect(ids('conversation-tasks')).toEqual(['task_a', 't_failed', 't_again']));
+    expect(ids('conversation-finished-tasks')).toEqual(['t_down', 't_cancelled', 't_done']);
+    const section = el<HTMLDetailsElement>('conversation-finished');
+    expect(section.hidden).toBe(false);
+    expect(section.open).toBe(false);
+    expect(el('conversation-finished-count').textContent).toBe('3 件');
+    expect(el('conversation-task-count').textContent).toBe('3 件 · 1 件等你');
+    const done = doc().querySelector<HTMLElement>('[data-task-id="t_done"]')!;
+    expect(done.textContent).toContain('查看运行');
+    expect(done.querySelector('[data-priority]')).toBeNull();
+    expect(doc().querySelector('[data-task-id="t_down"] [data-retry]')).not.toBeNull();
+  });
+
+  it('keeps the finished section, but no count of tasks, when everything is done', async () => {
+    const view = fixture();
+    view.tasks = view.tasks.map(task => ({ ...task, status: 'succeeded', runId, latestRunId: runId }));
+    const h = harness(view); start(h.fetch); await ready();
+    await vi.waitFor(() => expect(el('conversation-finished-count').textContent).toBe('2 件'));
+    expect(el('conversation-task-count').textContent).toBe('0 件');
+    expect(el('conversation-tasks-strip').dataset.empty).toBe('false');
+    expect(el('conversation-tasks-empty').hidden).toBe(false);
+    expect(el('conversation-tasks-empty').textContent).toBe('现在没有正在做的事。');
+    expect(el('chats').textContent).not.toContain('件事');
   });
 
   it('puts a failed task down from its row: it reads 已放下 and stops counting as waiting, while retry stays', async () => {
@@ -2129,7 +2162,7 @@ describe('entry bots and group chats', () => {
     expect(bots.textContent).toContain('研究');
     expect(bots.textContent).toContain('纪要');
     expect(bots.textContent).toContain('空闲');
-    expect(bots.textContent).toContain('2 件事');
+    expect(bots.textContent).toContain('1 件事');
     expect(bots.textContent).not.toContain('开始对话');
     const draft = el<HTMLTextAreaElement>('conversation-text');
     draft.value = '先别发出去';

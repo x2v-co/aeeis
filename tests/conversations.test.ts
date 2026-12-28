@@ -1434,6 +1434,24 @@ describe('single-entry conversation routing', () => {
     expect((await f.app.inject({ method: 'POST', url: `/api/conversations/${entry.id}/messages`, headers: f.headers, payload: { text: 'hello', expectedRevision: 0 } })).statusCode).toBe(400);
     expect((await f.fresh(entry.id)).messages).toHaveLength(0);
   });
+  it('leaves finished tasks out of the count, and moves a task past them', async () => {
+    const f = await fixture(), entry = await f.create();
+    const ids: string[] = [];
+    for (const title of ['任务甲', '任务乙', '任务丙']) ids.push((await f.addTask(entry.id, title)).message.route.taskIds[0] as string);
+    const [a, b, c] = ids as [string, string, string];
+    const started = await f.post(entry.id, { text: '执行任务乙', taskIds: [b], expectedRevision: (await f.fresh(entry.id)).revision, intent: 'execute' });
+    expect(started.statusCode, started.body).toBe(202);
+    const count = async () => (await f.app.inject({ method: 'GET', url: '/api/conversations', headers: f.headers })).json().find((item: { id: string }) => item.id === entry.id).taskCount;
+    expect(await count()).toBe(3);
+    await f.repository.mutate(started.json().runId, run => { run.status = 'succeeded'; });
+    expect(await count()).toBe(2);
+    const move = async (id: string, direction: string) => f.app.inject({ method: 'POST', url: `/api/conversations/${entry.id}/tasks/${id}/priority`, headers: f.headers, payload: { expectedRevision: (await f.fresh(entry.id)).revision, direction } });
+    const raised = await move(c, 'higher');
+    expect(raised.statusCode, raised.body).toBe(200);
+    const rank = (id: string) => raised.json().tasks.find((task: { id: string }) => task.id === id).priority;
+    expect([rank(c), rank(b), rank(a)]).toEqual([1, 2, 3]);
+    expect((await move(c, 'higher')).statusCode).toBe(409);
+  });
   it('reorders task priority without moving focus or starting work, and exposes the current plan for quick approval', async () => {
     const f = await fixture(), entry = await f.create();
     const a = await f.addTask(entry.id, '任务甲');

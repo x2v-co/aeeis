@@ -2,7 +2,7 @@ import { renderChannelManager } from './channel-management.js';
 import { STARTER_BOTS, starterBot } from '../starter-bots.js';
 import type { PlanComparison } from '../runtime/graphs.js';
 import { planningDecision, planningRefusal } from '../runtime/planning-shape.js';
-import { conversationTaskOrder, type ConversationMessageSource } from '../conversations.js';
+import { conversationTaskFinished, conversationTaskOrder, type ConversationMessageSource } from '../conversations.js';
 import { answerArtifact, readableAnswer } from '../readable-answer.js';
 import { HELD_REPORT_WORDS, heldReport } from '../rejected-report.js';
 import { findDrafts, type Draft } from '../drafts.js';
@@ -2852,7 +2852,7 @@ function resetConversation(clearStorage = true): void {
   pendingCalls.clear();
   conversationEpoch++; conversation = undefined; conversationList = []; conversationAttempt = undefined;
   conversationReplyId = undefined; conversationCorrectionId = undefined; conversationBusy = false; conversationRefreshing = false; conversationNeedsRefresh = false; conversationRenderSignature = '';
-  $('conversation-messages').replaceChildren(); $('conversation-tasks').replaceChildren();
+  $('conversation-messages').replaceChildren(); document.querySelectorAll('#conversation-tasks-strip tbody').forEach(body => body.replaceChildren());
   $<HTMLFormElement>('conversation-composer').reset();
   $('conversation-status').textContent = ''; $('conversation-error').textContent = ''; $('conversation-reply-label').textContent = ''; $('conversation-correction-label').textContent = '';
   $('working-memory-content').replaceChildren(); delete $('working-memory-content').dataset.signature; $('working-memory-panel').hidden = true;
@@ -2988,7 +2988,7 @@ function updateConversationControls(): void {
   for (const id of ['conversation-new', 'conversation-select', 'conversation-clear-focus']) ($<HTMLButtonElement | HTMLSelectElement>(id)).disabled = locked;
   for (const id of ['conversation-refresh', 'conversation-sync']) $<HTMLButtonElement>(id).disabled = conversationBusy || conversationRefreshing || !conversation;
   $<HTMLButtonElement>('conversation-clear-focus').disabled ||= !conversation?.focusTaskId;
-  document.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>('#conversation-tasks button[data-change-focus], #conversation-tasks button[data-priority], #conversation-tasks button[data-approve], #conversation-tasks button[data-approve-once], #conversation-tasks button[data-reject-submit], #conversation-tasks button[data-answer-submit], #conversation-tasks button[data-retry], #conversation-tasks button[data-run-pause], #conversation-tasks button[data-run-resume], #conversation-tasks button[data-reconcile-submit], #conversation-tasks textarea[data-answer], #conversation-tasks textarea[data-reconcile], #conversation-tasks textarea[data-reject], #group-transcript button[data-approve], #group-transcript button[data-approve-once], #group-transcript button[data-reject-submit], #group-transcript button[data-answer-submit], #group-transcript textarea[data-reject], #group-transcript textarea[data-answer], #conversation-messages button[data-plan-start], #conversation-messages button[data-plan-revise], #conversation-messages button[data-plan-cancel], #conversation-messages button[data-plan-revise-submit], #conversation-messages textarea[data-plan-feedback], #conversation-messages button[data-card-decision], #conversation-messages button[data-question-submit], #conversation-messages textarea[data-question-answer]').forEach(control => {
+  document.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>('#conversation-tasks-strip button[data-change-focus], #conversation-tasks-strip button[data-priority], #conversation-tasks-strip button[data-approve], #conversation-tasks-strip button[data-approve-once], #conversation-tasks-strip button[data-reject-submit], #conversation-tasks-strip button[data-answer-submit], #conversation-tasks-strip button[data-retry], #conversation-tasks-strip button[data-run-pause], #conversation-tasks-strip button[data-run-resume], #conversation-tasks-strip button[data-reconcile-submit], #conversation-tasks-strip textarea[data-answer], #conversation-tasks-strip textarea[data-reconcile], #conversation-tasks-strip textarea[data-reject], #group-transcript button[data-approve], #group-transcript button[data-approve-once], #group-transcript button[data-reject-submit], #group-transcript button[data-answer-submit], #group-transcript textarea[data-reject], #group-transcript textarea[data-answer], #conversation-messages button[data-plan-start], #conversation-messages button[data-plan-revise], #conversation-messages button[data-plan-cancel], #conversation-messages button[data-plan-revise-submit], #conversation-messages textarea[data-plan-feedback], #conversation-messages button[data-card-decision], #conversation-messages button[data-question-submit], #conversation-messages textarea[data-question-answer]').forEach(control => {
     control.disabled = control.dataset.boundary === 'true' || locked || (Boolean(control.dataset.priority) && conversationNeedsRefresh);
   });
   const surface = rosterView();
@@ -3611,11 +3611,12 @@ function lifeSummary(agentId: string): ConversationSummary | undefined {
   if (agentId === 'aeeis' && aeeisConversationId) return conversationList.find(item => item.id === aeeisConversationId) ?? (conversation?.id === aeeisConversationId ? conversation : undefined);
   return undefined;
 }
+/** Tasks still in hand. The server's count already leaves finished ones out. */
 function taskCountOf(item: ConversationSummary | undefined): number | undefined {
   if (!item) return undefined;
   if (typeof item.taskCount === 'number') return item.taskCount;
   const tasks = (item as ConversationView).tasks;
-  return Array.isArray(tasks) ? tasks.length : undefined;
+  return Array.isArray(tasks) ? tasks.filter(task => !conversationTaskFinished(task)).length : undefined;
 }
 function presenceFromTasks(all: Array<{ id: string; title: string; status: string; putDown?: true }>): LifePresence {
   // A failed task the owner put down no longer holds the Bot's status (the server's list does the same).
@@ -3667,12 +3668,14 @@ function lifePresence(agentId: string): LifePresence {
   if (tasks?.length) {
     const derived = presenceFromTasks(tasks);
     if (derived.state !== 'idle') return derived;
-    return { state: 'idle', label: `空闲 · ${tasks.length} 件事` };
+    const left = tasks.filter(task => !conversationTaskFinished(task)).length;
+    return { state: 'idle', label: left ? `空闲 · ${left} 件事` : '空闲' };
   }
   const fromHeld = presenceFromTasks(held);
   if (fromHeld.state !== 'idle') return fromHeld;
   if (listed?.presence && listed.presence.state !== 'idle' && !(listed.presence.taskId && away.has(listed.presence.taskId))) return listed.presence;
-  const count = Math.max(0, (taskCountOf(listed) ?? 0) - away.size) + held.length;
+  const awayLeft = new Set(boardHoldings.filter(item => item.fromId === agentId && !conversationTaskFinished(item)).map(item => item.taskId)).size;
+  const count = Math.max(0, (taskCountOf(listed) ?? 0) - awayLeft) + held.filter(task => !conversationTaskFinished(task)).length;
   if (count) return { state: 'idle', label: `空闲 · ${count} 件事` };
   return { state: 'idle', label: '空闲' };
 }
@@ -7629,6 +7632,7 @@ function renderConversation(): void {
     }
     target.value = [...target.options].some(option => option.value === previousTarget) ? previousTarget : '';
     const taskBody = $('conversation-tasks').querySelector('tbody');
+    const finishedBody = $('conversation-finished-tasks').querySelector('tbody');
     const answerDrafts = new Map<string, string>();
     const reconcileDrafts = new Map<string, string>();
     const rejectDrafts = new Map<string, string>();
@@ -7641,11 +7645,15 @@ function renderConversation(): void {
     taskBody?.querySelectorAll<HTMLTextAreaElement>('textarea[data-reject]').forEach(field => {
       if (field.dataset.reject) rejectDrafts.set(field.dataset.reject, field.value);
     });
-    taskBody?.replaceChildren();
-    const ordered = conversationTaskOrder(conversation?.tasks ?? []);
-    ordered.forEach((task, index) => {
+    taskBody?.replaceChildren(); finishedBody?.replaceChildren();
+    const everyTask = conversationTaskOrder(conversation?.tasks ?? []);
+    const ordered = everyTask.filter(task => !conversationTaskFinished(task));
+    // Newest first: the one that just finished is the one to look for.
+    const finished = everyTask.filter(conversationTaskFinished).sort((left, right) => (right.createdAt ?? '').localeCompare(left.createdAt ?? ''));
+    [...ordered, ...finished].forEach((task, index) => {
+      const done = index >= ordered.length;
       const row = document.createElement('tr'); row.className = 'conversation-task'; row.dataset.focused = String(task.id === conversation?.focusTaskId); row.dataset.taskId = task.id;
-      const rank = document.createElement('td'); rank.append(element('strong', String(index + 1)));
+      const rank = document.createElement('td'); if (!done) rank.append(element('strong', String(index + 1)));
       const name = document.createElement('td'); name.append(element('strong', task.title));
       if (task.memory) {
         const memoryText = task.memory.activeSummaries
@@ -7674,7 +7682,8 @@ function renderConversation(): void {
       const lower = dashboardButton('降低优先级', () => changeConversationPriority(task.id, 'lower'));
       lower.dataset.priority = 'lower'; lower.dataset.boundary = String(index === ordered.length - 1); lower.title = index === ordered.length - 1 ? '已经是最低优先级' : '把这项任务后移一位';
       const focus = button('设为讨论焦点', async () => changeConversationFocus(task.id)); focus.type = 'button'; focus.dataset.changeFocus = task.id;
-      actions.append(raise, lower, focus);
+      if (!done) actions.append(raise, lower);
+      actions.append(focus);
       const runId = task.runId ?? task.latestRunId;
       if (runId && task.pendingApproval) {
         const approve = dashboardButton('批准并执行', () => approveConversationTask(task, 'task'));
@@ -7748,11 +7757,15 @@ function renderConversation(): void {
       }
       if (runId) { const view = button('查看运行', async () => openConversationRun(runId)); view.type = 'button'; actions.append(view); }
       if (runId && task.memory?.activeSummaries) { const memory = button('查看任务记忆', async () => openConversationMemory(runId)); memory.type = 'button'; actions.append(memory); }
-      row.append(rank, name, status, actions); taskBody?.append(row);
+      row.append(rank, name, status, actions); (done ? finishedBody : taskBody)?.append(row);
     });
     $('conversation-tasks').hidden = ordered.length === 0;
     const waiting = ordered.filter(task => !task.putDown && ['needs_approval', 'needs_input', 'unknown', 'failed'].includes(task.status)).length;
-    $('conversation-task-count').textContent = ordered.length ? `${ordered.length} 件${waiting ? ` · ${waiting} 件等你` : ''}` : '';
+    $('conversation-task-count').textContent = ordered.length ? `${ordered.length} 件${waiting ? ` · ${waiting} 件等你` : ''}` : finished.length ? '0 件' : '';
+    $('conversation-tasks-strip').dataset.empty = String(everyTask.length === 0);
+    $('conversation-finished').hidden = finished.length === 0;
+    $('conversation-finished-count').textContent = `${finished.length} 件`;
+    $('conversation-tasks-empty').textContent = finished.length ? '现在没有正在做的事。' : '还没有正在做的事。人还在。可先讨论，或明确新建一件事。';
     const messages = $('conversation-messages');
     const planDrafts = new Map<string, string>();
     messages.querySelectorAll<HTMLTextAreaElement>('textarea[data-plan-feedback]').forEach(field => {
@@ -7834,7 +7847,7 @@ function renderConversation(): void {
     }
     $('conversation-earlier').hidden = !conversation?.hasEarlierMessages;
     $('conversation-empty').hidden = Boolean(conversation?.messages.length);
-    $('conversation-tasks-empty').hidden = Boolean(conversation?.tasks.length);
+    $('conversation-tasks-empty').hidden = Boolean(conversation?.tasks.some(task => !conversationTaskFinished(task)));
     const newest = conversation?.messages.at(-1);
     settle(newest?.role === 'user' && !newest.source && newest.id !== newestBefore);
   }
