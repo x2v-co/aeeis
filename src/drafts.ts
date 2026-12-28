@@ -71,7 +71,11 @@ const LABEL = '(?:推断|事实)';
 const LINE_START = '^(\\s*(?:>\\s*)*(?:(?:[-*+]|\\d+[.)、])\\s+)?(?:\\*\\*)?「?)';
 const BRACKET_LABEL = /[ \t]*【(?:事实|观点|推断|未核实|未核验)[^】\n]{0,12}】[ \t]*/g;
 const COLON_LABEL = new RegExp(`${LINE_START}(?:${LABEL}\\s*(?:[（(][^）)\\n]*[)）])?\\s*[:：]\\s*)+`, 'gm');
-const NOTE_LABEL = /[ \t]*[（(](?:均为|全部为[^（()）\n]{0,12})?(?:(?:价格)?事实|推断|观点)(?:\s*[＋+、，,/和与]\s*(?:事实|推断|观点))*(?:[，,][^）)\n]*)?[)）]/g;
+const NOTE_LABEL = /[ \t]*[（(](?:一句[，,]\s*|inference\s*\/\s*)?(?:均为|全部为[^（()）\n]{0,12})?(?:(?:价格)?事实|推断|观点)(?:\s*[＋+、，,/和与]\s*(?:事实|推断|观点))*(?:[，,][^）)\n]*)?[)）]/g;
+/** Inside a sentence only 推断：, right after a mark: "合起来，推断：…". "他的推断：" is the sentence's own words. */
+const INNER_LABEL = /([，,、:：（(])[ \t]*(?:推断[ \t]*[:：][ \t]*)+/g;
+/** A whole sentence that only tells the checker what is inferred, such as "以下对趋势的判断均为推断。" */
+const LABEL_SENTENCE = /(^|[。！？；])[ \t]*(?:以下|以上|上述|下文|本文|本稿|文中)[^，,。！？；\n]{0,20}(?:均为|都是|皆为|全部为|均属)(?:我的|个人|本稿|编辑部)?推断(?:[，,](?:不是|并非|非)[^，,。！？；\n]{0,16})?(?:[。；]|$)/gm;
 const TITLE_LABEL = /^(\s*(?:\*\*)?)(?:标题|小标题|问题式开场)\s*[:：]\s*/gm;
 
 /** Also for a rewritten draft, whose writer may have put a label back. */
@@ -86,9 +90,12 @@ export function tidyDraft(source: string): string {
     .replace(/(\*\*\s*[:：]\s*)(?:推断|事实)\s*[:：]\s*/g, '$1')
     .replace(/([。！？；])[ \t]*(?:推断|事实)\s*[:：]\s*/g, '$1')
     .replace(NOTE_LABEL, '')
+    // After the notes: "观点（推断）：推断：…" is "观点：推断：…" by now.
+    .replace(INNER_LABEL, '$1')
+    .replace(LABEL_SENTENCE, '$1')
     .replace(TITLE_LABEL, '$1')
-    // A label that stood in bold by itself leaves an empty pair.
-    .replace(/^\s*\*\*\s*\*\*\s*/gm, '')
+    // A label that stood in bold by itself leaves an empty pair, at times with the label once more behind it.
+    .replace(/^\s*\*\*\s*\*\*\s*(?:(?:推断|事实)[ \t]*[:：][ \t]*)*/gm, '')
     .split('\n').filter(line => !REVIEW_NOTE.test(line)).join('\n')
     .replace(/\n{3,}/g, '\n\n').replace(/(?:\n\s*(?:-{3,}|\*{3,}|_{3,})\s*)+$/, '').trim();
 }

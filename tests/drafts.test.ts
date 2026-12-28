@@ -90,6 +90,21 @@ describe('drafts in a report', () => {
     expect(script!.text).toContain('- **观点（一句）**：先把自己的评测集跑一遍。');
   });
 
+  it('leaves out labels inside a sentence and sentences that are only a label', () => {
+    const tidy = (text: string) => findDrafts(`## 长文\n${text}`)[0]!.text;
+    expect(tidy('能力要算评测边界。推断：以下对趋势的判断均为推断。\n\n推断：把三条消息合起来，推断：竞争会发生在三个层面。')).toBe('能力要算评测边界。\n\n把三条消息合起来，竞争会发生在三个层面。');
+    expect(tidy('以下均为推断，不是官方结论。\n\n先看价格，再看额度。')).toBe('先看价格，再看额度。');
+    expect(tidy('- 推断：观点（推断）：推断：先在限免期里小范围试点。')).toBe('- 观点：先在限免期里小范围试点。');
+    expect(tidy('- **推断：观点（一句，推断）**：推断：模型的差距在收窄。')).toBe('- **观点**：模型的差距在收窄。');
+    expect(tidy('**推断：【推断】** 推断：这条的卖点是替人操作。')).toBe('这条的卖点是替人操作。');
+    expect(tidy('可以据此测算成本（推断：这是按名单分发的样本）。')).toBe('可以据此测算成本（这是按名单分发的样本）。');
+  });
+
+  it('keeps 推断 where it is the sentence\'s own word', () => {
+    for (const text of ['先说事实，再说推断，最后说怎么用。', '他的推断：明年价格还会再降一次。', '这一因果链是我的推断，源文件没有这样说。', '以下判断来自公开价格，均为推断的说法并不准确。', '以上三条都是推断出来的价格，不是报价单。'])
+      expect(findDrafts(`## 长文\n${text}`)[0]!.text).toBe(text);
+  });
+
   it('says which drafts hold something unverified, since the marks are not copied', () => {
     expect(findDrafts(lettered).map(item => item.unverified ?? false)).toEqual([false, false, false, true, false, false]);
     const [x] = findDrafts('## X\n【未核实】乙模型明天涨价，[公告](https://example.com/a)（只看过摘要）。\n【观点】今晚重算成本。');
