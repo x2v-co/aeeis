@@ -10,7 +10,7 @@ import { z } from 'zod';
 import { CREDENTIAL_ID, keysOf } from './runtime/run-credentials.js';
 import { digestProtocol } from './protocol.js';
 import { PreviewProxy } from './preview-proxy.js';
-import { LOCAL_TOOLS_PROVIDER } from './tool-failures.js';
+import { COMMAND_FAILURES, FILE_REFUSED, FILE_TOOLS, LOCAL_TOOLS_PROVIDER } from './tool-failures.js';
 import type { MachineInterrupt, MachineInterruptResult, Receipt, ToolCallContext, ToolDescriptor, ToolGateway, ToolInvocation, ToolResult } from './integrations.js';
 
 const hostId = z.string().regex(/^[a-z][a-z0-9-]{0,30}$/, 'Use a short lowercase host name such as instabox or vps-sg');
@@ -43,8 +43,11 @@ const runsCode = (id: string) => ['python', 'shell', 'process', 'browser'].inclu
 /** A browser step that did not fit the page (no such element, no login form) is the model's to fix, so the engine hands it
  * back as a recoverable failure (its own per-task and per-Run limits apply). Nothing else the container says changes the code. */
 function failedCode(toolId: string, output: unknown): string {
-  if (toolId !== 'browser') return 'tool_failed';
   const { errorCode, error } = (output ?? {}) as { errorCode?: unknown; error?: unknown };
+  // Only this one command ended; the container and its services go on.
+  if ((toolId === 'shell' || toolId === 'python') && typeof errorCode === 'string' && COMMAND_FAILURES.has(errorCode)) return errorCode;
+  if (FILE_TOOLS.has(toolId) && errorCode === FILE_REFUSED) return FILE_REFUSED;
+  if (toolId !== 'browser') return 'tool_failed';
   return errorCode === 'invalid_input' || (typeof error === 'string' && PAGE_DID_NOT_OPEN.test(error)) ? 'invalid_input' : 'tool_failed';
 }
 /** runner.py's words when the first page did not open: the site is down or slow, or a dev server is not running yet. No step
@@ -83,7 +86,7 @@ const hashInput = z.string().regex(/^[a-f0-9]{64}$/);
 /** Stage 6b (credential vault §6): ids of API keys the code calls through the relay. Checked, and the owner asked, before it runs. */
 const keysInput = z.array(z.string().regex(CREDENTIAL_ID, 'keys are API key ids from credentials.list (cred_…)')).min(1).max(5).optional();
 const schemas = {
-  read: z.object({ path: pathInput, startLine: z.number().int().min(1).default(1), maxLines: z.number().int().min(1).max(500).default(200) }).strict(),
+  read: z.object({ path: pathInput, startLine: z.number().int().min(1).default(1), startColumn: z.number().int().min(1).max(1_000_000).default(1), maxLines: z.number().int().min(1).max(500).default(200) }).strict(),
   write: z.object({ path: pathInput, content: z.string().max(1_000_000), expectedHash: hashInput.optional() }).strict(),
   diff: z.object({ path: pathInput, content: z.string().max(1_000_000) }).strict(),
   glob: z.object({ pattern: z.string().min(1).max(200).default('**/*'), limit: z.number().int().min(1).max(500).default(100) }).strict(),
@@ -135,13 +138,13 @@ const schemas = {
   'web-fetch': z.object({ input: z.string().url().max(8000) }).strict(),
 };
 const descriptions: Record<typeof names[number], string> = {
-  read: 'Read UTF-8 text in this Run workspace with line numbers and SHA-256. Paths are relative; use glob to discover files.',
+  read: 'Read UTF-8 text in this Run workspace with line numbers and SHA-256. Paths are relative; use glob to discover files. When next is returned there is more: call read again with its startLine and startColumn.',
   write: 'Create a UTF-8 file in this Run workspace. To replace an existing file, first read it and supply its expectedHash. Parent directories are created.',
   diff: 'Preview a unified diff between an existing workspace file (or empty new file) and proposed content. Does not modify files.',
   glob: 'Find files in this Run workspace by glob pattern, e.g. **/*.csv. Returns relative paths. Does not follow symlinks.',
   grep: 'Search literal text (not regex) in workspace files with optional glob and case-insensitivity. Returns paths, line numbers and bounded excerpts.',
-  python: 'Run Python 3.12 in this Run persistent Linux container. Installed packages and files persist between calls and AEEIS restarts. Network follows sandbox policy. Put final deliverable files under artifacts/ to export them to the host. No host files or credentials are mounted.',
-  shell: 'Execute Bash in /workspace inside this Run persistent Linux container. Can use git, apt, pip, install dependencies and run system commands. Container root is available; no host mounts or Docker socket. Put deliverables in artifacts/. Use process start for persistent services. Foreground timeout stops ALL processes in this Run but preserves its files.',
+  python: 'Run Python 3.12 in this Run persistent Linux container. Installed packages and files persist between calls and AEEIS restarts. Network follows sandbox policy. Put final deliverable files under artifacts/ to export them to the host. No host files or credentials are mounted. Long output comes back shortened, with the path of the full log in fullOutput.',
+  shell: 'Execute Bash in /workspace inside this Run persistent Linux container. Can use git, apt, pip, install dependencies and run system commands. Container root is available; no host mounts or Docker socket. Put deliverables in artifacts/. Use process start for persistent services. A command that reaches the time limit is stopped; its file changes and the Run\'s services stay. Long output comes back shortened, with the path of the full log in fullOutput: search it with grep, sed or tail.',
   process: 'Manage background commands in this Run container: start, list, logs (last 24 KB per stream), stop, ports (host loopback mappings). Use returned processId. Services persist between tool calls and AEEIS restarts, until Run completion, idle expiry, timeout or explicit stop. Listen on 0.0.0.0 inside the container to use configured published ports. preview returns a private link to a running dev server, for the configured preview ports; share it with the people reviewing the work.',
   browser: 'Open a page in headless Chromium inside this Run container, optionally click, type, choose, press keys or wait, then return the title, HTTP status, visible text, form fields, console errors and failed requests. A screenshot is saved under artifacts/screenshots/ and its path and SHA-256 are returned. Use http://127.0.0.1:<port> for a dev server started with process start. Each call opens a fresh page. To fill in a form: open the page first and read "form" in the result, one line per field: "<selector> | <kind> | <label> | ...". Copy those selectors exactly, never guess them. Then make one call with the url and all the steps in order: {"action":"type","selector":"...","text":"..."} for text, numbers and dates, {"action":"select","selector":"...","option":"<words or value of the option>"} for a select, {"action":"check","selector":"..."} for a checkbox or radio ("checked":false turns a checkbox off), {"action":"click","selector":"..."} for a button or a list the site draws itself. Without a session nothing typed is kept for the next call, so repeat every step; do not repeat a call that already sent the form. With "session": "<id from credentials.list>", the steps run instead in that saved login\'s own browser, which stays open for this Run between calls (url optional), restores a saved login or else signs in by itself on the site\'s page (clicking its login link when needed), and accepts {"action":"sign_in"} or {"action":"fill_credential","field":"username|password|totp","selector":"..."}: the values are typed for you and hidden in what comes back. The result says signedIn: true or false; false means not signed in, whatever the page shows. A step that does not fit the page comes back as an error, with the page it was on, that you can correct with another call. When the site wants something only a person can give (a code sent to their phone or email, a captcha, a confirmation in an app), call browser with the session and the single step {"action":"ask_human","kind":"captcha|sms|app_confirm|email|other","reason":"<one short line>"}: the Run waits while a person does it in that same browser, then you are told whether they did; look at the page again before going on. At most 3 times per Run; never ask a person for a password. To sign up for an account the Run needs and has none for (only on sites this Run may open, only with details the owner gave you, never an invented identity), call browser with "session": "new", the sign-up page as url, your own steps for the form (type the username or email yourself), and one {"action":"new_credential","label":"<name for the account>","username":"<the username or email>","selector":"<password box>","confirmSelector":"<repeat-password box, if any>"} before the step that submits; a password is made and typed for you (add "rules":{"maxLength":n} only when the site says its passwords are at most n characters). The result names the account in credentialId: use that as session from then on (also for ask_human, e.g. a code sent to the email), and never sign up again for it. signedUp: true once the site shows the new account signed in. At most 3 per Run.',
   'web-fetch': 'Fetch an allowlisted HTTPS URL and return bounded text evidence with source URL, fetch time and content hash. Redirects are rejected.',

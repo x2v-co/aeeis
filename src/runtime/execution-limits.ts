@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { AgentRun, ModelCall, Step } from './contracts.js';
+import { repeatsWithoutChange } from './machine-results.js';
 import { isSourceReadTool } from './source-tools.js';
 
 export const executionLimitsSchema = z.object({
@@ -59,7 +60,7 @@ export function executionLimitReason(run: AgentRun, step: Step, limits: Executio
   // independent review. Without it, early tasks spent the whole budget and the review was skipped (partial).
   const otherPending = (run.plans.at(-1)?.nodes ?? []).filter(node => node.id !== step.taskId && !run.steps.some(item => item.taskId === node.id && item.status === 'succeeded')).length;
   if (run.maxModelCalls - run.calls.length <= 2 + otherPending) return 'Run model call budget nearly exhausted';
-  if (step.observations.slice(-2).length === 2 && step.observations.slice(-2).every(observation => observation.tool.endsWith('.duplicate'))) return 'Repeated tool calls made no progress';
+  if (step.observations.slice(-2).length === 2 && step.observations.slice(-2).every(observation => observation.tool.endsWith('.duplicate')) || repeatsWithoutChange(step.observations)) return 'Repeated tool calls made no progress';
   const node = sourceReadUsage([step]), total = runSourceReadUsage(run);
   if (node.pages >= limits.maxNodeSourcePages) return 'Node source page limit reached';
   if (total.pages >= limits.maxRunSourcePages) return 'Run source page limit reached';

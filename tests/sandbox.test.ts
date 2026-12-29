@@ -204,6 +204,20 @@ describe('gateway persistence and receipts (mocked sandbox)', () => {
     expect(await restarted.reconcile(call, result.receipt)).toEqual(result);
     expect(execute).toHaveBeenCalledTimes(1); await restarted.close();
   });
+  it('reports a command stopped at its time limit as a failure that names it, saved and never replayed (issue 397)', async () => {
+    const execute = vi.spyOn(DockerSandbox.prototype, 'execute').mockResolvedValue({ schemaVersion: 'sandbox-output/2', status: 'failed', output: { error: 'Command timed out after 1 seconds', errorCode: 'command_timeout', details: { stdout: 'started' } }, files: [file('partial.txt')] });
+    const call = request(), result = await gateway.invoke(call);
+    expect(result).toMatchObject({ status: 'failed', receipt: { errorCode: 'command_timeout', status: 'failed' } });
+    expect(await readFile(join(root, 'work', runId, 'artifacts', 'partial.txt'), 'utf8')).toBe('hello');
+    expect(await gateway.invoke(call)).toEqual(result); expect(execute).toHaveBeenCalledTimes(1);
+  });
+  it('names a command that exited with an error, and nothing else the runner reports', async () => {
+    const execute = vi.spyOn(DockerSandbox.prototype, 'execute');
+    for (const [errorCode, expected] of [['command_failed', 'command_failed'], ['invalid_input', 'tool_failed'], [undefined, 'tool_failed']]) {
+      execute.mockResolvedValue({ schemaVersion: 'sandbox-output/2', status: 'failed', output: { error: 'Command exited with code 1', ...(errorCode ? { errorCode } : {}) }, files: [] });
+      expect((await gateway.invoke(request())).receipt.errorCode).toBe(expected);
+    }
+  });
   it('preserves the prior workspace when a sandbox rejects its snapshot', async () => {
     await commitSnapshot(join(root, 'work', runId), [file('before')], 100);
     vi.spyOn(DockerSandbox.prototype, 'execute').mockResolvedValue({ schemaVersion: 'sandbox-output/2', status: 'unknown', output: { error: 'symlink' }, files: null });
