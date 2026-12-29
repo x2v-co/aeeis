@@ -18,6 +18,9 @@ import runner
 base = Path(${JSON.stringify(root)})
 runner.ROOT, runner.LIVE, runner.OUTPUT_LOGS = base / 'work', base / 'live', base / 'logs'
 runner.ROOT.mkdir(exist_ok=True)
+# The container runs commands as root. Elsewhere on Linux /root is closed, and bash would say so on stderr.
+start = runner.subprocess.Popen
+runner.subprocess.Popen = lambda *args, **options: start(*args, **{**options, 'env': {**options['env'], 'HOME': str(base)}})
 ${settings}
 try:
     print(json.dumps({'ok': True, 'output': runner.perform('shell', {'command': sys.argv[1]}, float(sys.argv[2]))}))
