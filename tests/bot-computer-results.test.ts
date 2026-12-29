@@ -9,7 +9,7 @@ import { LocalToolGateway } from '../src/local-tools.js';
 import { AgentEngine } from '../src/runtime/engine.js';
 import { InMemoryRunRepository } from '../src/adapters/in-memory-run-repository.js';
 import { repeatsWithoutChange, runsAgain, shortenedMachineResult } from '../src/runtime/machine-results.js';
-import { boundedExecutorInput, boundedObservations, EXECUTOR_PROMPT_CHARS } from '../src/runtime/prompt-context.js';
+import { boundedExecutorInput, boundedObservations, EARLIER_RESULT_EXCERPT_CHARS, EXECUTOR_PROMPT_CHARS, receiptsWithEarlierResults } from '../src/runtime/prompt-context.js';
 
 /** Issue 397: what a Bot is told about files and commands on its own computer. The engine, gateway and runner.py are real;
  * only Docker is replaced, by running runner.py here on a temporary folder. */
@@ -153,6 +153,27 @@ describe('results too long for the prompt', () => {
     const input = boundedExecutorInput('', { fixed: 'x'.repeat(88_000), observations: boundedObservations([read, shell, grep] as any, () => []) });
     expect(size(input)).toBeLessThanOrEqual(EXECUTOR_PROMPT_CHARS + 100);
     expect((input.observations as any[]).map(item => item.result.receiptId)).toEqual(['r1', 'r2', 'r3']);
+  });
+  it('shows a later step how an earlier command ended, and what a file or a failed command said', () => {
+    const lines = Array.from({ length: 800 }, (_, i) => `case ${i + 1} ok`).join('\n');
+    const step = (tool: string, id: string, result: object) => ({ taskId: 'earlier', observations: [{ tool, argument: '{}', result: { ...result, receiptId: id } }] });
+    const steps = [
+      step('shell', 'r1', { output: { stdout: `${lines}\nSUMMARY all passed\nEXIT_CODE=0\n`, stderr: '', outputBytes: 9523, fullOutput: '/tmp/aeeis-output/1.log', fullOutputBytes: 9523, exitCode: 0 } }),
+      step('shell', 'r2', { error: { recoverable: true, message: 'Command exited with code 1; files it already changed stay changed.', errorCode: 'command_failed', lastOutput: { stdout: lines.slice(-1500), stderr: `${'at frame\n'.repeat(160)}AssertionError: 5 != 6\n` } } }),
+      step('read', 'r3', { output: { path: 'f', sha256: 'c'.repeat(64), totalLines: 800, startLine: 1, content: lines.split('\n').map((line, i) => `${i + 1}: ${line}`).join('\n'), truncated: false } }),
+      step('web-fetch', 'r4', { output: { url: 'https://example.com/', text: `${'x'.repeat(5000)}END` } }),
+      step('shell', 'r5', { output: { stdout: 'short\n', stderr: '', exitCode: 0 } }),
+    ];
+    const receipts = receiptsWithEarlierResults(steps.map((_, i) => ({ receiptId: `r${i + 1}` })), steps as any, 'report');
+    expect(receipts.every(item => item.resultExcerpt!.length <= EARLIER_RESULT_EXCERPT_CHARS)).toBe(true);
+    const [passed, failed, file] = receipts.map(item => item.fromTask && item.resultExcerpt!.endsWith('}') ? JSON.parse(item.resultExcerpt!) : undefined);
+    expect(passed).toMatchObject({ exitCode: 0, fullOutput: '/tmp/aeeis-output/1.log' });
+    expect(passed.stdout.startsWith('case 1 ok\n')).toBe(true); expect(passed.stdout.endsWith('SUMMARY all passed\nEXIT_CODE=0\n')).toBe(true);
+    expect(failed).toMatchObject({ errorCode: 'command_failed', message: expect.stringContaining('code 1') });
+    expect(failed.lastOutput.stderr.endsWith('AssertionError: 5 != 6\n')).toBe(true);
+    expect(file).toMatchObject({ path: 'f', sha256: 'c'.repeat(64), next: { startLine: file.content.split('\n').length + 1, startColumn: 1 } });
+    expect(receipts.map(item => Boolean(item.resultExcerptTruncated))).toEqual([true, true, true, true, false]);
+    expect(receipts[3]!.resultExcerpt!.startsWith('{"url":"https://example.com/","text":"xxx')).toBe(true);
   });
   it('leaves results of other tools to the usual rules', () => {
     expect(shortenedMachineResult('web-search', { output: { text: 'x'.repeat(9000) } }, 800, size)).toBeUndefined();

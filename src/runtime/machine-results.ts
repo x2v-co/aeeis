@@ -70,6 +70,17 @@ function shortenRead(output: Record<string, unknown>, cap: number): Record<strin
   return visible > 0 ? { ...output, content: shown, truncated: true, next: { startLine, startColumn: startColumn + visible } } : undefined;
 }
 
+/** The largest shortened form of one output that fits. */
+function shortenTo(tool: string, output: Record<string, unknown>, limit: number, size: (value: unknown) => number): Record<string, unknown> | undefined {
+  if (size(output) <= limit) return output;
+  for (let cap = limit; cap >= MIN_CAP; cap = Math.floor(cap * 0.85)) {
+    const short = tool === 'read' && typeof output.content === 'string' ? shortenRead(output, cap) : shorten(output, cap) as Record<string, unknown>;
+    if (!short) return undefined;
+    if (size(short) <= limit) return short;
+  }
+  return undefined;
+}
+
 /**
  * One observation of the Bot's computer, cut to at most `limit` characters as `size` counts them. It keeps its shape, exit
  * code, paths and file hash, so the Bot can still edit the file safely and read on. Undefined for any other result.
@@ -78,13 +89,16 @@ export function shortenedMachineResult(tool: unknown, result: unknown, limit: nu
   const outer = record(result), output = record(outer?.output);
   if (typeof tool !== 'string' || !LIVE_TOOLS.has(tool) || !outer || !output) return undefined;
   if (size(outer) <= limit) return outer;
-  for (let cap = limit; cap >= MIN_CAP; cap = Math.floor(cap * 0.85)) {
-    const short = tool === 'read' && typeof output.content === 'string' ? shortenRead(output, cap) : shorten(output, cap) as Record<string, unknown>;
-    if (!short) return undefined;
-    const projected = { ...outer, output: short, shortened: NOTE };
-    if (size(projected) <= limit) return projected;
-  }
-  return undefined;
+  const projected = (short: unknown) => ({ ...outer, output: short, shortened: NOTE });
+  const short = shortenTo(tool, output, limit, value => size(projected(value)));
+  return short && projected(short);
+}
+
+/** The same for a later task, which gets only what an earlier call returned: its output, or the error with the last lines
+ * a failed command printed. */
+export function shortenedMachineBody(tool: string, body: unknown, limit: number, size: (value: unknown) => number): Record<string, unknown> | undefined {
+  const object = LIVE_TOOLS.has(tool) ? record(body) : undefined;
+  return object && shortenTo(tool, object, limit, size);
 }
 
 /** Reading or searching the same thing three times in a row with the same answer gets nowhere. Commands are not judged

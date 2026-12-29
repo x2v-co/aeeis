@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Receipt } from '../integrations.js';
 import type { Step } from './contracts.js';
-import { shortenedMachineResult } from './machine-results.js';
+import { shortenedMachineBody, shortenedMachineResult } from './machine-results.js';
 import { isSourceReadTool, isStructuredSourceTool } from './source-tools.js';
 
 /** The longest serialized request any model call may send. */
@@ -104,17 +104,18 @@ export const EARLIER_RESULTS_PROMPT_CHARS = 8000;
 /**
  * A receipt alone is an ID, timing and hashes. A later task that sees only that reads it as "the tool returned
  * nothing" and reports the evidence missing. Attach a bounded excerpt of what another task's call returned
- * (only calls that were authorized and recorded as that task's observation), newest first within a budget.
+ * (only calls that were authorized and recorded as that task's observation), newest first within a budget. A file or
+ * command result keeps its end, exit code and hash too: a test run says how it went in its last lines.
  */
 export function receiptsWithEarlierResults<T extends { receiptId: string }>(receipts: T[], steps: Pick<Step, 'taskId' | 'observations'>[], taskId: string): Array<T & { fromTask?: string; resultExcerpt?: string; resultExcerptTruncated?: boolean }> {
-  const results = new Map<string, { fromTask: string; text: string }>();
+  const results = new Map<string, { fromTask: string; tool: string; body: unknown; text: string }>();
   for (const step of steps) {
     if (step.taskId === taskId) continue; // This task's own results are already in its observations.
     for (const observation of step.observations) {
       const result = record(observation.result);
       if (typeof result?.receiptId !== 'string') continue;
       const body = 'output' in result ? result.output : result.error;
-      if (body !== undefined) results.set(result.receiptId, { fromTask: step.taskId, text: excerptText(body) });
+      if (body !== undefined) results.set(result.receiptId, { fromTask: step.taskId, tool: observation.tool, body, text: excerptText(body) });
     }
   }
   let remaining = EARLIER_RESULTS_PROMPT_CHARS;
@@ -122,7 +123,9 @@ export function receiptsWithEarlierResults<T extends { receiptId: string }>(rece
   for (let index = receipts.length - 1; index >= 0 && remaining > 0; index--) {
     const found = results.get(receipts[index]!.receiptId);
     if (!found) continue;
-    const excerpt = found.text.slice(0, Math.min(EARLIER_RESULT_EXCERPT_CHARS, remaining));
+    const room = Math.min(EARLIER_RESULT_EXCERPT_CHARS, remaining);
+    const machine = found.text.length > room ? shortenedMachineBody(found.tool, found.body, room, value => excerptText(value).length) : undefined;
+    const excerpt = machine ? excerptText(machine) : found.text.slice(0, room);
     remaining -= excerpt.length;
     output[index] = { ...receipts[index]!, fromTask: found.fromTask, resultExcerpt: excerpt, ...(excerpt.length < found.text.length ? { resultExcerptTruncated: true } : {}) };
   }
