@@ -10,6 +10,7 @@ import { z } from 'zod';
 import { CREDENTIAL_ID, keysOf } from './runtime/run-credentials.js';
 import { digestProtocol } from './protocol.js';
 import { PreviewProxy } from './preview-proxy.js';
+import { toolkitUnreachable } from './tool-defaults.js';
 import { COMMAND_FAILURES, FILE_REFUSED, FILE_TOOLS, LOCAL_TOOLS_PROVIDER } from './tool-failures.js';
 import type { MachineInterrupt, MachineInterruptResult, Receipt, ToolCallContext, ToolDescriptor, ToolGateway, ToolInvocation, ToolResult } from './integrations.js';
 
@@ -666,12 +667,36 @@ function wrongArgumentsMessage(error: z.ZodError): string {
   return 'Invalid tool arguments: ' + error.issues.map(issue => issue.path.length ? `${issue.path.join('.')}: ${issue.message}` : issue.message).join('; ');
 }
 
+/** How long a remote service that could not be reached is left alone before it is asked for its tools again. */
+const OUTAGE_RETRY_MS = 30_000;
+
 /** Keeps remote tools available alongside local tools, rejecting ambiguous IDs. */
 export class CombinedToolGateway implements ToolGateway {
+  /** Gateways whose service could not be reached and had no earlier list. Not asked again before `until`: each
+   * question can take 15 seconds, and a Run lists its tools before every step. */
+  private readonly outages = new Map<ToolGateway, { error: Error; until: number }>();
   constructor(private readonly gateways: ToolGateway[]) {}
+  /** One gateway's tools. A remote service that is down must not take the local tools away (2026-12-29: toolkit.fun was
+   * down when AEEIS restarted, and shell and browser were gone too), so only what its configuration names is left. Any
+   * other failure, such as a bad signature or a refused token, still fails the listing. */
+  private async toolsOf(gateway: ToolGateway): Promise<ToolDescriptor[]> {
+    if (!gateway.configuredTools) return gateway.listTools();
+    const known = this.outages.get(gateway);
+    if (known && Date.now() < known.until) return gateway.configuredTools();
+    try {
+      const tools = await gateway.listTools();
+      this.outages.delete(gateway);
+      return tools;
+    } catch (error) {
+      if (!toolkitUnreachable(error)) { this.outages.delete(gateway); throw error; }
+      this.outages.set(gateway, { error: error as Error, until: Date.now() + OUTAGE_RETRY_MS });
+      return gateway.configuredTools();
+    }
+  }
+  listingOutage(): Error | undefined { return this.outages.values().next().value?.error; }
   /** One gateway may offer several versions of a tool; two gateways offering the same ID would make routing ambiguous. */
   async listTools(): Promise<ToolDescriptor[]> {
-    const lists = await Promise.all(this.gateways.map(gateway => gateway.listTools()));
+    const lists = await Promise.all(this.gateways.map(gateway => this.toolsOf(gateway)));
     const owner = new Map<string, number>();
     lists.forEach((tools, index) => { for (const tool of tools) {
       if ((owner.get(tool.id) ?? index) !== index) throw new Error(`Duplicate tool ID across local and remote gateways: ${tool.id}`);
@@ -682,8 +707,8 @@ export class CombinedToolGateway implements ToolGateway {
   private async gateway(request: ToolInvocation) {
     // One gateway at a time, the local one first: a local tool does not wait for the remote Registry. listTools, which
     // every Run goes through before it runs, refuses an ID that two gateways offer.
-    for (const gateway of this.gateways) if ((await gateway.listTools()).some(tool => tool.id === request.toolId && tool.version === request.toolVersion)) return gateway;
-    throw new Error('Tool is not configured');
+    for (const gateway of this.gateways) if ((await this.toolsOf(gateway)).some(tool => tool.id === request.toolId && tool.version === request.toolVersion)) return gateway;
+    throw this.listingOutage() ?? new Error('Tool is not configured');
   }
   async invoke(request: ToolInvocation, context?: ToolCallContext) { return (await this.gateway(request)).invoke(request, context); }
   async workspaceContainedTools(): Promise<string[]> {
