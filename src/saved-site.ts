@@ -95,6 +95,17 @@ export const SAVED_SITE_HEADERS = {
   'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff', 'cache-control': 'private, no-store', 'access-control-allow-origin': '*', 'x-robots-tag': 'noindex',
 };
 
+/** The one part of a file a Range header asks for; Safari plays no video without it. Anything unusual gets the whole file. */
+export function byteRange(header: string | undefined, size: number): { start: number; end: number } | 'unsatisfiable' | undefined {
+  const match = /^bytes=(\d{0,15})-(\d{0,15})$/.exec(header ?? '');
+  if (!match || (!match[1] && !match[2])) return undefined;
+  const last = match[2] ? Number(match[2]) : undefined;
+  const start = match[1] ? Number(match[1]) : Math.max(0, size - last!);
+  const end = match[1] && last !== undefined ? Math.min(last, size - 1) : size - 1;
+  if (match[1] && last !== undefined && last < start) return undefined;
+  return start >= size ? 'unsatisfiable' : { start, end };
+}
+
 /** Reads one file of a Run's saved site. Only regular files inside the copy are served; a folder serves its index.html. */
 export async function savedSiteFile(workspaceRoot: string, runId: string, path: string): Promise<{ body: Buffer; type: string } | undefined> {
   if (!RUN_ID.test(runId)) return undefined;

@@ -17,7 +17,7 @@ import type { Ownership } from '../security/principal.js';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import secureJsonParse from 'secure-json-parse';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { SAVED_SITE_HEADERS, SITE_LINK_SECONDS, siteTicket, siteTicketValid } from '../saved-site.js';
+import { byteRange, SAVED_SITE_HEADERS, SITE_LINK_SECONDS, siteTicket, siteTicketValid } from '../saved-site.js';
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { readFile } from 'node:fs/promises';
@@ -691,7 +691,8 @@ export function buildApp(options: Options) {
       const sameOrigin = isLoopbackHost(host) && origin === `http://${host}`;
       if (!sameOrigin && !trustedOrigins.has(origin)) return reply.code(403).send({ error: 'Cross-origin access denied' });
     }
-    if (request.headers['sec-fetch-site'] === 'cross-site' && !runLinkNavigation) return reply.code(403).send({ error: 'Cross-site access denied' });
+    // For the same reason the browser calls every file it loads cross-site; its ticket is what lets them out.
+    if (request.headers['sec-fetch-site'] === 'cross-site' && !runLinkNavigation && !savedSiteRoute) return reply.code(403).send({ error: 'Cross-site access denied' });
     if (route.startsWith('/internal/')) {
       if (!matches(options.workerToken, request.headers.authorization)) return reply.code(401).send({ error: 'Worker authentication required' });
     } else if (route.startsWith('/api/') && !shareReadRoute && options.token) {
@@ -3339,7 +3340,12 @@ export function buildApp(options: Options) {
     if (!siteTicketValid(siteSecret, runId, ticket)) return reply.code(404).header('content-type', 'text/plain; charset=utf-8').send('This link has expired. Open the saved site again from the Run.');
     const file = await options.runComputer?.savedSiteFile?.(runId, request.params['*'] ?? '');
     if (!file) return reply.code(404).header('content-type', 'text/plain; charset=utf-8').send('Not found');
-    return reply.headers(SAVED_SITE_HEADERS).header('content-type', file.type).send(file.body);
+    reply.headers(SAVED_SITE_HEADERS).header('accept-ranges', 'bytes');
+    const range = byteRange(request.headers.range, file.body.length);
+    if (range === 'unsatisfiable') return reply.code(416).header('content-range', `bytes */${file.body.length}`).send();
+    reply.header('content-type', file.type);
+    if (!range) return reply.send(file.body);
+    return reply.code(206).header('content-range', `bytes ${range.start}-${range.end}/${file.body.length}`).send(file.body.subarray(range.start, range.end + 1));
   });
   app.get<{ Params: { id: string } }>('/api/runs/:id/metrics', async request => {
     const principal = principalOf(request);
