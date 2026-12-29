@@ -510,6 +510,10 @@ function resourceInterfaceMajor(value: string): number | undefined {
   const match = /\/(\d+)$/.exec(value);
   return match ? Number(match[1]) : undefined;
 }
+/** What a Run keeps of a tool it was approved with, and compares with the tool list before each step. */
+const approvedForm = ({ id, version, capabilities, description, inputSchema, outputSchema }: ToolDescriptor) =>
+  ({ id, version, capabilities, ...(description === undefined ? {} : { description }), inputSchema: inputSchema ?? {}, outputSchema: outputSchema ?? {} });
+
 function freezeResourceSnapshot(request: TaskRequest, skillSelection: AgentRun['skillSelection'], approvedTools: ToolDescriptor[], toolManifestDigest: string, timestamp: string, registryResolution?: ResourceResolution): ResourceSnapshot | undefined {
   const declared = registryResolution?.selection ?? request.resources;
   if (!declared && !skillSelection && !request.builtinSkill && approvedTools.length === 0) return undefined;
@@ -4138,7 +4142,7 @@ export class AgentEngine {
     const previous = initialPending.receiptId ? run.toolReceipts?.find(receipt => receipt.receiptId === initialPending.receiptId) : undefined;
     assertExternalBudget(run, Boolean(previous));
     await this.verifyResources(run);
-    if (!previous) await this.verifyTools(run);
+    if (!previous) await this.verifyTools(run, initialPending);
     // Stage 6a-3 (§5.3): a saved login is checked right before the call goes out, whatever approved the call itself.
     const session = previous ? undefined : browserSession(initialPending.toolId, initialPending.input);
     if (session && asksHuman(initialPending.input) && (run.humanStepsAsked ?? 0) >= HUMAN_STEP_LIMIT) {
@@ -5049,6 +5053,8 @@ export class AgentEngine {
     });
     const selected = requested.map(item => {
       const matches = manifest.filter(tool => tool.id === item.id && (!item.version || tool.version === item.version));
+      const outage = matches.length === 0 ? this.tools!.listingOutage?.() : undefined;
+      if (outage) throw new Conflict(`工具 ${item.id} 现在用不了：提供它的服务连不上（${outage.message}）。恢复后再试，或者先去掉这个工具。`);
       if (matches.length === 0) throw new Error(`Requested tool ${item.id}${item.version ? '@' + item.version : ''} is absent from the toolkit manifest`);
       if (matches.length > 1) throw new Error(`Requested tool ${item.id} has multiple manifest versions; pin an explicit version`);
       return matches[0]!;
@@ -5056,13 +5062,26 @@ export class AgentEngine {
     // Listing never reaches a sandbox host; a tool that runs in one is checked here, so a Run that asks for shell while
     // its host is down fails before it is created, and a Run with only web tools still starts.
     await this.tools.checkTools?.(selected.map(tool => tool.id), principal);
-    return { selected: structuredClone(selected.map(({ id, version, capabilities, description, inputSchema, outputSchema }) => ({ id, version, capabilities, ...(description === undefined ? {} : { description }), inputSchema: inputSchema ?? {}, outputSchema: outputSchema ?? {} }))), digest: digest(manifest) };
+    return { selected: structuredClone(selected.map(approvedForm)), digest: digest(manifest) };
   }
 
-  private async verifyTools(run: AgentRun): Promise<void> {
+  /** Every tool the Run was approved with must still be what the owner approved. Tools it never asked for may come and
+   * go: a remote service that goes down or comes back changes the list, and must not end the Run. While it is down, a
+   * tool of its own cannot be checked, which only matters to a step that calls it (`calling`). */
+  private async verifyTools(run: AgentRun, calling?: { toolId: string; toolVersion: string }): Promise<void> {
     if (!this.tools || !run.approvedTools?.length) return;
     const current = await this.tools.listTools();
-    if (digest(current) !== run.toolManifestDigest) throw new Error('Toolkit manifest changed after approval; create a new run to pin the new tool versions');
+    if (digest(current) === run.toolManifestDigest) return;
+    const outage = this.tools.listingOutage?.();
+    const changed = run.approvedTools.some(approved => {
+      const listed = current.filter(tool => tool.id === approved.id && tool.version === approved.version);
+      if (!listed.length && outage) {
+        if (calling?.toolId === approved.id && calling.toolVersion === approved.version) throw outage;
+        return false;
+      }
+      return listed.length !== 1 || digest(approvedForm(listed[0]!)) !== digest(approved);
+    });
+    if (changed) throw new Error('Toolkit manifest changed after approval; create a new run to pin the new tool versions');
   }
 
   private async verifyResources(run: AgentRun): Promise<void> {

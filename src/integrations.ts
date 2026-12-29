@@ -58,6 +58,10 @@ export interface ToolkitPinnedTool {
 }
 export interface ToolGateway {
   listTools(): Promise<ToolDescriptor[]>;
+  /** The tools this gateway knows from its own configuration, to go on with while its service cannot be reached. */
+  configuredTools?(): ToolDescriptor[];
+  /** Why the last listing left out some tools: a service that could not be reached. Undefined for a complete one. */
+  listingOutage?(): Error | undefined;
   invoke(request: ToolInvocation, context?: ToolCallContext): Promise<ToolResult>;
   /** Acts on what a Run's machine is doing right now: freeze keeps its memory, thaw continues, halt stops it all.
    * Separate from invoke, because a call in progress is exactly what this has to reach. */
@@ -349,6 +353,14 @@ export class ToolkitRegistryGateway implements ToolGateway {
       capabilities: extra.capabilities ?? ['execute'], inputSchema: extra.inputSchema ?? {}, outputSchema: extra.outputSchema ?? {},
       ...(extra.description === undefined ? {} : { description: extra.description }),
     };
+  }
+
+  /** The pinned tools, as the operator declared them. Calls to them go straight to their endpoint, not to the Registry. */
+  configuredTools(): ToolDescriptor[] {
+    return (this.options.additionalTools ?? []).map(extra => {
+      const { endpoint: _endpoint, ...tool } = this.pinnedEntry(extra);
+      return tool;
+    });
   }
 
   private headers(extra: Record<string, string> = {}): Record<string, string> {
