@@ -103,6 +103,20 @@ describe('serving a saved site', () => {
       expect(page.headers).toMatchObject({ 'referrer-policy': 'no-referrer', 'cache-control': 'private, no-store' });
       // The page's own module scripts come from an opaque origin.
       expect((await app.inject({ method: 'GET', url: `${url}app.js`, headers: { origin: 'null' } })).body).toBe('go()');
+      // To the browser every file the page loads, and every link inside it, comes from another site. Only the ticket opens them.
+      const own = { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'video' };
+      expect((await app.inject({ method: 'GET', url: `${url}app.js`, headers: own })).body).toBe('go()');
+      expect((await app.inject({ method: 'GET', url: `${url}docs/`, headers: { ...own, 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' } })).body).toBe('<h1>docs</h1>');
+      expect((await app.inject({ method: 'GET', url: url.replace(/\.[\w-]{43}\//, `.${'A'.repeat(43)}/`), headers: own })).statusCode).toBe(404);
+      expect((await app.inject({ method: 'GET', url: `/api/runs/${RUN}/computer`, headers: { ...own, authorization: 'Bearer alice' } })).statusCode).toBe(403);
+      // Safari plays a video only from a server that answers with the part it asked for.
+      const part = (range: string) => app.inject({ method: 'GET', url: `${url}app.js`, headers: { ...own, range } });
+      const first = await part('bytes=0-1');
+      expect([first.statusCode, first.body, first.headers['content-range'], first.headers['accept-ranges']]).toEqual([206, 'go', 'bytes 0-1/4', 'bytes']);
+      expect(first.headers['content-security-policy']).toMatch(/^sandbox /);
+      expect((await part('bytes=2-')).body).toBe('()'); expect((await part('bytes=-1')).body).toBe(')'); expect((await part('bytes=1-99')).body).toBe('o()');
+      const beyond = await part('bytes=4-'); expect([beyond.statusCode, beyond.headers['content-range']]).toEqual([416, 'bytes */4']);
+      for (const range of ['bytes=0-1,2-3', 'bytes=-', 'bytes=3-1', 'lines=0-1']) { const whole = await part(range); expect([whole.statusCode, whole.body]).toEqual([200, 'go()']); }
       expect((await app.inject({ method: 'GET', url: `${url}leak.txt` })).statusCode).toBe(404);
       expect((await app.inject({ method: 'GET', url: url.replace(/\.[\w-]{43}\//, `.${'A'.repeat(43)}/`) })).statusCode).toBe(404);
       expect((await app.inject({ method: 'GET', url: url.replace(RUN, `run_${'8'.repeat(36)}`) })).statusCode).toBe(404);
