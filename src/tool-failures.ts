@@ -2,11 +2,30 @@
  * (integrations.ts remoteReceiptSchema), so the engine may trust it. */
 export const LOCAL_TOOLS_PROVIDER = 'aeeis-local-tools';
 
-/** A call to one of AEEIS's own tools that the model can correct: arguments that did not fit the tool so nothing ran, or
- * a browser step that did not fit the page (local-tools.ts sets invalid_input only for those). Trusted whatever words the
- * message holds: an argument's name, the Bot's selector or the page may say "policy", "budget" or "token". */
+/** How the sandbox runner names a shell or python command that ended without success: stopped at its time limit, or
+ * exited with an error. Either way it is known to have ended, so the model may read why and go on. */
+export const COMMAND_FAILURES: ReadonlySet<unknown> = new Set(['command_timeout', 'command_failed']);
+
+/** File tools of the Bot's computer, and how the runner names a call one of them refused: no such file, a stale
+ * expectedHash, a path outside the workspace. Nothing was changed, so the model may read again or choose another file. */
+export const FILE_TOOLS: ReadonlySet<string> = new Set(['read', 'write', 'diff', 'glob', 'grep']);
+export const FILE_REFUSED = 'file_refused';
+
+/** A call to one of AEEIS's own tools that the model can correct: arguments that did not fit the tool so nothing ran, a
+ * browser step that did not fit the page (local-tools.ts sets invalid_input only for those), a file call that was refused,
+ * or a command that ended without success. Trusted whatever words the message holds: an argument's name, the Bot's selector or the page may say
+ * "policy", "budget" or "token". */
 export function isLocalToolMiss(receipt: { provider?: string | undefined; errorCode?: string | undefined }): boolean {
-  return receipt.provider === LOCAL_TOOLS_PROVIDER && receipt.errorCode === 'invalid_input';
+  return receipt.provider === LOCAL_TOOLS_PROVIDER && (receipt.errorCode === 'invalid_input' || receipt.errorCode === FILE_REFUSED || COMMAND_FAILURES.has(receipt.errorCode));
+}
+
+/** The end of what a command that failed printed, for the model's next step. Kept beside the error message, never in it. */
+export function failedCommandOutput(receipt: { provider?: string | undefined; errorCode?: string | undefined }, output: unknown): { stdout?: string; stderr?: string } | undefined {
+  if (receipt.provider !== LOCAL_TOOLS_PROVIDER || !COMMAND_FAILURES.has(receipt.errorCode)) return undefined;
+  const details = (output as { details?: { stdout?: unknown; stderr?: unknown } } | null)?.details;
+  const end = (value: unknown) => typeof value === 'string' && value.trim() ? value.slice(-1500) : undefined;
+  const stdout = end(details?.stdout), stderr = end(details?.stderr);
+  return stdout || stderr ? { ...(stdout ? { stdout } : {}), ...(stderr ? { stderr } : {}) } : undefined;
 }
 
 /** Such a miss from AEEIS's own browser: only it may carry the page it was on. */

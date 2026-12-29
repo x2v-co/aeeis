@@ -24,8 +24,9 @@ MAX_OUTPUT = 48000
 
 
 class ToolError(Exception):
-    """code: 'invalid_input' when the call itself was wrong for the page (a step that did not fit), which AEEIS hands
-    back to the model to try again; anything else fails the step."""
+    """code: what AEEIS hands back to the model to act on; anything else fails the step. 'invalid_input': the call was
+    wrong for the page (a step that did not fit). 'file_refused': a file tool refused before changing anything.
+    'command_timeout': a command was stopped at its time limit. 'command_failed': it exited with an error."""
     def __init__(self, message, status='failed', details=None, code=None, page=None):
         super().__init__(message)
         self.status, self.details, self.code, self.page = status, details, code, page
@@ -269,6 +270,99 @@ def end_live(stream):
         pass
 
 
+# Long output is kept outside /workspace, so it never lands in a commit, a pushed repository or the exported artifacts.
+OUTPUT_LOGS = Path('/tmp/aeeis-output')
+LOGS_KEPT = 10
+# A model's prompt holds far less than MAX_OUTPUT, so shorter output than that already needs a log to go back to.
+LOG_FROM = 1500
+LOG_LIMIT = 16 * 1024 * 1024
+LIVE_LIMIT = 256 * 1024
+HEAD, TAIL = 4000, 20000
+
+
+class Output:
+    """What one command printed. All of it up to MAX_OUTPUT; past that, the start and end of each stream. From LOG_FROM
+    on, the whole output is also in a log file the Bot can search. A command is never stopped for printing a lot."""
+    def __init__(self, live):
+        self.start = {'stdout': bytearray(), 'stderr': bytearray()}
+        self.end = {'stdout': b'', 'stderr': b''}
+        self.size = {'stdout': 0, 'stderr': 0}
+        self.early, self.log, self.path, self.logged = [], None, None, 0
+        self.live, self.live_size = live, 0
+
+    def total(self):
+        return self.size['stdout'] + self.size['stderr']
+
+    def add(self, kind, chunk):
+        self.size[kind] += len(chunk)
+        self.start[kind].extend(chunk[:max(0, MAX_OUTPUT - len(self.start[kind]))])
+        self.end[kind] = (self.end[kind] + chunk)[-TAIL:]
+        if self.early is not None:
+            self.early.append(chunk)
+            if self.total() > LOG_FROM:
+                self.open_log()
+                early, self.early = self.early, None
+                for item in early:
+                    self.write_log(item)
+        else:
+            self.write_log(chunk)
+        self.show(chunk)
+
+    def open_log(self):
+        try:
+            OUTPUT_LOGS.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for old in sorted(OUTPUT_LOGS.glob('*.log'))[:-(LOGS_KEPT - 1)]:
+                old.unlink(missing_ok=True)
+            path = OUTPUT_LOGS / f'{time.time_ns()}.log'
+            self.log = path.open('xb', buffering=0)
+            self.path = path
+        except OSError:
+            self.log = None
+
+    def write_log(self, chunk):
+        if self.log is None or self.logged >= LOG_LIMIT:
+            return
+        try:
+            self.logged += self.log.write(chunk[:LOG_LIMIT - self.logged])
+        except OSError:
+            # A full disk must not end the command; what was written stays readable.
+            self.log.close()
+            self.log = None
+
+    def show(self, chunk):
+        """The owner's live view needs only the latest output, so its file stays small."""
+        if self.live is None:
+            return
+        try:
+            if self.live_size + len(chunk) > LIVE_LIMIT:
+                self.live.seek(0)
+                self.live.truncate()
+                self.live_size = 0
+            self.live_size += self.live.write(chunk)
+        except OSError:
+            self.live = None
+
+    def close(self):
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+
+    def text(self, kind):
+        size = self.size[kind]
+        if self.total() <= MAX_OUTPUT or size <= HEAD + TAIL:
+            return bytes(self.start[kind]).decode('utf-8', errors='replace')
+        return (bytes(self.start[kind][:HEAD]).decode('utf-8', errors='replace')
+            + f'\n[... {size - HEAD - TAIL} bytes left out ...]\n' + self.end[kind].decode('utf-8', errors='replace'))
+
+    def result(self):
+        output = {'stdout': self.text('stdout'), 'stderr': self.text('stderr')}
+        if self.total() > MAX_OUTPUT:
+            output['truncated'] = True
+        if self.path is not None:
+            output.update(outputBytes=self.total(), fullOutput=str(self.path), fullOutputBytes=self.logged)
+        return output
+
+
 def execute(argv, timeout):
     live = begin_live(argv)
     child = subprocess.Popen(
@@ -280,27 +374,19 @@ def execute(argv, timeout):
     streams = selectors.DefaultSelector()
     streams.register(child.stdout, selectors.EVENT_READ, 'stdout')
     streams.register(child.stderr, selectors.EVENT_READ, 'stderr')
-    captured = {'stdout': bytearray(), 'stderr': bytearray()}
-    deadline, size, stopped = time.monotonic() + timeout, 0, False
+    captured = Output(live)
+    deadline, stopped = time.monotonic() + timeout, False
     try:
         while streams.get_map():
             if time.monotonic() >= deadline:
                 stopped = True
                 break
             for key, _ in streams.select(min(0.1, max(0, deadline - time.monotonic()))):
-                chunk = os.read(key.fileobj.fileno(), 4096)
+                chunk = os.read(key.fileobj.fileno(), 65536)
                 if not chunk:
                     streams.unregister(key.fileobj)
                     continue
-                size += len(chunk)
-                if size > MAX_OUTPUT:
-                    stopped = True
-                    break
-                captured[key.data].extend(chunk)
-                if live is not None:
-                    live.write(chunk)
-            if stopped:
-                break
+                captured.add(key.data, chunk)
         if not stopped:
             try:
                 child.wait(timeout=max(0.001, deadline - time.monotonic()))
@@ -313,17 +399,61 @@ def execute(argv, timeout):
             pass
         child.wait()
         streams.close()
+        child.stdout.close()
+        child.stderr.close()
+        captured.close()
         end_live(live)
-    output = {key: bytes(value).decode('utf-8', errors='replace') for key, value in captured.items()}
+    output = captured.result()
     output['exitCode'] = child.returncode
+    where = f" All its output is in {output['fullOutput']}." if output.get('fullOutput') else ''
     if stopped:
-        raise ToolError('Command stopped after timeout/output limit; file changes may already exist', 'unknown', output)
+        # The command is known to have ended here, so this is a failure the Bot can act on, not an unknown outcome.
+        # The time limit is this command's alone: the Run's services and files stay.
+        raise ToolError(f'Command timed out after {timeout:g} seconds and was stopped; files it already changed stay changed.{where}'
+            ' Check what it did before running it again, and use process start for anything long-running.', 'failed', output, 'command_timeout')
     if child.returncode != 0:
-        raise ToolError('Command exited with an error', 'failed', output)
+        raise ToolError(f'Command exited with code {child.returncode}; files it already changed stay changed.{where}', 'failed', output, 'command_failed')
     return output
 
 
+READ_LIMIT = 24000
+FILE_TOOLS = ('read', 'write', 'diff', 'glob', 'grep')
+
+
+def read_page(args):
+    content = read_text(args['path'])
+    lines = content.split('\n')
+    start, column, limit = args.get('startLine', 1), args.get('startColumn', 1), args.get('maxLines', 200)
+    page = lines[start - 1:start - 1 + limit]
+    if page:
+        page[0] = page[0][column - 1:]
+    text = '\n'.join(f'{index + start}: {line}' for index, line in enumerate(page))
+    following = {'startLine': start + limit, 'startColumn': 1} if start - 1 + limit < len(lines) else None
+    if len(text) > READ_LIMIT:
+        text = text[:READ_LIMIT]
+        end = text.rfind('\n')
+        if end > 0:
+            text = text[:end]
+            following = {'startLine': start + text.count('\n') + 1, 'startColumn': 1}
+        else:
+            # One line longer than a page: go on inside it.
+            following = {'startLine': start, 'startColumn': column + len(text) - len(f'{start}: ')}
+    return {'path': args['path'], 'sha256': sha(content), 'totalLines': len(lines), 'startLine': start, **({'startColumn': column} if column > 1 else {}),
+        'content': text, 'truncated': following is not None, **({'next': following} if following else {})}
+
+
 def perform(tool, args, timeout):
+    if tool not in FILE_TOOLS:
+        return run_tool(tool, args, timeout)
+    try:
+        return run_tool(tool, args, timeout)
+    except ToolError as error:
+        # Every refusal of a file tool comes before it changes anything.
+        error.code = error.code or 'file_refused'
+        raise
+
+
+def run_tool(tool, args, timeout):
     if tool == 'python':
         return execute([sys.executable, '-u', '-c', args['code']], timeout)
     if tool == 'shell':
@@ -331,11 +461,7 @@ def perform(tool, args, timeout):
     if tool == 'browser':
         return browse(args, timeout)
     if tool == 'read':
-        content = read_text(args['path'])
-        lines = content.split('\n')
-        start, limit = args.get('startLine', 1), args.get('maxLines', 200)
-        selected = '\n'.join(f'{index + start}: {text}' for index, text in enumerate(lines[start - 1:start - 1 + limit]))
-        return {'path': args['path'], 'sha256': sha(content), 'totalLines': len(lines), 'startLine': start, 'content': selected[:24000], 'truncated': len(selected) > 24000 or start - 1 + limit < len(lines)}
+        return read_page(args)
     if tool in ('write', 'diff'):
         path = safe_path(args['path'], parents=tool == 'write')
         content = args['content']

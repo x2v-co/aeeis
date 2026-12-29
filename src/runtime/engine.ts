@@ -30,7 +30,7 @@ import { ModelAccountRefused, ModelOutcomeUnknown, ModelTimeout, ModelResponseIn
 import { BotBackgroundError, composeBotBackground } from '../bot-background.js';
 import { NotFound, type RunRepository } from './repository.js';
 import { lostAnswer, receiptSchema } from '../integrations.js';
-import { LOCAL_TOOLS_PROVIDER, isBrowserStepMiss, isLocalToolMiss, isRecoverableToolFailure, toolFailureDetails } from '../tool-failures.js';
+import { LOCAL_TOOLS_PROVIDER, isBrowserStepMiss, isLocalToolMiss, isRecoverableToolFailure, failedCommandOutput, toolFailureDetails } from '../tool-failures.js';
 import type { VerifyInput } from '../executor.js';
 import { REPO_PUSH_TOOL, REPO_PUSH_VERSION } from '../repo-connector.js';
 import type { AcceptanceCheck, Publication } from './contracts.js';
@@ -55,6 +55,7 @@ import { readStructuredSource } from './source-readers.js';
 import { resolveSourceResource, synthesizePdfArtifact, pdfArtifactContent, pdfOutputMetadata, fillPdf, pdfFormFields, pdfOutputForModel, fillablePdfEvidenceRefs, validateFillablePdfArtifact, PdfInputError, type PdfOutput } from './fillable-pdf.js';
 import { isBinaryPdf, MAX_RUN_PDF_OUTPUT_BYTES } from './pdf-material.js';
 import { isSourceReadTool, isSourceTool, isStructuredSourceTool, isPdfTool } from './source-tools.js';
+import { runsAgain } from './machine-results.js';
 import { boundedExecutorInput, boundedObservations, MODEL_REQUEST_CHARS, OBSERVATION_PROMPT_CHARS, receiptsWithEarlierResults, reviewReceipts } from './prompt-context.js';
 /** Source reads in the reviewer's input keep their earlier budget; the larger observation budget is for web evidence. */
 const REVIEW_SOURCE_OBSERVATION_CHARS = 10_000;
@@ -3367,6 +3368,7 @@ export class AgentEngine {
           if (decision.toolId === 'browser' && asksHuman(decision.input)) return false;
           const receiptId = (observation.result as { receiptId?: string } | null)?.receiptId;
           const receipt = current.toolReceipts.find(receipt => receipt.receiptId === receiptId);
+          if (receipt?.provider === LOCAL_TOOLS_PROVIDER && runsAgain(decision.toolId, decision.input)) return false;
           if (receipt?.status !== 'completed' || receipt.authorization?.decision !== 'authorized' || receipt.authorization.toolVersion !== (approvedToolFor(current, decision.toolId, decision.toolVersion)?.version ?? decision.toolVersion)
             || receipt.authorization.taskId !== node.id || receipt.authorization.toolId !== decision.toolId) return false;
           try { return digest(JSON.parse(observation.argument)) === digest(decision.input); } catch { return false; }
@@ -4288,7 +4290,8 @@ export class AgentEngine {
       // Events survive replanning/restarts, so neither can reset these allowances (limitAfterFailures).
       const recoverable = failure && authorization?.decision === 'authorized' && !budgetError && (localToolMiss || giveUp || isRecoverableToolFailure(failure))
         && this.maxRecoverableToolFailures > 0 && this.maxRunRecoverableToolFailures > 0;
-      const observation = recoverable ? { error: { recoverable: true, ...failure }, receiptId: settledReceipt.receiptId }
+      const lastOutput = recoverable ? failedCommandOutput(settledReceipt, result.output) : undefined;
+      const observation = recoverable ? { error: { recoverable: true, ...failure, ...(lastOutput ? { lastOutput } : {}) }, receiptId: settledReceipt.receiptId }
         : { ...(result.output === undefined ? {} : { output: result.output }), outputRefs: result.outputRefs ?? [], receiptId: settledReceipt.receiptId };
       if (live && authorization?.decision === 'authorized' && (recoverable || !giveUp)) live.observations.push({ tool: pending.toolId, argument: JSON.stringify(pending.input), result: observation });
       if (retry) {

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Receipt } from '../integrations.js';
 import type { Step } from './contracts.js';
+import { shortenedMachineResult } from './machine-results.js';
 import { isSourceReadTool, isStructuredSourceTool } from './source-tools.js';
 
 /** The longest serialized request any model call may send. */
@@ -10,6 +11,8 @@ export const EXECUTOR_PROMPT_CHARS = 96_000;
 // Room for several web searches as citable digests (about 3–5k each), well inside the executor budget.
 export const OBSERVATION_PROMPT_CHARS = 32_000;
 export const LATEST_OBSERVATION_RESULT_CHARS = 6000;
+/** An older result of the Bot's computer: enough for the exit code, path, hash and last lines. */
+const OLDER_MACHINE_RESULT_CHARS = 800;
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, canonical(item)]));
@@ -155,7 +158,9 @@ export function boundedObservations(observations: Step['observations'], refs: (v
       while (projection.preview?.length && (size(projection) > LATEST_OBSERVATION_RESULT_CHARS || size({ ...observation, result: projection }) + 1 > remaining)) {
         projection.preview = projection.preview.slice(0, Math.floor(projection.preview.length / 2));
       }
-      projected = { ...observation, result: projection };
+      const latest = index === observations.length - 1, room = remaining - 1 - (size(observation) - size(observation.result));
+      const machine = shortenedMachineResult(observation.tool, observation.result, Math.min(room, latest ? LATEST_OBSERVATION_RESULT_CHARS : OLDER_MACHINE_RESULT_CHARS), size);
+      projected = { ...observation, result: machine ?? projection };
     }
     if (size(projected) + 1 > remaining) {
       const omitted = omittedReference(observations.slice(0, index + 1));
@@ -192,6 +197,8 @@ export function boundedExecutorInput(system: string, input: Record<string, unkno
       if (system.length + size(output) <= EXECUTOR_PROMPT_CHARS) break;
       const item = items[index] as Record<string, unknown>;
       const reference = typeof item.id === 'string' ? item.id : `${key}/${index}`;
+      const machine = key === 'observations' ? shortenedMachineResult(item.tool, item.result, OLDER_MACHINE_RESULT_CHARS, size) : undefined;
+      if (machine) { projected[index] = { ...item, result: machine }; continue; }
       const metadata = key === 'observations' ? observationMetadata(item as Step['observations'][number]) : {};
       if (key === 'observations' && (isSourceReadTool(item.tool) || 'error' in metadata || 'webResults' in metadata || 'webPage' in metadata)) {
         // Preserve the newest bounded page through the overall executor projection too.

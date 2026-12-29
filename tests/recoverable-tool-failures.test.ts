@@ -112,6 +112,26 @@ describe('recoverable tool failures', () => {
     expect((await fixture.repo.get(fixture.id)).steps[0]!.observations[0]!.result).toMatchObject({ error: { recoverable: true } });
   });
 
+  it.each([
+    ['stopped at its time limit', 'command_timeout', 'Command timed out after 300 seconds and was stopped; files it already changed stay changed.'],
+    ['that exited with an error', 'command_failed', 'Command exited with code 1; files it already changed stay changed.'],
+  ])('goes on after a command %s, and shows the model the end of its output (issue 397)', async (_, errorCode, error) => {
+    // Words that would end the Run in an error message are only output here.
+    const details = { stdout: `${'x'.repeat(5000)}\npermission policy budget`, stderr: '', exitCode: -9 };
+    const fixture = await setup({ output: { error, errorCode, details }, errorCode, receipt: { provider: 'aeeis-local-tools', operation: 'shell' }, toolId: 'shell' });
+    expect(await fixture.engine.advance(fixture.id)).toBe('running');
+    const current = await fixture.repo.get(fixture.id), noted = current.steps[0]!.observations[0]!.result as any;
+    expect(noted.error).toMatchObject({ recoverable: true, errorCode, message: error });
+    expect(noted.error.lastOutput.stdout).toHaveLength(1500);
+    expect(noted.error.lastOutput.stdout.endsWith('permission policy budget')).toBe(true);
+    // The timeline names the failure; what the command printed stays with the observation.
+    expect(JSON.stringify(current.events)).not.toContain('permission policy budget');
+    expect((await fixture.finish()).status).toBe('succeeded');
+  });
+  it('does not take a remote tool at its word that a command only exited with an error', async () => {
+    const fixture = await setup({ output: { error: 'Command exited with code 1', errorCode: 'command_failed' }, errorCode: 'command_failed' });
+    expect((await fixture.finish()).status).toBe('failed');
+  });
   // AEEIS's own browser, as local-tools.ts reports a step that did not fit the page (credential vault §5.2).
   const browserMiss = { provider: 'aeeis-local-tools' };
 

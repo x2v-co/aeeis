@@ -47,7 +47,10 @@ describe.skipIf(process.env.AEEIS_TEST_SANDBOX !== '1')('real persistent Linux s
     expect((await output('grep', { pattern: 'hello', ignoreCase: true })).matches[0].line).toBe(3);
     await output('write', { path, content: '# 报告\n上海\nHELLO\n', expectedHash: first.sha256 });
     expect(await readFile(join(root, 'workspaces', runId, path), 'utf8')).toContain('上海');
-    expect((await gateway.invoke(request('write', { path, content: 'stale', expectedHash: first.sha256 }))).status).toBe('failed');
+    expect(await gateway.invoke(request('write', { path, content: 'stale', expectedHash: first.sha256 }))).toMatchObject({ status: 'failed', receipt: { errorCode: 'file_refused' } });
+    await output('write', { path: 'long.txt', content: `${'x'.repeat(30_000)}END\nlast` });
+    const page = await output('read', { path: 'long.txt' }); expect(page).toMatchObject({ truncated: true, next: { startLine: 1 } });
+    expect((await output('read', { path: 'long.txt', ...page.next })).content).toMatch(/^1: x+END\n2: last$/);
   });
   it('supports full system commands, a writable container root, venv and Git across calls/restarts', async () => {
     await output('shell', { command: 'python3 -m venv /opt/testenv && printf installed > /opt/package-marker && git init -q project && mkdir -p node_modules && touch node_modules/local-module' });
@@ -86,17 +89,19 @@ print("verified")` });
     await output('process', { action: 'stop', processId: proc.processId });
     expect((await output('process', { action: 'list' })).processes[0].state).toBe('exited');
   });
-  it('returns unknown on timeout and oversized output, stops services, preserves files and never replays side effects', async () => {
+  it('stops only the command at its time limit, keeps services and files, never replays it, and shortens long output', async () => {
     await output('write', { path: 'counter.txt', content: '1' });
-    await output('process', { action: 'start', command: 'sleep 100' });
+    const service = await output('process', { action: 'start', command: 'sleep 100' });
     const call = request('python', { code: 'import pathlib,time; pathlib.Path("counter.txt").write_text("2"); print("started"); time.sleep(20)' }, { timeoutMs: 300 });
-    const result = await gateway.invoke(call); expect(result.status).toBe('unknown');
+    const result = await gateway.invoke(call); expect(result).toMatchObject({ status: 'failed', receipt: { errorCode: 'command_timeout' } });
     expect((result.output as any).details.stdout).toContain('started');
     await gateway.close(); gateway = await LocalToolGateway.load(configFile);
     expect(await gateway.invoke(call)).toEqual(result); expect(await gateway.reconcile(call, result.receipt)).toEqual(result);
     expect((await output('read', { path: 'counter.txt' })).content).toBe('1: 2');
-    expect((await output('process', { action: 'list' })).processes).toEqual([]);
-    expect((await gateway.invoke(request('python', { code: 'print("x" * 100000)' }))).status).toBe('unknown');
+    expect((await output('process', { action: 'list' })).processes).toMatchObject([{ processId: service.processId, state: 'running' }]);
+    const noisy = await output('python', { code: 'print("x" * 100000)' });
+    expect(noisy).toMatchObject({ truncated: true, outputBytes: 100001, exitCode: 0 });
+    expect((await output('shell', { command: `wc -c < ${noisy.fullOutput}` })).stdout.trim()).toBe('100001');
   });
   it('rejects traversal and unsafe artifact exports without modifying the previous host snapshot', async () => {
     await output('write', { path: 'artifacts/safe.txt', content: 'safe' });
@@ -129,7 +134,7 @@ print("verified")` });
     try {
       expect((await app.inject({ url: '/api/tools' })).statusCode).toBe(401);
       expect((await app.inject({ url: '/api/tools', headers: { authorization: 'Bearer local-test' } })).json().defaultAllowedTools).toEqual(tools);
-      const run = await engine.create({ goal: 'Compute six times seven', allowedTools: ['python'] });
+      const run = await engine.create({ goal: 'Compute six times seven', allowedTools: ['python'], actionPolicy: { allow: ['python'] } });
       for (let tick = 0; tick < 12; tick++) {
         const current = await repository.get(run.id);
         if (current.status === 'needs_approval') await engine.command(run.id, 'approve', { planHash: current.plans.at(-1)!.hash, planVersion: current.plans.at(-1)!.version });
@@ -141,6 +146,40 @@ print("verified")` });
       await gateway.reap(async id => (await repository.get(id)).status);
       expect(await readFile(join(root,'workspaces',run.id,'artifacts/answer.md'),'utf8')).toContain('42');
     } finally { await app.close(); await repository.close(); }
+  });
+  it('finishes a Run whose commands exit with an error, time out and print a lot (issue 397)', async () => {
+    const repository = new FileRunRepository(join(root, 'runs')); await repository.init();
+    const commands = ['echo broken >&2; exit 2', 'echo waiting; sleep 200', 'head -c 100000 /dev/zero | tr "\\0" x; echo done > artifacts/done.txt'];
+    let seen: any[] = [];
+    const engine = new AgentEngine(repository, { tools: gateway, model: {
+      pin: { model: 'test-protocol', endpoint: 'http://localhost', promptVersion: 'test/1' },
+      async complete(request) {
+        if (request.system.includes('Plan a real deliverable')) return { value: { summary: 'work', nodes: [{ id: 'work', title: 'Work', instruction: 'Use Shell', dependsOn: [] }] } };
+        if (request.system.includes('Independently review')) return { value: { verdict: 'accepted', summary: 'Verified', issues: [] } };
+        seen = (request.input as { observations: any[] }).observations;
+        const command = commands[seen.length];
+        if (command) return { value: { type: 'capability', toolId: 'shell', toolVersion: '3', input: { command }, purpose: 'Do the work' } };
+        return { value: { type: 'finish', title: 'Done', content: 'Finished after two failed commands.', evidenceRefs: seen[2].result.outputRefs ?? [] } };
+      },
+    } });
+    // Each command gets 5 seconds here instead of the configured time limit.
+    const invoke = gateway.invoke.bind(gateway);
+    vi.spyOn(gateway, 'invoke').mockImplementation(call => invoke({ ...call, timeoutMs: 5000 }));
+    try {
+      const run = await engine.create({ goal: 'Work through failing commands', allowedTools: ['shell'], actionPolicy: { allow: ['shell'] } });
+      for (let tick = 0; tick < 20; tick++) {
+        const current = await repository.get(run.id);
+        if (current.status === 'needs_approval') await engine.command(run.id, 'approve', { planHash: current.plans.at(-1)!.hash, planVersion: current.plans.at(-1)!.version });
+        if (['succeeded', 'failed', 'unknown'].includes(current.status)) break;
+        await engine.advance(run.id);
+      }
+      const final = await repository.get(run.id); expect(final.status, final.error).toBe('succeeded');
+      expect(final.toolReceipts.map(receipt => receipt.errorCode)).toEqual(['command_failed', 'command_timeout', undefined]);
+      expect(seen[0].result.error).toMatchObject({ recoverable: true, lastOutput: { stderr: 'broken\n' } });
+      expect(seen[1].result.error).toMatchObject({ recoverable: true, lastOutput: { stdout: 'waiting\n' } });
+      await gateway.reap(async id => (await repository.get(id)).status);
+      expect(await readFile(join(root, 'workspaces', run.id, 'artifacts/done.txt'), 'utf8')).toBe('done\n');
+    } finally { await repository.close(); }
   });
 });
 
