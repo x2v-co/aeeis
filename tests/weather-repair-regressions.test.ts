@@ -34,15 +34,13 @@ describe('production weather repair regressions', () => {
     });
     const fixture = await setup({ pin: { model: 'weather', endpoint: 'http://localhost', promptVersion: 'test' }, complete });
     const run = await fixture.drain();
-    expect(run.status, run.error).toBe('succeeded');
-    expect(run.partial).toBe(true);
+    // The review turned this text down and nothing replaced it: the text stays, but the Run did not succeed.
+    expect(run.status).toBe('failed');
+    expect(run.error).toContain('The revision a review asked for was not finished');
     expect(run.calls.at(-1)!.state).toBe('unknown');
     expect(run.artifacts).toHaveLength(1);
     expect(run.artifacts[0]).toMatchObject({ id: originalId, content: expect.stringContaining('Singapore: temperature 29 C.') });
-    expect(run.artifacts[0]!.content).toContain('Unknown:');
-    expect(run.artifacts[0]!.content).toContain('Include the humidity observation');
-    expect(run.limitations!.join(' ')).toContain('Include the humidity observation');
-    expect(run.limitations!.join(' ')).toContain('Independent review was not completed');
+    expect(run.review?.issues).toEqual(['Include the humidity observation']);
     expect(complete).toHaveBeenCalledTimes(5);
   });
 

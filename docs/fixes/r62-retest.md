@@ -34,6 +34,9 @@ Now:
   The verdict cannot fail the Run or trigger rework. Accepted removes "Independent
   review was not completed". needs_revision adds the issues as a limitation. A failed
   review keeps succeeded/partial. Switch it off with `AEEIS_REVIEW_AFTER_STOP=0`.
+  *Changed 2026-12-30:* work that a review had already sent back no longer ends as succeeded. If nothing replaced it
+  before the stop, the Run fails at once, without a second review of the same text; if something did, a second
+  needs_revision fails it. The text and the review's reasons are kept. A filled PDF still stays succeeded/partial.
 - **Repair that returned but did not resolve its problems (lt):** the pruned artifact
   stays partial (`artifact.repair_fallback`) and the Run continues to normal review.
 - **Unchanged:** repair fallbacks caused by a repair timeout, rejection or oversize
