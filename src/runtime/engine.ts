@@ -3,6 +3,7 @@ import { deploymentTimeZone } from '../clock.js';
 import { partialUnknownSection, populateRunLimitations, stripRuntimeUnknown } from './run-limitations.js';
 import { normalizeArtifactLists } from './artifact-lists.js';
 import { bareArgumentsMessage, bareToolArguments } from './bare-arguments.js';
+import { settledArguments } from './tool-arguments.js';
 import { keptWorkWasRejected, preserveRunOutput, REJECTED_WORK_ERROR } from './run-output.js';
 export { baseEvidenceRef } from './evidence-refs.js';
 import { csvFilterOps } from './csv-query.js';
@@ -204,31 +205,6 @@ function gateExternalAction(current: AgentRun, live: Step, candidate: ActionCand
   event(current, 'tool.failed_recoverable', { taskId: pending.taskId, toolId, errorCode: 'action_refused', message });
   event(current, 'action.refused', { taskId: pending.taskId, ref, rule: verdict.rule, reason: verdict.reason });
   return verdict;
-}
-/**
- * The arguments inside {"input": "<JSON object>"}, for a tool that would refuse that "input" as unknown;
- * otherwise undefined. The tool still checks them like any others.
- */
-function unwrappedInput(toolId: string, input: unknown, schema: unknown): Record<string, unknown> | undefined {
-  if (PLAIN_TEXT_INPUT_TOOL_IDS.has(toolId)) {
-    const inner = parsedInnerInput(input);
-    return typeof inner?.input === 'string' ? inner : undefined;
-  }
-  const { properties, additionalProperties } = (schema ?? {}) as { properties?: unknown; additionalProperties?: unknown };
-  if (additionalProperties !== false || !properties || typeof properties !== 'object' || Object.hasOwn(properties, 'input')) return undefined;
-  return parsedInnerInput(input);
-}
-/** Tools whose own "input" is an address or a search, never JSON: {"input": "{\"input\": \"https://…\"}"} is the slip there
- * (25 page fetches refused as "URL 无效" up to 2026-12-21). Other tools with an "input" may really take JSON text. */
-const PLAIN_TEXT_INPUT_TOOL_IDS: ReadonlySet<string> = new Set(['web-fetch', 'web-search']);
-function parsedInnerInput(input: unknown): Record<string, unknown> | undefined {
-  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).join() !== 'input') return undefined;
-  const inner = (input as { input: unknown }).input;
-  if (typeof inner !== 'string') return undefined;
-  try {
-    const value: unknown = JSON.parse(inner);
-    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
-  } catch { return undefined; }
 }
 /**
  * The approved tool a capability call means: the exact id and version when approved, else the only approved version of
@@ -3566,9 +3542,9 @@ export class AgentEngine {
           // saved-login test Run of 2026-12-14/15): run the approved version, the only one this Run may use, and note it.
           event(current, 'tool.version_corrected', { taskId: node.id, toolId: decision.toolId, requestedVersion: String(decision.toolVersion ?? '').slice(0, 100), toolVersion: approved.version });
         }
-        // Arguments sent as {"input": "<their JSON>"}: the same slip of form (saved-login test Runs of 2026-12-16). Taken
-        // out before anyone is asked, so that the owner approves the call that runs.
-        const unwrapped = unwrappedInput(decision.toolId, decision.input, approved.inputSchema);
+        // Arguments in the wrong wrapping, such as {"input": "<their JSON>"}: the same slip of form (saved-login test Runs of
+        // 2026-12-16). Settled before anyone is asked, so that the owner approves the call that runs.
+        const unwrapped = settledArguments(decision.toolId, decision.input, approved.inputSchema);
         const input = unwrapped ?? decision.input;
         if (unwrapped) event(current, 'tool.input_unwrapped', { taskId: node.id, toolId: decision.toolId, toolVersion: approved.version });
         // Arguments the tool would refuse anyway go straight back to the model: on 2026-12-17 the owner was asked to approve

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DockerSandbox } from '../src/docker-sandbox.js';
 import { CombinedToolGateway, LocalToolGateway } from '../src/local-tools.js';
+import { settledArguments } from '../src/runtime/tool-arguments.js';
 
 // Stage 6a-3 (credential vault §5.1, §5.2): a browser call naming a saved login carries a fresh Run pass to the sandbox
 // host, and never the credential's values.
@@ -225,5 +226,24 @@ describe('arguments that do not fit any local tool', () => {
     expect((offList.output as { error: string }).error).toContain('use the browser tool with a saved login (session)');
     expect(fetch).not.toHaveBeenCalled();
     expect(execute).not.toHaveBeenCalled();
+  });
+});
+
+describe('arguments in the wrong wrapping', () => {
+  it('fit the real tools once they are settled', async () => {
+    await load({ network: 'proxied', egressHosts: ['example.com'] }, ['shell', 'browser', 'process', 'python', 'read']);
+    const schemas = new Map((await gateway.listTools()).map(tool => [tool.id, tool.inputSchema]));
+    const logs = { action: 'logs', processId: `proc_${'a'.repeat(32)}` };
+    for (const [id, input, expected] of [
+      ['process', { input: JSON.stringify(logs) }, logs], ['process', { ...logs, purpose: 'look' }, logs],
+      ['shell', { input: 'ls -l' }, { command: 'ls -l' }], ['shell', { command: 'ls', purpose: 'look' }, { command: 'ls' }],
+      ['python', { input: 'print(1)' }, { code: 'print(1)' }], ['read', { input: 'a.txt' }, { path: 'a.txt' }],
+      ['browser', { input: '{"url":"https://example.com/"}' }, { url: 'https://example.com/' }],
+    ] as const) {
+      expect(gateway.inputProblem(id, '3', input), id).toBeDefined();
+      const settled = settledArguments(id, input, schemas.get(id));
+      expect(settled).toEqual(expected);
+      expect(gateway.inputProblem(id, '3', settled), id).toBeUndefined();
+    }
   });
 });
