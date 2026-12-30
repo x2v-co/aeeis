@@ -2,7 +2,7 @@ import { baseEvidenceRef, canonicalEvidenceRef, evidenceIdShape } from './eviden
 import { deploymentTimeZone } from '../clock.js';
 import { partialUnknownSection, populateRunLimitations, stripRuntimeUnknown } from './run-limitations.js';
 import { normalizeArtifactLists } from './artifact-lists.js';
-import { preserveRunOutput } from './run-output.js';
+import { keptWorkWasRejected, preserveRunOutput, REJECTED_WORK_ERROR } from './run-output.js';
 export { baseEvidenceRef } from './evidence-refs.js';
 import { csvFilterOps } from './csv-query.js';
 import { sourceFidelityGuidance, pulseFidelityProblems, inferenceFidelityProblems, normalizeSourceUnknowns, deriveProseInferences, labelInferences, isSourceGapLimitation, maxSourceUnknowns } from './sourceFidelityRules.js';
@@ -601,8 +601,9 @@ function timeoutText(phase: string, message: string): string {
 }
 /**
  * r62 pdf2/csv: a Run stopped early (timeout / unknown outcome) with retained work still gets one
- * independent review of that partial output. The verdict cannot fail the Run or trigger rework;
- * it only replaces "Independent review was not completed" with the actual review result.
+ * independent review of that partial output. The verdict cannot trigger rework; it replaces "Independent review was
+ * not completed" with the actual review result. It fails the Run only when a review had already sent the work back and
+ * this one turns it down again.
  */
 export function queueReviewAfterStop(run: AgentRun, reason: string): boolean {
   // Acceptance requirements are the owner's own test of the work, so they are checked even when this review is turned off.
@@ -612,7 +613,7 @@ export function queueReviewAfterStop(run: AgentRun, reason: string): boolean {
   return true;
 }
 const reviewNotCompleted = /\s*Independent review was not completed[^.;]*[.;]?/g;
-function settleReviewAfterStop(run: AgentRun, outcome: { accepted: boolean; note?: string }): void {
+function settleReviewAfterStop(run: AgentRun, outcome: { accepted: boolean; rejected?: boolean; note?: string }): void {
   run.stopReview = 'done'; run.status = 'succeeded'; run.partial = true; delete run.error;
   run.limitations = (run.limitations ?? []).map(item => item.replace(reviewNotCompleted, ' ').replace(/\s+/g, ' ').trim()).filter(Boolean);
   for (const artifact of run.artifacts) {
@@ -620,6 +621,7 @@ function settleReviewAfterStop(run: AgentRun, outcome: { accepted: boolean; note
     const kept = (artifact.limitations ?? []).map(item => item.replace(reviewNotCompleted, ' ').replace(/\s+/g, ' ').trim()).filter(Boolean);
     artifact.limitations = [...new Set([...kept, ...(outcome.note ? [outcome.note] : [])])];
   }
+  if (outcome.rejected && run.events.some(item => item.type === 'review.revision_requested')) { run.status = 'failed'; run.error = REJECTED_WORK_ERROR; }
   populateRunLimitations(run);
 }
 /** A timeout is a definite stop (only billing is unresolved); never describe it as an unknown outcome. */
@@ -2840,6 +2842,8 @@ export class AgentEngine {
       if (error instanceof ModelResponseIncomplete && terminalRunStatuses.has(failed.status)) return;
       if (finalOnly && failed.steps.some(step => step.taskId === taskId && step.status === 'succeeded')) return;
       if (failed.status === 'succeeded') return;
+      // Rejected work was kept and the Run closed as failed: the unknown call stays open for billing reconciliation.
+      if (failed.status === 'failed' && error instanceof ModelOutcomeUnknown && keptWorkWasRejected(failed)) return;
       if (!repairing) throw error;
       result = { value: run.steps.find(step => step.taskId === taskId)!.finishRepair!.candidate };
     }
@@ -5423,7 +5427,7 @@ function settleReview(current: AgentRun): void {
   const warnings = accepted ? review.issues : [];
   event(current, 'review.completed', { verdict: review.verdict, issues: review.issues, ...(warnings.length ? { warnings } : {}), ...(review.confidence === undefined ? {} : { reviewConfidence: review.confidence }), ...(review.improvement === undefined ? {} : { proposal: review.improvement }) });
   if (current.stopReview === 'pending') {
-    settleReviewAfterStop(current, accepted ? { accepted } : { accepted, note: `Independent review of the partial output requested revision: ${review.summary}; ${review.issues.join('; ')}` });
+    settleReviewAfterStop(current, accepted ? { accepted } : { accepted, rejected: true, note: `Independent review of the partial output requested revision: ${review.summary}; ${review.issues.join('; ')}` });
     return;
   }
   if (!accepted && current.events.filter(item => item.type === 'review.revision_requested').length < 2) {
@@ -5451,7 +5455,7 @@ function settleReview(current: AgentRun): void {
   // while the canonical Task is still running.
   current.status = accepted && current.taskExecution ? 'reviewing' : accepted ? 'succeeded' : 'failed';
   populateRunLimitations(current);
-  if (!accepted) current.error = 'Independent review requires revision. Inspect issues before retrying or creating a revised run.';
+  if (!accepted) current.error = REJECTED_WORK_ERROR;
 }
 
 function settlementError(run: AgentRun): string | undefined {

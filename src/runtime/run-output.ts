@@ -4,6 +4,15 @@ import type { AgentRun } from './contracts.js';
 import { fillablePdfEvidenceRefs, pdfArtifactContent, pdfOutputMetadata, synthesizePdfArtifact } from './fillable-pdf.js';
 import { populateRunLimitations } from './run-limitations.js';
 
+export const REJECTED_WORK_ERROR = 'Independent review requires revision. Inspect issues before retrying or creating a revised run.';
+/** A review sent this work back and nothing has replaced it since: what is kept is what was turned down, not a result.
+ * A filled PDF is the exception: the file exists and its fields were checked by code, so it stays a partial result. */
+export function keptWorkWasRejected(run: AgentRun): boolean {
+  if (run.review?.verdict !== 'needs_revision') return false;
+  if (run.artifacts.some(artifact => artifact.structured?.schemaVersion === 'fillable-pdf/1' || artifact.retainedPdfOutput)) return false;
+  const sentBack = run.events.filter(event => event.type === 'review.revision_requested').at(-1);
+  return Boolean(sentBack) && !run.artifacts.some(artifact => artifact.createdAt > sentBack!.at);
+}
 /** Preserve completed work without replaying an ambiguous, potentially billed call. */
 export async function preserveRunOutput(run: AgentRun, limitation: string): Promise<boolean> {
   const output = run.pdfOutputs?.at(-1);
@@ -30,6 +39,16 @@ export async function preserveRunOutput(run: AgentRun, limitation: string): Prom
   }
   // Sources and empty placeholders are not completed work.
   if (!run.artifacts.some(artifact => artifact.content.trim() && (artifact.evidenceRefs.length || run.context.sources.every(isRoutineBackground)))) return false;
+  if (keptWorkWasRejected(run)) {
+    // The text stays readable and the review says what is wrong, but the Run did not succeed. Not marked partial, so a
+    // retry starts clean, like after any other rejected review.
+    run.status = 'failed';
+    run.error = `The revision a review asked for was not finished: ${limitation.replace(/\s*Independent review was not completed[^.;]*[.;]?/g, '').trim()} ${REJECTED_WORK_ERROR}`;
+    delete run.resumeStatus;
+    delete run.takeover;
+    populateRunLimitations(run);
+    return true;
+  }
   run.status = 'succeeded';
   run.partial = true;
   for (const artifact of run.artifacts) {
