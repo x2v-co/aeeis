@@ -858,10 +858,17 @@ export function normalizeFinishOutput(value: unknown): unknown {
   value = normalizeModelJson(value, 'decision', 'type');
   if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
   const candidate = { ...value } as Record<string, unknown>;
-  // Some models mix the two shapes: {"type":"tool","tool":"capability","toolId":"write"}. The approved-tools check still follows.
-  if (candidate.type === 'tool' && candidate.tool === 'capability' && typeof candidate.toolId === 'string') {
+  // Some models mix the two shapes: {"type":"tool","tool":"capability","toolId":"write"}, or the same without "tool" (it
+  // ended the news video Run of 2026-12-30, whose calls were complete), or without "type". toolId says which tool is meant;
+  // the approved-tools check still follows. Built-in lookups are no capabilities and keep their own form.
+  const hasInput = candidate.input !== undefined || candidate.argument !== undefined;
+  if (typeof candidate.toolId === 'string' && (candidate.type === 'tool' && candidate.tool === 'capability'
+    || candidate.tool === undefined && !isBuiltInTool(candidate.toolId) && (candidate.type === 'tool' || candidate.type === undefined && hasInput))) {
     const { tool: _tool, argument, ...rest } = candidate;
-    return { ...rest, type: 'capability', input: candidate.input ?? argument ?? {}, purpose: typeof candidate.purpose === 'string' && candidate.purpose.trim() ? candidate.purpose : `Execute the approved ${candidate.toolId} capability` };
+    return { ...rest, type: 'capability', input: candidate.input ?? argument ?? {},
+      // A missing version is settled like a wrong one: the only approved version of the tool is used (approvedToolFor).
+      toolVersion: candidate.toolVersion === undefined || candidate.toolVersion === null ? '1' : String(candidate.toolVersion),
+      purpose: typeof candidate.purpose === 'string' && candidate.purpose.trim() ? candidate.purpose : `Execute the approved ${candidate.toolId} capability` };
   }
   if (candidate.type !== undefined && candidate.type !== 'finish') return value;
   // Shape: the whole output is the structured artifact itself (no finish wrapper).
@@ -928,6 +935,11 @@ export function normalizeFinishOutput(value: unknown): unknown {
     }
   }
   return candidate;
+}
+
+/** Tools of the engine itself, called as {"type":"tool","tool":…}. */
+function isBuiltInTool(id: string): boolean {
+  return isSourceTool(id) || isContextTool(id) || id === 'memory.recall' || id === CREDENTIALS_LIST_TOOL || id.startsWith('sources.') || id.startsWith('pdf.');
 }
 
 /** Text-item sections per artifact contract (items are {text, evidenceRefs}). */
