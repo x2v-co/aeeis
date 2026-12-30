@@ -2,6 +2,7 @@ import { baseEvidenceRef, canonicalEvidenceRef, evidenceIdShape } from './eviden
 import { deploymentTimeZone } from '../clock.js';
 import { partialUnknownSection, populateRunLimitations, stripRuntimeUnknown } from './run-limitations.js';
 import { normalizeArtifactLists } from './artifact-lists.js';
+import { bareArgumentsMessage, bareToolArguments } from './bare-arguments.js';
 import { keptWorkWasRejected, preserveRunOutput, REJECTED_WORK_ERROR } from './run-output.js';
 export { baseEvidenceRef } from './evidence-refs.js';
 import { csvFilterOps } from './csv-query.js';
@@ -3216,6 +3217,20 @@ export class AgentEngine {
             event(current, 'pdf.auto_finished', { taskId: node.id, outputRef: output.ref });
           }
         }
+      }
+      const bare = pendingRepair ? undefined : bareToolArguments(value, current.approvedTools);
+      if (bare) {
+        // Arguments without a call are never the result, and which call was meant is not ours to guess: nothing is run.
+        if (recoveryExhausted) throw new Error('Recovery candidate is not a finish decision');
+        if (limitReason || recovery?.toolsAllowed === false) {
+          requestOutputRecovery(current, live, value, [{ path: 'type', code: 'finish_required', message: 'The reply was only the arguments of a tool. This call must return a finish decision; tools are disallowed. Use the received evidence and state remaining gaps in limitations.' }], false);
+          return;
+        }
+        const toolId = bare.tools[0]!.id, message = bareArgumentsMessage(bare.tools);
+        live.observations.push({ tool: toolId, argument: JSON.stringify(bare.input).slice(0, 2000), result: { error: { recoverable: true, errorCode: 'invalid_input', message } } });
+        event(current, 'tool.failed_recoverable', { taskId: node.id, toolId, errorCode: 'invalid_input', message });
+        this.limitAfterFailures(current, live, `${toolId}: arguments without a call`);
+        return;
       }
       let decision: z.infer<typeof decisionSchema>;
       try { decision = parseExecutorDecision(value); }
